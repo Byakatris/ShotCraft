@@ -275,10 +275,6 @@ impl OverlayWindow {
             panes.push(pane);
         }
 
-        if let Some(first) = panes.first() {
-            first.gl_win.window.focus_window();
-        }
-
         let mode = if config.live_draw {
             Mode::Annotating
         } else if config.window_select_mode {
@@ -338,6 +334,28 @@ impl OverlayWindow {
         };
         if !config.live_draw && !shared.annotations.is_empty() {
             shared.rebake_blurs_from(0);
+        }
+
+        let toolbar_pane = if let Some(sel) = shared.input.selection {
+            let c = sel.center();
+            panes
+                .iter()
+                .position(|p| p.virtual_bounds().contains(c))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        for (idx, pane) in panes.iter_mut().enumerate() {
+            let _ = pane.draw_frame(&mut shared, idx == toolbar_pane);
+            pane.gl_win.window.set_visible(true);
+            pane.gl_win.enforce_overlay_bounds();
+            if pane.sync_metrics_from_window(&shared.virtual_screen) {
+                let _ = pane.draw_frame(&mut shared, idx == toolbar_pane);
+            }
+            pane.gl_win.window.request_redraw();
+        }
+        if let Some(first) = panes.first() {
+            first.gl_win.window.focus_window();
         }
 
         Ok(Self { panes, shared })
@@ -549,6 +567,13 @@ impl OverlayWindow {
                     self.request_all_redraws();
                 }
             }
+        }
+
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            self.panes[pane_idx].sync_metrics_from_window(&self.shared.virtual_screen);
         }
 
         let repaint = self.panes[pane_idx].gl_win.on_window_event(event);
@@ -912,11 +937,18 @@ impl OverlayPane {
             win_attrs = win_attrs.with_skip_taskbar(true);
         }
 
+        let physical_bounds = screen.physical_coords.then_some((
+            screen.x,
+            screen.y,
+            screen.physical_width.max(1),
+            screen.physical_height.max(1),
+        ));
         let gl_win = GlEguiWindow::open(
             event_loop,
             win_attrs,
             WindowChrome::Overlay {
                 transparent: live_draw,
+                physical_bounds,
             },
             true,
             move |ctx| configure_m3_style(ctx, text_font),
@@ -929,8 +961,6 @@ impl OverlayPane {
         } else {
             Some(std::mem::replace(&mut screen.image, RgbaImage::new(1, 1)))
         };
-
-        gl_win.window.request_redraw();
 
         Ok(Self {
             gl_win,
@@ -946,6 +976,24 @@ impl OverlayPane {
             blur_textures: HashMap::new(),
             blur_tex_ids: HashMap::new(),
         })
+    }
+
+    fn sync_metrics_from_window(&mut self, virtual_screen: &CapturedScreen) -> bool {
+        let size = self.gl_win.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return false;
+        }
+        let sf = (self.gl_win.window.scale_factor() as f32).max(1.0);
+        let new_w = size.width as f32 / sf;
+        let new_h = size.height as f32 / sf;
+        let changed = (self.screen.scale_factor - sf).abs() > 1e-3
+            || (self.screen.logical_width - new_w).abs() > 0.5
+            || (self.screen.logical_height - new_h).abs() > 0.5;
+        self.screen.scale_factor = sf;
+        self.screen.logical_width = new_w;
+        self.screen.logical_height = new_h;
+        self.mon_scale = pane_virtual_scale(&self.screen, virtual_screen);
+        changed
     }
 
     fn view_scale(&self) -> f32 {
@@ -1346,9 +1394,17 @@ impl OverlayPane {
             }
         });
 
+        let clear_alpha = if !self.live_draw {
+            1.0
+        } else if cfg!(target_os = "windows") {
+            // 1/255 alpha (0.39%, visually transparent) makes the entire WS_EX_LAYERED surface hit-testable for drawing clicks.
+            1.0 / 255.0
+        } else {
+            0.0
+        };
         let needs_repaint = self
             .gl_win
-            .paint_frame([0.0, 0.0, 0.0, if self.live_draw { 0.0 } else { 1.0 }], full_output);
+            .paint_frame([0.0, 0.0, 0.0, clear_alpha], full_output);
 
         if shared.blur.need_live_blur_capture {
             shared.blur.need_live_blur_capture = false;

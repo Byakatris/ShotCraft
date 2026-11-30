@@ -105,10 +105,19 @@ impl CaptureFlashWindow {
             win_attrs = win_attrs.with_skip_taskbar(true);
         }
 
+        let physical_bounds = screen.physical_coords.then_some((
+            screen.x,
+            screen.y,
+            screen.physical_width.max(1),
+            screen.physical_height.max(1),
+        ));
         let gl_win = GlEguiWindow::open(
             event_loop,
             win_attrs,
-            WindowChrome::Overlay { transparent: true },
+            WindowChrome::Overlay {
+                transparent: true,
+                physical_bounds,
+            },
             false,
             |_| {},
         )?;
@@ -124,16 +133,23 @@ impl CaptureFlashWindow {
             .egui_ctx
             .load_texture("flash_shot", color_img, egui::TextureOptions::LINEAR);
 
-        gl_win.window.request_redraw();
-
-        Ok(Self {
+        let mut flash = Self {
             gl_win,
             tex,
             logical_size: Vec2::new(screen.logical_width.max(1.0), screen.logical_height.max(1.0)),
             accent,
             started_at: None,
             next_frame_at: Instant::now(),
-        })
+        };
+        if let Some(initial) = compute_flash_frame(0.0, flash.logical_size) {
+            flash.paint_flash_frame(initial);
+        }
+        flash.gl_win.window.set_visible(true);
+        flash.gl_win.enforce_overlay_bounds();
+        flash.sync_logical_size();
+        flash.gl_win.window.request_redraw();
+
+        Ok(flash)
     }
 
     pub fn window_id(&self) -> WindowId {
@@ -148,29 +164,15 @@ impl CaptureFlashWindow {
         self.gl_win.window.request_redraw();
     }
 
-    /// Returns `true` when the shrink & fade-out animation is finished or closed.
-    pub fn handle_window_event(&mut self, event: &WindowEvent) -> bool {
-        if matches!(event, WindowEvent::CloseRequested) {
-            return true;
-        }
-        if let WindowEvent::Resized(PhysicalSize { width, height }) = event
-            && *width > 0
-            && *height > 0
-        {
+    fn sync_logical_size(&mut self) {
+        let size = self.gl_win.window.inner_size();
+        if size.width > 0 && size.height > 0 {
             let sf = (self.gl_win.window.scale_factor() as f32).max(1.0);
-            self.logical_size = Vec2::new(*width as f32 / sf, *height as f32 / sf);
+            self.logical_size = Vec2::new(size.width as f32 / sf, size.height as f32 / sf);
         }
-        let _ = self.gl_win.on_window_event(event);
-        if !matches!(event, WindowEvent::RedrawRequested) {
-            return false;
-        }
+    }
 
-        let start = *self.started_at.get_or_insert_with(Instant::now);
-        let Some(frame) = compute_flash_frame(start.elapsed().as_secs_f32(), self.logical_size)
-        else {
-            return true;
-        };
-
+    fn paint_flash_frame(&mut self, frame: FlashFrame) {
         self.gl_win.make_current();
         let local_rect = Rect::from_min_size(Pos2::ZERO, self.logical_size);
         let raw_input = self.gl_win.take_egui_input();
@@ -210,6 +212,31 @@ impl CaptureFlashWindow {
 
         self.gl_win
             .paint_frame([0.0, 0.0, 0.0, 0.0], full_output);
+    }
+
+    /// Returns `true` when the shrink & fade-out animation is finished or closed.
+    pub fn handle_window_event(&mut self, event: &WindowEvent) -> bool {
+        if matches!(event, WindowEvent::CloseRequested) {
+            return true;
+        }
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            self.sync_logical_size();
+        }
+        let _ = self.gl_win.on_window_event(event);
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            return false;
+        }
+
+        let start = *self.started_at.get_or_insert_with(Instant::now);
+        let Some(frame) = compute_flash_frame(start.elapsed().as_secs_f32(), self.logical_size)
+        else {
+            return true;
+        };
+
+        self.paint_flash_frame(frame);
         self.next_frame_at = Instant::now() + FLASH_FRAME_INTERVAL;
         false
     }
