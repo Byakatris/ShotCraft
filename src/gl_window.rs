@@ -32,6 +32,7 @@ pub enum WindowChrome {
     Standard,
     Overlay {
         transparent: bool,
+        #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
         physical_bounds: Option<(i32, i32, u32, u32)>,
     },
 }
