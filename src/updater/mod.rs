@@ -19,8 +19,6 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(target_os = "windows")]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 /// Typed errors emitted by the ShotCraft auto-updater pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -883,7 +881,7 @@ fn install_windows_exe(
     Command::new("cmd.exe")
         .args(["/C"])
         .arg(&cmd_path)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
