@@ -4,7 +4,7 @@
 
 # ShotCraft
 
-**Ultra-fast, ~2 MB cross-platform screenshot & live screen-annotation app in Rust.**
+**Ultra-fast, ~3 MB cross-platform screenshot & live screen-annotation app in Rust.**
 
 [![Release v0.7.0](https://img.shields.io/badge/release-v0.7.0-5EEAD4?style=flat-square&logo=github&logoColor=white)](https://github.com/Byakatris/ShotCraft/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Byakatris/ShotCraft/ci.yml?branch=main&style=flat-square&label=CI%20(macOS%20%7C%20Win%20%7C%20Linux))](https://github.com/Byakatris/ShotCraft/actions/workflows/ci.yml)
