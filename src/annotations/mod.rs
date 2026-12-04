@@ -1,3 +1,4 @@
+pub mod history;
 pub mod paint;
 pub mod raster;
 #[cfg(test)]
@@ -13,7 +14,7 @@ use image::Rgba;
 use crate::settings::TextFont;
 
 pub use paint::{draw_egui_arrow, paint_annotations};
-pub use raster::{bake_blur_patch, render_export, separable_box_blur_rgb};
+pub use raster::{bake_blur_patch, bake_text_blur_patch, render_export};
 
 pub const ROBOTO_FONT_BYTES: &[u8] = include_bytes!("../../assets/Roboto-Medium.ttf");
 
@@ -59,7 +60,8 @@ pub(crate) fn compute_arrow_geometry(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tool {
     Move,
     Pen,
@@ -74,6 +76,7 @@ pub enum Tool {
 }
 
 impl Tool {
+    #[cfg(test)]
     pub fn code(self) -> &'static str {
         match self {
             Self::Move => "move",
@@ -179,7 +182,7 @@ impl TextPlacement {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Annotation {
     Pen {
         points: Vec<Pos2>,
@@ -473,12 +476,20 @@ impl Annotation {
                 box_size,
                 ..
             } => {
-                let Some(target) = arrow_to else {
-                    return Vec::new();
-                };
                 let layout =
                     text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size);
-                vec![text_drag_handle(layout.content_rect), *target]
+                let r = layout.box_rect.expand(4.0);
+                let mut pts = vec![
+                    r.left_top(),
+                    r.right_top(),
+                    r.right_bottom(),
+                    r.left_bottom(),
+                    text_drag_handle(layout.content_rect),
+                ];
+                if let Some(target) = arrow_to {
+                    pts.push(*target);
+                }
+                pts
             }
             _ => Vec::new(),
         }
@@ -516,15 +527,44 @@ impl Annotation {
                 box_size,
                 ..
             } => {
-                if handle_idx == 0 {
+                if handle_idx == 4 {
                     let layout =
                         text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size);
                     let old_handle = text_drag_handle(layout.content_rect);
                     *pos += new_pos - old_handle;
-                } else if handle_idx == 1
-                    && let Some(t) = arrow_to
-                {
-                    *t = new_pos;
+                    return;
+                }
+                if handle_idx == 5 {
+                    if let Some(t) = arrow_to {
+                        *t = new_pos;
+                    }
+                    return;
+                }
+                let old_box =
+                    text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size)
+                        .box_rect
+                        .expand(4.0);
+                let corner = |r: Rect, idx: usize| -> Option<Pos2> {
+                    match idx {
+                        0 => Some(r.right_bottom()),
+                        1 => Some(r.left_bottom()),
+                        2 => Some(r.left_top()),
+                        3 => Some(r.right_top()),
+                        _ => None,
+                    }
+                };
+                let Some(anchor) = corner(old_box, handle_idx) else {
+                    return;
+                };
+                let new_w = ((new_pos.x - anchor.x).abs() - 8.0).max(36.0);
+                let new_h = ((new_pos.y - anchor.y).abs() - 8.0).max(*size * 1.25);
+                *box_size = Some(Vec2::new(new_w, new_h));
+                let new_box =
+                    text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size)
+                        .box_rect
+                        .expand(4.0);
+                if let Some(new_anchor) = corner(new_box, handle_idx) {
+                    *pos += anchor - new_anchor;
                 }
             }
             _ => {}
@@ -753,7 +793,7 @@ pub fn text_content_rect(
 }
 
 pub fn text_drag_handle(content_r: Rect) -> Pos2 {
-    Pos2::new(content_r.center().x, content_r.top() - 6.0)
+    content_r.center()
 }
 
 pub fn dash_params(stroke_width: f32, is_marker: bool) -> (f32, f32) {
@@ -884,8 +924,8 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 pub(super) fn contrasting_fg(c: Color32) -> Color32 {
     let lum = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
-    if lum > 165.0 {
-        Color32::from_rgb(8, 20, 30)
+    if lum > 55.0 {
+        Color32::BLACK
     } else {
         Color32::WHITE
     }

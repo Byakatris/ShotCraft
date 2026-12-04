@@ -25,7 +25,30 @@ pub fn open_log_dir() {
     if !path.exists() {
         append_log_entry(&path, "INFO", "diagnostics", "Log file initialized");
     }
-    crate::capture::open_folder(dir);
+    crate::platform::open_folder(dir);
+}
+
+/// Install a global panic hook so crashes are written to `shotcraft.log`.
+pub fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic payload>");
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        log_error("panic", &format!("thread '{thread}' panicked at {loc}: {msg}"));
+        prev(info);
+    }));
 }
 
 fn append_log_entry(path: &Path, level: &str, context: &str, msg: &str) {

@@ -1,187 +1,565 @@
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
-pub fn draw_move_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let pt = |x: f32, y: f32| Pos2::new(r.left() + r.width() * x, r.top() + r.height() * y);
-    let top = pt(0.24, 0.14);
-    let bot = pt(0.24, 0.80);
-    let notch = pt(0.42, 0.62);
-    let right = pt(0.76, 0.54);
-    let tail_l = pt(0.54, 0.86);
-    let tail_r = pt(0.65, 0.81);
-    let stem = pt(0.50, 0.56);
-
-    p.add(egui::Shape::convex_polygon(vec![top, bot, notch, right], c, Stroke::NONE));
-    p.add(egui::Shape::convex_polygon(
-        vec![notch, tail_l, tail_r, stem],
-        c,
-        Stroke::NONE,
-    ));
+struct IconGrid {
+    origin: Pos2,
+    u: f32,
 }
 
-pub fn draw_pen_icon(p: &egui::Painter, r: Rect, c: Color32, dashed: bool) {
-    let pt = |x: f32, y: f32| Pos2::new(r.left() + r.width() * x, r.top() + r.height() * y);
+impl IconGrid {
+    fn new(r: Rect) -> Self {
+        let side = r.width().min(r.height()).max(1.0);
+        let origin = r.center() - Vec2::splat(side * 0.5);
+        Self {
+            origin,
+            u: side / 24.0,
+        }
+    }
 
-    // Sharp pencil tip at bottom-left
-    let tip = pt(0.15, 0.85);
-    let cone_a = pt(0.21, 0.65);
-    let cone_b = pt(0.35, 0.79);
-    p.add(egui::Shape::closed_line(
-        vec![tip, cone_a, cone_b],
-        Stroke::new(1.5_f32, c),
-    ));
-    // Dark lead dot at the very tip
-    p.add(egui::Shape::convex_polygon(
-        vec![tip, pt(0.18, 0.75), pt(0.25, 0.82)],
-        c,
-        Stroke::NONE,
-    ));
+    fn pt(&self, x: f32, y: f32) -> Pos2 {
+        Pos2::new(self.origin.x + x * self.u, self.origin.y + y * self.u)
+    }
 
-    // Main angled pencil barrel (2 crisp parallel lines + collar)
-    let body_a = pt(0.22, 0.64);
-    let body_b = pt(0.36, 0.78);
-    let top_a = pt(0.67, 0.19);
-    let top_b = pt(0.81, 0.33);
-    p.add(egui::Shape::closed_line(
-        vec![body_a, top_a, top_b, body_b],
-        Stroke::new(1.7_f32, c),
-    ));
-    // Ferrule / eraser band near top-right
-    p.line_segment([pt(0.60, 0.26), pt(0.74, 0.40)], Stroke::new(1.5_f32, c));
-
-    if dashed {
-        let stroke = Stroke::new(1.7_f32, c);
-        p.line_segment([pt(0.29, 0.87), pt(0.41, 0.87)], stroke);
-        p.line_segment([pt(0.51, 0.87), pt(0.63, 0.87)], stroke);
-        p.line_segment([pt(0.73, 0.87), pt(0.85, 0.87)], stroke);
+    fn sw(&self, units: f32) -> f32 {
+        (units * self.u).max(1.25)
     }
 }
 
-/// Wide angled chisel-tip highlighter marker (without underline).
-pub fn draw_marker_icon(p: &egui::Painter, r: Rect, c: Color32, dashed: bool) {
-    let pt = |x: f32, y: f32| Pos2::new(r.left() + r.width() * x, r.top() + r.height() * y);
+fn clean_points(pts: &[Pos2], closed: bool) -> Vec<Pos2> {
+    let mut clean: Vec<Pos2> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if clean.last().is_none_or(|&lp| lp.distance(p) >= 1e-3) {
+            clean.push(p);
+        }
+    }
+    if closed && clean.len() > 2 && clean.first().zip(clean.last()).is_some_and(|(a, b)| a.distance(*b) < 1e-3) {
+        clean.pop();
+    }
+    clean
+}
 
-    // Wide angled rectangular barrel (45 deg)
-    let barrel = vec![
-        pt(0.30, 0.52),
-        pt(0.67, 0.15),
-        pt(0.87, 0.35),
-        pt(0.50, 0.72),
+fn round_corners(pts: &[Pos2], radius: f32, closed: bool) -> Vec<Pos2> {
+    let clean = clean_points(pts, closed);
+    let n = clean.len();
+    if n < 3 || radius <= 0.05 {
+        return clean;
+    }
+
+    const STEPS: usize = 6;
+    let mut out = Vec::with_capacity(n * (STEPS + 1));
+
+    for i in 0..n {
+        if !closed && (i == 0 || i == n - 1) {
+            out.push(clean[i]);
+            continue;
+        }
+        let prev = clean[(i + n - 1) % n];
+        let curr = clean[i];
+        let next = clean[(i + 1) % n];
+        let v_in = curr - prev;
+        let v_out = next - curr;
+        let len_in = v_in.length();
+        let len_out = v_out.length();
+        if len_in < 1e-3 || len_out < 1e-3 {
+            out.push(curr);
+            continue;
+        }
+        let d = radius.min(0.45 * len_in).min(0.45 * len_out);
+        let p_in = curr - (v_in / len_in) * d;
+        let p_out = curr + (v_out / len_out) * d;
+
+        for s in 0..=STEPS {
+            let t = s as f32 / STEPS as f32;
+            let omt = 1.0 - t;
+            let q = Pos2::new(
+                omt * omt * p_in.x + 2.0 * omt * t * curr.x + t * t * p_out.x,
+                omt * omt * p_in.y + 2.0 * omt * t * curr.y + t * t * p_out.y,
+            );
+            if out.last().is_none_or(|&lp| lp.distance(q) >= 1e-3) {
+                out.push(q);
+            }
+        }
+    }
+
+    out
+}
+
+fn premul_color(color: Color32, cov: f32) -> Color32 {
+    let base_a = color.a() as f32 / 255.0;
+    let a = (cov.clamp(0.0, 1.0) * base_a).clamp(0.0, 1.0);
+    Color32::from_rgba_premultiplied(
+        (color.r() as f32 * a).round() as u8,
+        (color.g() as f32 * a).round() as u8,
+        (color.b() as f32 * a).round() as u8,
+        (255.0 * a).round() as u8,
+    )
+}
+
+fn push_vertex(mesh: &mut egui::Mesh, pos: Pos2, color: Color32, cov: f32) -> u32 {
+    let idx = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos,
+        uv: egui::epaint::WHITE_UV,
+        color: premul_color(color, cov),
+    });
+    idx
+}
+
+fn build_round_polyline_mesh(pts: &[Pos2], width: f32, feather: f32, color: Color32) -> egui::Mesh {
+    let clean = clean_points(pts, false);
+    let mut mesh = egui::Mesh::default();
+    if clean.is_empty() {
+        return mesh;
+    }
+
+    let r = (width * 0.5).max(0.25);
+    let feather = feather.max(0.25);
+    let r_in = (r - 0.5 * feather).max(0.0);
+    let r_out = r + 0.5 * feather;
+    let core_cov = if r < 0.5 * feather {
+        (r / (0.5 * feather)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    if clean.len() == 1 {
+        let p = clean[0];
+        let segs = 16usize;
+        let center_idx = push_vertex(&mut mesh, p, color, core_cov);
+        let mut out_ring = Vec::with_capacity(segs);
+        let mut in_ring = Vec::with_capacity(segs);
+        for i in 0..segs {
+            let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let dir = Vec2::new(a.cos(), a.sin());
+            if r_in > 1e-3 {
+                in_ring.push(push_vertex(&mut mesh, p + dir * r_in, color, core_cov));
+            }
+            out_ring.push(push_vertex(&mut mesh, p + dir * r_out, color, 0.0));
+        }
+        for i in 0..segs {
+            let next = (i + 1) % segs;
+            if r_in > 1e-3 {
+                mesh.indices.extend_from_slice(&[
+                    center_idx,
+                    in_ring[i],
+                    in_ring[next],
+                    in_ring[i],
+                    out_ring[i],
+                    out_ring[next],
+                    in_ring[i],
+                    out_ring[next],
+                    in_ring[next],
+                ]);
+            } else {
+                mesh.indices
+                    .extend_from_slice(&[center_idx, out_ring[i], out_ring[next]]);
+            }
+        }
+        return mesh;
+    }
+
+    let n = clean.len();
+    let seg_dirs: Vec<Vec2> = clean
+        .windows(2)
+        .map(|w| (w[1] - w[0]).normalized())
+        .collect();
+
+    struct SliceVerts {
+        out_l: u32,
+        in_l: u32,
+        in_r: u32,
+        out_r: u32,
+    }
+
+    let mut slices = Vec::with_capacity(n);
+    for i in 0..n {
+        let (n_dir, miter) = if i == 0 {
+            let d = seg_dirs[0];
+            (Vec2::new(-d.y, d.x), 1.0_f32)
+        } else if i == n - 1 {
+            let d = seg_dirs[n - 2];
+            (Vec2::new(-d.y, d.x), 1.0_f32)
+        } else {
+            let d0 = seg_dirs[i - 1];
+            let d1 = seg_dirs[i];
+            let n0 = Vec2::new(-d0.y, d0.x);
+            let n1 = Vec2::new(-d1.y, d1.x);
+            let sum = n0 + n1;
+            if sum.length_sq() < 1e-6 {
+                (n0, 1.0_f32)
+            } else {
+                let u_m = sum.normalized();
+                let dot = u_m.dot(n0).max(0.5);
+                let miter = (1.0 / dot).min(1.5);
+                (u_m, miter)
+            }
+        };
+
+        let p = clean[i];
+        let out_l = push_vertex(&mut mesh, p + n_dir * (r_out * miter), color, 0.0);
+        let out_r = push_vertex(&mut mesh, p - n_dir * (r_out * miter), color, 0.0);
+        let (in_l, in_r) = if r_in > 1e-3 {
+            (
+                push_vertex(&mut mesh, p + n_dir * (r_in * miter), color, core_cov),
+                push_vertex(&mut mesh, p - n_dir * (r_in * miter), color, core_cov),
+            )
+        } else {
+            let c = push_vertex(&mut mesh, p, color, core_cov);
+            (c, c)
+        };
+
+        slices.push(SliceVerts {
+            out_l,
+            in_l,
+            in_r,
+            out_r,
+        });
+    }
+
+    for w in slices.windows(2) {
+        let a = &w[0];
+        let b = &w[1];
+        mesh.indices.extend_from_slice(&[
+            a.out_l, a.in_l, b.in_l, a.out_l, b.in_l, b.out_l,
+        ]);
+        if r_in > 1e-3 {
+            mesh.indices.extend_from_slice(&[
+                a.in_l, a.in_r, b.in_r, a.in_l, b.in_r, b.in_l,
+            ]);
+        }
+        mesh.indices.extend_from_slice(&[
+            a.in_r, a.out_r, b.out_r, a.in_r, b.out_r, b.in_r,
+        ]);
+    }
+
+    const CAP_SEGS: usize = 8;
+
+    // Start cap centered at clean[0], welded to slices[0]
+    let p_start = clean[0];
+    let d_start = seg_dirs[0];
+    let n_start = Vec2::new(-d_start.y, d_start.x);
+    let c_start = push_vertex(&mut mesh, p_start, color, core_cov);
+    let mut cap_in = Vec::with_capacity(CAP_SEGS + 1);
+    let mut cap_out = Vec::with_capacity(CAP_SEGS + 1);
+    cap_in.push(slices[0].in_l);
+    cap_out.push(slices[0].out_l);
+    for k in 1..CAP_SEGS {
+        let ang = std::f32::consts::PI * (k as f32 / CAP_SEGS as f32);
+        let dir = n_start * ang.cos() - d_start * ang.sin();
+        if r_in > 1e-3 {
+            cap_in.push(push_vertex(&mut mesh, p_start + dir * r_in, color, core_cov));
+        } else {
+            cap_in.push(c_start);
+        }
+        cap_out.push(push_vertex(&mut mesh, p_start + dir * r_out, color, 0.0));
+    }
+    cap_in.push(slices[0].in_r);
+    cap_out.push(slices[0].out_r);
+
+    for k in 0..CAP_SEGS {
+        if r_in > 1e-3 {
+            mesh.indices.extend_from_slice(&[
+                c_start,
+                cap_in[k],
+                cap_in[k + 1],
+                cap_in[k],
+                cap_out[k],
+                cap_out[k + 1],
+                cap_in[k],
+                cap_out[k + 1],
+                cap_in[k + 1],
+            ]);
+        } else {
+            mesh.indices
+                .extend_from_slice(&[c_start, cap_out[k], cap_out[k + 1]]);
+        }
+    }
+
+    // End cap centered at clean[n - 1], welded to slices[n - 1]
+    let p_end = clean[n - 1];
+    let d_end = seg_dirs[n - 2];
+    let n_end = Vec2::new(-d_end.y, d_end.x);
+    let last_slice = &slices[n - 1];
+    let c_end = push_vertex(&mut mesh, p_end, color, core_cov);
+    let mut e_in = Vec::with_capacity(CAP_SEGS + 1);
+    let mut e_out = Vec::with_capacity(CAP_SEGS + 1);
+    e_in.push(last_slice.in_r);
+    e_out.push(last_slice.out_r);
+    for k in 1..CAP_SEGS {
+        let ang = std::f32::consts::PI * (k as f32 / CAP_SEGS as f32);
+        let dir = -n_end * ang.cos() + d_end * ang.sin();
+        if r_in > 1e-3 {
+            e_in.push(push_vertex(&mut mesh, p_end + dir * r_in, color, core_cov));
+        } else {
+            e_in.push(c_end);
+        }
+        e_out.push(push_vertex(&mut mesh, p_end + dir * r_out, color, 0.0));
+    }
+    e_in.push(last_slice.in_l);
+    e_out.push(last_slice.out_l);
+
+    for k in 0..CAP_SEGS {
+        if r_in > 1e-3 {
+            mesh.indices.extend_from_slice(&[
+                c_end,
+                e_in[k],
+                e_in[k + 1],
+                e_in[k],
+                e_out[k],
+                e_out[k + 1],
+                e_in[k],
+                e_out[k + 1],
+                e_in[k + 1],
+            ]);
+        } else {
+            mesh.indices
+                .extend_from_slice(&[c_end, e_out[k], e_out[k + 1]]);
+        }
+    }
+
+    mesh
+}
+
+fn stroke_round_polyline(
+    p: &egui::Painter,
+    pts: &[Pos2],
+    width: f32,
+    corner_radius: f32,
+    color: Color32,
+) {
+    let rounded = if corner_radius > 0.05 && pts.len() >= 3 {
+        round_corners(pts, corner_radius, false)
+    } else {
+        clean_points(pts, false)
+    };
+    if rounded.is_empty() {
+        return;
+    }
+    let feather = (1.0 / p.ctx().pixels_per_point().max(1.0)).clamp(0.35, 1.0);
+    let mesh = build_round_polyline_mesh(&rounded, width, feather, color);
+    if !mesh.vertices.is_empty() && !mesh.indices.is_empty() {
+        p.add(egui::Shape::mesh(mesh));
+    }
+}
+
+fn stroke_round_segment(p: &egui::Painter, a: Pos2, b: Pos2, width: f32, color: Color32) {
+    stroke_round_polyline(p, &[a, b], width, 0.0, color);
+}
+
+fn stroke_round_closed(
+    p: &egui::Painter,
+    pts: &[Pos2],
+    width: f32,
+    corner_radius: f32,
+    color: Color32,
+) {
+    let rounded = round_corners(pts, corner_radius, true);
+    if rounded.len() >= 3 {
+        p.add(egui::Shape::closed_line(rounded, Stroke::new(width, color)));
+    }
+}
+
+fn stroke_round_arc(
+    p: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    a0: f32,
+    a1: f32,
+    width: f32,
+    color: Color32,
+) {
+    let steps = ((a1 - a0).abs() / 0.22).ceil().clamp(8.0, 32.0) as usize;
+    let mut arc = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+        arc.push(Pos2::new(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
+    }
+    stroke_round_polyline(p, &arc, width, 0.0, color);
+}
+
+fn fill_rounded_convex(p: &egui::Painter, pts: &[Pos2], corner_radius: f32, color: Color32) {
+    let rounded = round_corners(pts, corner_radius, true);
+    if rounded.len() >= 3 {
+        p.add(egui::Shape::convex_polygon(rounded, color, Stroke::NONE));
+    }
+}
+
+pub fn draw_move_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let head = [
+        g.pt(6.0, 3.6),
+        g.pt(6.0, 18.6),
+        g.pt(10.3, 14.3),
+        g.pt(17.8, 12.6),
     ];
-    p.add(egui::Shape::convex_polygon(
-        barrel,
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 205),
-        Stroke::NONE,
-    ));
-
-    // Slanted wide chisel tip at bottom-left
-    let tip = vec![
-        pt(0.27, 0.55),
-        pt(0.47, 0.75),
-        pt(0.25, 0.86),
-        pt(0.14, 0.79),
+    let tail = [
+        g.pt(10.0, 14.0),
+        g.pt(13.1, 20.4),
+        g.pt(15.6, 19.2),
+        g.pt(12.2, 12.9),
     ];
-    p.add(egui::Shape::convex_polygon(tip, c, Stroke::NONE));
+    fill_rounded_convex(p, &head, 1.3 * g.u, c);
+    fill_rounded_convex(p, &tail, 1.1 * g.u, c);
+}
 
+pub fn draw_pen_icon(p: &egui::Painter, r: Rect, c: Color32, dashed: bool) {
+    let g = IconGrid::new(r);
+    let outline = [
+        g.pt(4.2, 17.4),
+        g.pt(5.5, 12.2),
+        g.pt(15.6, 3.1),
+        g.pt(19.5, 7.0),
+        g.pt(9.4, 16.2),
+    ];
+    stroke_round_closed(p, &outline, g.sw(1.9), 1.5 * g.u, c);
+    stroke_round_segment(p, g.pt(13.5, 5.0), g.pt(17.4, 8.9), g.sw(1.7), c);
+    p.circle_filled(g.pt(4.8, 16.8), 1.1 * g.u, c);
+
+    let y = 20.4;
+    let w = g.sw(2.0);
     if dashed {
-        let mark_col = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 190);
-        let stroke = Stroke::new(2.8_f32, mark_col);
-        p.line_segment([pt(0.36, 0.85), pt(0.54, 0.85)], stroke);
-        p.line_segment([pt(0.68, 0.85), pt(0.86, 0.85)], stroke);
+        stroke_round_segment(p, g.pt(7.2, y), g.pt(9.6, y), w, c);
+        stroke_round_segment(p, g.pt(12.2, y), g.pt(14.6, y), w, c);
+        stroke_round_segment(p, g.pt(17.2, y), g.pt(19.6, y), w, c);
+    } else {
+        stroke_round_segment(p, g.pt(7.2, y), g.pt(19.6, y), w, c);
+    }
+}
+
+/// Wide angled chisel-tip highlighter marker with solid/dashed underline.
+pub fn draw_marker_icon(p: &egui::Painter, r: Rect, c: Color32, dashed: bool) {
+    let g = IconGrid::new(r);
+
+    let barrel = [
+        g.pt(7.2, 12.4),
+        g.pt(15.8, 3.8),
+        g.pt(20.4, 8.4),
+        g.pt(11.8, 17.0),
+    ];
+    fill_rounded_convex(
+        p,
+        &barrel,
+        1.6 * g.u,
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 205),
+    );
+
+    let tip = [
+        g.pt(6.6, 13.0),
+        g.pt(11.2, 17.6),
+        g.pt(6.0, 20.2),
+        g.pt(3.6, 18.4),
+    ];
+    fill_rounded_convex(p, &tip, 1.0 * g.u, c);
+
+    let mark_col = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 195);
+    let w = g.sw(3.0);
+    let y = 20.2;
+    if dashed {
+        stroke_round_segment(p, g.pt(9.0, y), g.pt(13.0, y), w, mark_col);
+        stroke_round_segment(p, g.pt(16.2, y), g.pt(20.2, y), w, mark_col);
+    } else {
+        stroke_round_segment(p, g.pt(9.0, y), g.pt(20.2, y), w, mark_col);
     }
 }
 
 pub fn draw_line_icon(p: &egui::Painter, r: Rect, c: Color32, dashed: bool) {
-    let a = Pos2::new(r.left() + r.width() * 0.20, r.bottom() - r.height() * 0.20);
-    let b = Pos2::new(r.right() - r.width() * 0.20, r.top() + r.height() * 0.20);
+    let g = IconGrid::new(r);
+    let a = g.pt(5.0, 19.0);
+    let b = g.pt(19.0, 5.0);
+    let w = g.sw(2.2);
     if dashed {
         let d = b - a;
-        let stroke = Stroke::new(2.1_f32, c);
-        p.line_segment([a, a + d * 0.22], stroke);
-        p.line_segment([a + d * 0.39, a + d * 0.61], stroke);
-        p.line_segment([a + d * 0.78, b], stroke);
+        stroke_round_segment(p, a, a + d * 0.22, w, c);
+        stroke_round_segment(p, a + d * 0.39, a + d * 0.61, w, c);
+        stroke_round_segment(p, a + d * 0.78, b, w, c);
     } else {
-        p.line_segment([a, b], Stroke::new(2.2_f32, c));
+        stroke_round_segment(p, a, b, w, c);
     }
-    p.circle_filled(a, 2.3, c);
-    p.circle_filled(b, 2.3, c);
+    p.circle_filled(a, 2.4 * g.u, c);
+    p.circle_filled(b, 2.4 * g.u, c);
 }
 
 pub fn draw_arrow_icon(p: &egui::Painter, r: Rect, c: Color32, dashed: bool) {
-    let a = Pos2::new(r.left() + r.width() * 0.20, r.bottom() - r.height() * 0.20);
-    let b = Pos2::new(r.right() - r.width() * 0.18, r.top() + r.height() * 0.18);
+    let g = IconGrid::new(r);
+    let a = g.pt(4.5, 19.5);
+    let b = g.pt(19.0, 5.0);
+    let w = g.sw(2.2);
     if dashed {
         let d = b - a;
-        let stroke = Stroke::new(2.1_f32, c);
-        p.line_segment([a, a + d * 0.24], stroke);
-        p.line_segment([a + d * 0.44, a + d * 0.68], stroke);
-        p.line_segment([a + d * 0.84, b], stroke);
+        stroke_round_segment(p, a, a + d * 0.24, w, c);
+        stroke_round_segment(p, a + d * 0.44, a + d * 0.68, w, c);
+        stroke_round_segment(p, a + d * 0.84, b, w, c);
     } else {
-        p.line_segment([a, b], Stroke::new(2.2_f32, c));
+        stroke_round_segment(p, a, b, w, c);
     }
-    p.line_segment(
-        [b, Pos2::new(b.x - r.width() * 0.34, b.y)],
-        Stroke::new(2.2_f32, c),
-    );
-    p.line_segment(
-        [b, Pos2::new(b.x, b.y + r.height() * 0.34)],
-        Stroke::new(2.2_f32, c),
+    stroke_round_polyline(
+        p,
+        &[g.pt(11.5, 5.0), b, g.pt(19.0, 12.5)],
+        w,
+        1.4 * g.u,
+        c,
     );
 }
 
 pub fn draw_text_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let top_y = r.top() + r.height() * 0.22;
-    let bot_y = r.bottom() - r.height() * 0.18;
-    let cx = r.center().x;
-    let left_x = r.left() + r.width() * 0.20;
-    let right_x = r.right() - r.width() * 0.20;
-    p.line_segment([Pos2::new(left_x, top_y), Pos2::new(right_x, top_y)], Stroke::new(2.4_f32, c));
-    p.line_segment([Pos2::new(left_x, top_y), Pos2::new(left_x, top_y + 3.0)], Stroke::new(1.8_f32, c));
-    p.line_segment([Pos2::new(right_x, top_y), Pos2::new(right_x, top_y + 3.0)], Stroke::new(1.8_f32, c));
-    p.line_segment([Pos2::new(cx, top_y), Pos2::new(cx, bot_y)], Stroke::new(2.4_f32, c));
-    p.line_segment(
-        [Pos2::new(cx - r.width() * 0.16, bot_y), Pos2::new(cx + r.width() * 0.16, bot_y)],
-        Stroke::new(2.0_f32, c),
+    let g = IconGrid::new(r);
+    let w = g.sw(2.3);
+    stroke_round_polyline(
+        p,
+        &[g.pt(5.0, 8.0), g.pt(5.0, 5.0), g.pt(19.0, 5.0), g.pt(19.0, 8.0)],
+        w,
+        1.4 * g.u,
+        c,
     );
+    stroke_round_segment(p, g.pt(12.0, 5.5), g.pt(12.0, 19.0), w, c);
+    stroke_round_segment(p, g.pt(8.5, 19.0), g.pt(15.5, 19.0), g.sw(2.1), c);
 }
 
 pub fn draw_ellipse_icon(p: &egui::Painter, r: Rect, c: Color32, filled: bool) {
-    let radius = r.width().min(r.height()) * 0.36;
+    let g = IconGrid::new(r);
+    let radius = 8.2 * g.u;
     if filled {
         p.circle_filled(r.center(), radius, c);
     } else {
-        p.circle_stroke(r.center(), radius, Stroke::new(2.1_f32, c));
+        p.circle_stroke(r.center(), radius, Stroke::new(g.sw(2.2), c));
     }
 }
 
 pub fn draw_rect_icon(p: &egui::Painter, r: Rect, c: Color32, filled: bool) {
-    let box_rect = Rect::from_center_size(r.center(), Vec2::splat(r.width().min(r.height()) * 0.70));
+    let g = IconGrid::new(r);
+    let box_rect = Rect::from_min_max(g.pt(4.0, 4.0), g.pt(20.0, 20.0));
+    let cr = 3.8 * g.u;
     if filled {
-        p.rect_filled(box_rect, 3.0, c);
+        p.rect_filled(box_rect, cr, c);
     } else {
-        p.rect_stroke(box_rect, 3.0, Stroke::new(2.1_f32, c), egui::StrokeKind::Middle);
+        p.rect_stroke(box_rect, cr, Stroke::new(g.sw(2.2), c), egui::StrokeKind::Middle);
     }
 }
 
 pub fn draw_step_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let rad = r.width().min(r.height()) * 0.39;
-    p.circle_stroke(r.center(), rad, Stroke::new(1.9_f32, c));
+    let g = IconGrid::new(r);
+    let rad = 8.8 * g.u;
+    p.circle_stroke(r.center(), rad, Stroke::new(g.sw(2.1), c));
     p.text(
         r.center(),
         egui::Align2::CENTER_CENTER,
         "1",
-        egui::FontId::proportional(11.5),
+        egui::FontId::proportional((12.0 * g.u).max(10.0)),
         c,
     );
 }
 
 /// Google Material `blur_on` style tapered dot grid, or mosaic grid when `pixelate` is true.
 pub fn draw_blur_icon(p: &egui::Painter, r: Rect, c: Color32, pixelate: bool) {
+    let g = IconGrid::new(r);
     if pixelate {
-        let cell = r.width().min(r.height()) * 0.25;
-        let gap = cell * 0.16;
+        let cell = 5.4 * g.u;
+        let sz = Vec2::splat(4.3 * g.u);
+        let cr = 1.4 * g.u;
         let cx = r.center().x;
         let cy = r.center().y;
-        let sz = Vec2::splat((cell - gap).max(2.0));
         for dy in [-1.0_f32, 0.0, 1.0] {
             for dx in [-1.0_f32, 0.0, 1.0] {
                 let alpha = if ((dx + dy).abs() as i32) % 2 == 0 {
@@ -192,7 +570,7 @@ pub fn draw_blur_icon(p: &egui::Painter, r: Rect, c: Color32, pixelate: bool) {
                 let center = Pos2::new(cx + dx * cell, cy + dy * cell);
                 p.rect_filled(
                     Rect::from_center_size(center, sz),
-                    1.0,
+                    cr,
                     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
                 );
             }
@@ -200,18 +578,18 @@ pub fn draw_blur_icon(p: &egui::Painter, r: Rect, c: Color32, pixelate: bool) {
         return;
     }
 
-    let step = r.width().min(r.height()) * 0.27;
+    let step = 5.6 * g.u;
     let cx = r.center().x;
     let cy = r.center().y;
     for dy in [-1.0_f32, 0.0, 1.0] {
         for dx in [-1.0_f32, 0.0, 1.0] {
             let dist = dx.abs() + dy.abs();
             let rad = if dist == 0.0 {
-                2.5
+                2.5 * g.u
             } else if dist == 1.0 {
-                2.0
+                2.0 * g.u
             } else {
-                1.4
+                1.4 * g.u
             };
             let alpha = if dist == 0.0 {
                 255
@@ -231,108 +609,352 @@ pub fn draw_blur_icon(p: &egui::Painter, r: Rect, c: Color32, pixelate: bool) {
 
 /// Smooth Material `undo` curved arrow.
 pub fn draw_undo_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let cx = r.center().x + 1.0;
-    let top_y = r.top() + r.height() * 0.32;
-    let bot_y = r.bottom() - r.height() * 0.26;
-    let left_x = r.left() + r.width() * 0.18;
-    let right_x = r.right() - r.width() * 0.18;
+    let g = IconGrid::new(r);
+    let w = g.sw(2.2);
+    let mut curve = Vec::with_capacity(16);
+    curve.push(g.pt(5.0, 8.5));
+    curve.push(g.pt(14.5, 8.5));
+    let arc_cx = 14.5_f32;
+    let arc_cy = 13.75_f32;
+    let arc_r = 5.25_f32;
+    for i in 1..12 {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 12.0);
+        curve.push(g.pt(arc_cx + arc_r * a.cos(), arc_cy + arc_r * a.sin()));
+    }
+    curve.push(g.pt(14.5, 19.0));
+    curve.push(g.pt(10.0, 19.0));
 
-    let arc = vec![
-        Pos2::new(left_x, top_y),
-        Pos2::new(cx + 2.0, top_y),
-        Pos2::new(right_x, top_y + 3.0),
-        Pos2::new(right_x, (top_y + bot_y) * 0.5 + 1.0),
-        Pos2::new(cx + 2.0, bot_y),
-        Pos2::new(cx - 3.0, bot_y),
-    ];
-    p.add(egui::Shape::line(arc, Stroke::new(2.0_f32, c)));
-    p.line_segment(
-        [Pos2::new(left_x, top_y), Pos2::new(left_x + 4.5, top_y - 4.0)],
-        Stroke::new(2.0_f32, c),
-    );
-    p.line_segment(
-        [Pos2::new(left_x, top_y), Pos2::new(left_x + 4.5, top_y + 4.0)],
-        Stroke::new(2.0_f32, c),
+    stroke_round_polyline(p, &curve, w, 0.0, c);
+    stroke_round_polyline(
+        p,
+        &[g.pt(9.2, 4.3), g.pt(5.0, 8.5), g.pt(9.2, 12.7)],
+        w,
+        1.2 * g.u,
+        c,
     );
 }
 
-/// Smooth Material `redo` curved arrow (mirrored undo).
+/// Smooth Material `redo` curved arrow (exact horizontal mirror of undo).
 pub fn draw_redo_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let cx = r.center().x - 1.0;
-    let top_y = r.top() + r.height() * 0.32;
-    let bot_y = r.bottom() - r.height() * 0.26;
-    let left_x = r.left() + r.width() * 0.18;
-    let right_x = r.right() - r.width() * 0.18;
+    let g = IconGrid::new(r);
+    let w = g.sw(2.2);
+    let mut curve = Vec::with_capacity(16);
+    curve.push(g.pt(19.0, 8.5));
+    curve.push(g.pt(9.5, 8.5));
+    let arc_cx = 9.5_f32;
+    let arc_cy = 13.75_f32;
+    let arc_r = 5.25_f32;
+    for i in 1..12 {
+        let a = -std::f32::consts::FRAC_PI_2 - std::f32::consts::PI * (i as f32 / 12.0);
+        curve.push(g.pt(arc_cx + arc_r * a.cos(), arc_cy + arc_r * a.sin()));
+    }
+    curve.push(g.pt(9.5, 19.0));
+    curve.push(g.pt(14.0, 19.0));
 
-    let arc = vec![
-        Pos2::new(right_x, top_y),
-        Pos2::new(cx - 2.0, top_y),
-        Pos2::new(left_x, top_y + 3.0),
-        Pos2::new(left_x, (top_y + bot_y) * 0.5 + 1.0),
-        Pos2::new(cx - 2.0, bot_y),
-        Pos2::new(cx + 3.0, bot_y),
-    ];
-    p.add(egui::Shape::line(arc, Stroke::new(2.0_f32, c)));
-    p.line_segment(
-        [Pos2::new(right_x, top_y), Pos2::new(right_x - 4.5, top_y - 4.0)],
-        Stroke::new(2.0_f32, c),
-    );
-    p.line_segment(
-        [Pos2::new(right_x, top_y), Pos2::new(right_x - 4.5, top_y + 4.0)],
-        Stroke::new(2.0_f32, c),
+    stroke_round_polyline(p, &curve, w, 0.0, c);
+    stroke_round_polyline(
+        p,
+        &[g.pt(14.8, 4.3), g.pt(19.0, 8.5), g.pt(14.8, 12.7)],
+        w,
+        1.2 * g.u,
+        c,
     );
 }
 
 /// Material `content_copy` icon.
 pub fn draw_copy_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let w = r.width() * 0.50;
-    let h = r.height() * 0.58;
-    let back = Rect::from_min_size(
-        Pos2::new(r.left() + r.width() * 0.16, r.top() + r.height() * 0.12),
-        Vec2::new(w, h),
-    );
-    let front = Rect::from_min_size(
-        Pos2::new(r.left() + r.width() * 0.34, r.top() + r.height() * 0.30),
-        Vec2::new(w, h),
-    );
+    let g = IconGrid::new(r);
+    let back = Rect::from_min_max(g.pt(4.0, 3.2), g.pt(15.6, 16.6));
+    let front = Rect::from_min_max(g.pt(8.4, 7.4), g.pt(20.0, 20.8));
+    let cr = 2.8 * g.u;
     p.rect_stroke(
         back,
-        2.5,
-        Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 185)),
+        cr,
+        Stroke::new(g.sw(1.8), Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 180)),
         egui::StrokeKind::Middle,
     );
-    p.rect_filled(front, 2.5, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 50));
-    p.rect_stroke(front, 2.5, Stroke::new(1.7_f32, c), egui::StrokeKind::Middle);
+    p.rect_filled(front, cr, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 50));
+    p.rect_stroke(front, cr, Stroke::new(g.sw(1.9), c), egui::StrokeKind::Middle);
 }
 
 /// Material `download` / save-to-desktop icon.
 pub fn draw_save_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let cx = r.center().x;
-    let top = Pos2::new(cx, r.top() + r.height() * 0.16);
-    let mid = Pos2::new(cx, r.bottom() - r.height() * 0.34);
-    p.line_segment([top, mid], Stroke::new(2.0_f32, c));
-    p.line_segment(
-        [mid, Pos2::new(cx - 4.5, mid.y - 4.5)],
-        Stroke::new(2.0_f32, c),
+    let g = IconGrid::new(r);
+    let w = g.sw(2.1);
+    stroke_round_segment(p, g.pt(12.0, 4.0), g.pt(12.0, 15.0), w, c);
+    stroke_round_polyline(
+        p,
+        &[g.pt(7.5, 10.8), g.pt(12.0, 15.3), g.pt(16.5, 10.8)],
+        w,
+        1.3 * g.u,
+        c,
     );
-    p.line_segment(
-        [mid, Pos2::new(cx + 4.5, mid.y - 4.5)],
-        Stroke::new(2.0_f32, c),
-    );
-    let y = r.bottom() - r.height() * 0.18;
-    p.add(egui::Shape::line(
-        vec![
-            Pos2::new(r.left() + r.width() * 0.18, y - 3.5),
-            Pos2::new(r.left() + r.width() * 0.18, y),
-            Pos2::new(r.right() - r.width() * 0.18, y),
-            Pos2::new(r.right() - r.width() * 0.18, y - 3.5),
+    stroke_round_polyline(
+        p,
+        &[
+            g.pt(4.5, 15.5),
+            g.pt(4.5, 19.5),
+            g.pt(19.5, 19.5),
+            g.pt(19.5, 15.5),
         ],
-        Stroke::new(1.9_f32, c),
-    ));
+        w,
+        2.4 * g.u,
+        c,
+    );
 }
 
 pub fn draw_close_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let s = r.shrink(r.width() * 0.22);
-    p.line_segment([s.left_top(), s.right_bottom()], Stroke::new(2.0_f32, c));
-    p.line_segment([s.right_top(), s.left_bottom()], Stroke::new(2.0_f32, c));
+    let g = IconGrid::new(r);
+    let w = g.sw(2.2);
+    stroke_round_segment(p, g.pt(6.0, 6.0), g.pt(18.0, 18.0), w, c);
+    stroke_round_segment(p, g.pt(18.0, 6.0), g.pt(6.0, 18.0), w, c);
+}
+
+pub fn draw_tray_fullscreen_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let w = g.sw(2.2);
+    let cr = 2.6 * g.u;
+    stroke_round_polyline(p, &[g.pt(3.5, 8.5), g.pt(3.5, 3.5), g.pt(8.5, 3.5)], w, cr, c);
+    stroke_round_polyline(p, &[g.pt(15.5, 3.5), g.pt(20.5, 3.5), g.pt(20.5, 8.5)], w, cr, c);
+    stroke_round_polyline(p, &[g.pt(3.5, 15.5), g.pt(3.5, 20.5), g.pt(8.5, 20.5)], w, cr, c);
+    stroke_round_polyline(p, &[g.pt(15.5, 20.5), g.pt(20.5, 20.5), g.pt(20.5, 15.5)], w, cr, c);
+}
+
+pub fn draw_tray_area_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let w = g.sw(2.1);
+    let cr = 2.4 * g.u;
+    stroke_round_polyline(p, &[g.pt(3.5, 7.2), g.pt(3.5, 3.5), g.pt(7.2, 3.5)], w, cr, c);
+    stroke_round_polyline(p, &[g.pt(16.8, 3.5), g.pt(20.5, 3.5), g.pt(20.5, 7.2)], w, cr, c);
+    stroke_round_polyline(p, &[g.pt(3.5, 16.8), g.pt(3.5, 20.5), g.pt(7.2, 20.5)], w, cr, c);
+    stroke_round_polyline(p, &[g.pt(16.8, 20.5), g.pt(20.5, 20.5), g.pt(20.5, 16.8)], w, cr, c);
+
+    stroke_round_segment(p, g.pt(10.7, 3.5), g.pt(13.3, 3.5), w, c);
+    stroke_round_segment(p, g.pt(10.7, 20.5), g.pt(13.3, 20.5), w, c);
+    stroke_round_segment(p, g.pt(3.5, 10.7), g.pt(3.5, 13.3), w, c);
+    stroke_round_segment(p, g.pt(20.5, 10.7), g.pt(20.5, 13.3), w, c);
+
+    stroke_round_segment(p, g.pt(9.0, 12.0), g.pt(15.0, 12.0), w, c);
+    stroke_round_segment(p, g.pt(12.0, 9.0), g.pt(12.0, 15.0), w, c);
+}
+
+pub fn draw_tray_window_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let win_r = Rect::from_min_max(g.pt(3.0, 4.0), g.pt(21.0, 20.0));
+    p.rect_stroke(win_r, 3.4 * g.u, Stroke::new(g.sw(2.1), c), egui::StrokeKind::Middle);
+    stroke_round_segment(p, g.pt(3.5, 9.0), g.pt(20.5, 9.0), g.sw(1.8), c);
+    p.circle_filled(g.pt(6.4, 6.5), 1.05 * g.u, c);
+    p.circle_filled(g.pt(9.4, 6.5), 1.05 * g.u, c);
+}
+
+pub fn draw_tray_live_draw_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let outline = [
+        g.pt(4.0, 20.0),
+        g.pt(5.4, 14.4),
+        g.pt(15.8, 4.0),
+        g.pt(20.0, 8.2),
+        g.pt(9.6, 18.6),
+    ];
+    stroke_round_closed(p, &outline, g.sw(2.1), 1.6 * g.u, c);
+    stroke_round_segment(p, g.pt(13.5, 6.3), g.pt(17.7, 10.5), g.sw(1.9), c);
+}
+
+pub fn draw_tray_folder_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let pts = [
+        g.pt(3.0, 19.0),
+        g.pt(3.0, 5.5),
+        g.pt(9.8, 5.5),
+        g.pt(12.0, 8.2),
+        g.pt(21.0, 8.2),
+        g.pt(21.0, 19.0),
+    ];
+    stroke_round_closed(p, &pts, g.sw(2.1), 2.4 * g.u, c);
+}
+
+pub fn draw_tray_settings_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let center = g.pt(12.0, 12.0);
+    p.circle_stroke(center, 6.2 * g.u, Stroke::new(g.sw(2.1), c));
+    p.circle_stroke(center, 2.4 * g.u, Stroke::new(g.sw(2.0), c));
+
+    let tooth_w = g.sw(2.4);
+    for i in 0..8 {
+        let a = (i as f32 / 8.0) * std::f32::consts::TAU;
+        let dir = Vec2::new(a.cos(), a.sin());
+        let p0 = center + dir * (6.4 * g.u);
+        let p1 = center + dir * (8.8 * g.u);
+        stroke_round_segment(p, p0, p1, tooth_w, c);
+    }
+}
+
+pub fn draw_tray_update_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let center = g.pt(12.0, 12.0);
+    let rad = 7.5 * g.u;
+    let w = g.sw(2.1);
+
+    let a_start = 45.0_f32.to_radians();
+    let a_head = -40.0_f32.to_radians();
+    let a_end = a_head + std::f32::consts::TAU;
+    stroke_round_arc(p, center, rad, a_start, a_end, w, c);
+
+    // Geometrically tangent-aligned chevron at the leading tip (a_head, clockwise sweep)
+    let tip = center + Vec2::new(a_head.cos(), a_head.sin()) * rad;
+    let tan = Vec2::new(-a_head.sin(), a_head.cos()).normalized();
+    let rad_v = Vec2::new(a_head.cos(), a_head.sin()).normalized();
+    let wing_len = 4.2 * g.u;
+    let wing_ang = 42.0_f32.to_radians();
+    let c_w = wing_ang.cos();
+    let s_w = wing_ang.sin();
+    let back = -tan;
+    let wing_1 = tip + (back * c_w + rad_v * s_w) * wing_len;
+    let wing_2 = tip + (back * c_w - rad_v * s_w) * wing_len;
+    stroke_round_polyline(p, &[wing_1, tip, wing_2], w, 1.1 * g.u, c);
+}
+
+pub fn draw_tray_quit_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let center = g.pt(12.0, 12.6);
+    let rad = 7.2 * g.u;
+    let w = g.sw(2.2);
+    let a0 = -50.0_f32.to_radians();
+    let a1 = 230.0_f32.to_radians();
+    stroke_round_arc(p, center, rad, a0, a1, w, c);
+    stroke_round_segment(p, g.pt(12.0, 3.6), g.pt(12.0, 11.4), w, c);
+}
+
+pub fn draw_settings_lang_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let center = g.pt(12.0, 12.0);
+    let rad = 8.2 * g.u;
+    p.circle_stroke(center, rad, Stroke::new(g.sw(2.0), c));
+    stroke_round_segment(p, g.pt(4.0, 12.0), g.pt(20.0, 12.0), g.sw(1.6), c);
+
+    let rx = 3.8 * g.u;
+    let ry = 8.2 * g.u;
+    let mut meridian = Vec::with_capacity(24);
+    for i in 0..24 {
+        let a = (i as f32 / 24.0) * std::f32::consts::TAU;
+        meridian.push(Pos2::new(center.x + rx * a.cos(), center.y + ry * a.sin()));
+    }
+    stroke_round_closed(p, &meridian, g.sw(1.6), 0.0, c);
+}
+
+pub fn draw_settings_layout_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let frame = Rect::from_min_max(g.pt(3.0, 4.0), g.pt(21.0, 20.0));
+    p.rect_stroke(frame, 3.4 * g.u, Stroke::new(g.sw(2.0), c), egui::StrokeKind::Middle);
+
+    let dock = Rect::from_min_max(g.pt(6.0, 13.5), g.pt(18.0, 17.5));
+    let dock_bg = Color32::from_rgba_unmultiplied(
+        c.r(),
+        c.g(),
+        c.b(),
+        ((c.a() as f32) * 0.35).round() as u8,
+    );
+    p.rect_filled(dock, 2.0 * g.u, dock_bg);
+
+    for x in [8.5_f32, 12.0, 15.5] {
+        p.circle_filled(g.pt(x, 15.5), 1.05 * g.u, c);
+    }
+}
+
+pub fn draw_settings_bg_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let back = Rect::from_min_max(g.pt(3.5, 3.5), g.pt(14.5, 14.5));
+    let front = Rect::from_min_max(g.pt(9.5, 9.5), g.pt(20.5, 20.5));
+    let cr = 3.0 * g.u;
+    let soft_a = ((c.a() as f32) * 0.65).round() as u8;
+    p.rect_stroke(
+        back,
+        cr,
+        Stroke::new(g.sw(1.8), Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), soft_a)),
+        egui::StrokeKind::Middle,
+    );
+    p.rect_filled(front, cr, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 65));
+    p.rect_stroke(front, cr, Stroke::new(g.sw(2.0), c), egui::StrokeKind::Middle);
+}
+
+pub fn draw_settings_accent_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let center = g.pt(12.0, 12.0);
+    p.circle_stroke(center, 8.0 * g.u, Stroke::new(g.sw(2.1), c));
+    p.circle_filled(center, 4.0 * g.u, c);
+}
+
+pub fn draw_settings_angle_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let up = g.pt(15.0, 5.2);
+    let vertex = g.pt(4.5, 19.0);
+    let right = g.pt(19.5, 19.0);
+    stroke_round_polyline(p, &[up, vertex, right], g.sw(2.1), 2.0 * g.u, c);
+
+    let a_end = (up - vertex).y.atan2((up - vertex).x);
+    stroke_round_arc(p, vertex, 7.8 * g.u, 0.0, a_end, g.sw(1.8), c);
+}
+
+pub fn draw_settings_keyboard_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let box_r = Rect::from_min_max(g.pt(2.5, 5.5), g.pt(21.5, 18.5));
+    p.rect_stroke(box_r, 3.2 * g.u, Stroke::new(g.sw(2.0), c), egui::StrokeKind::Middle);
+
+    let dot_r = 1.0 * g.u;
+    for col in [6.5_f32, 10.2, 13.8, 17.5] {
+        p.circle_filled(g.pt(col, 9.8), dot_r, c);
+    }
+    stroke_round_segment(p, g.pt(8.0, 14.4), g.pt(16.0, 14.4), g.sw(2.0), c);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_corners_smooths_right_angle_and_preserves_endpoints() {
+        let pts = [Pos2::new(0.0, 10.0), Pos2::new(0.0, 0.0), Pos2::new(10.0, 0.0)];
+        let open = round_corners(&pts, 3.0, false);
+        assert!(open.len() > 3);
+        assert_eq!(open.first().copied(), Some(pts[0]));
+        assert_eq!(open.last().copied(), Some(pts[2]));
+        // Rounded arc pulls inward away from the sharp (0, 0) corner
+        let min_dist_to_corner = open
+            .iter()
+            .map(|p| p.distance(pts[1]))
+            .fold(f32::INFINITY, f32::min);
+        assert!(min_dist_to_corner > 0.5 && min_dist_to_corner < 3.0);
+
+        let sq = [
+            Pos2::new(0.0, 0.0),
+            Pos2::new(10.0, 0.0),
+            Pos2::new(10.0, 10.0),
+            Pos2::new(0.0, 10.0),
+        ];
+        let closed = round_corners(&sq, 2.5, true);
+        assert_eq!(closed.len(), 28);
+    }
+
+    #[test]
+    fn build_round_polyline_mesh_produces_valid_geometry_and_caps() {
+        let pts = [Pos2::new(2.0, 2.0), Pos2::new(10.0, 2.0), Pos2::new(10.0, 10.0)];
+        let mesh = build_round_polyline_mesh(
+            &pts,
+            2.2,
+            0.8,
+            Color32::from_rgba_unmultiplied(120, 200, 240, 175),
+        );
+        assert!(mesh.vertices.len() >= 20);
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+        let max_idx = mesh.indices.iter().copied().max().unwrap_or(0) as usize;
+        assert!(max_idx < mesh.vertices.len());
+        for v in &mesh.vertices {
+            assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+        }
+        // Single-point cap fallback produces a complete anti-aliased disc
+        let dot = build_round_polyline_mesh(&[Pos2::new(5.0, 5.0)], 3.0, 0.8, Color32::WHITE);
+        assert!(dot.vertices.len() >= 17);
+        assert_eq!(dot.indices.len() % 3, 0);
+    }
 }

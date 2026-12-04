@@ -233,12 +233,12 @@ jobs:
             "- **Checksums:** \`SHA256SUMS.txt\` (with optional \`SHA256SUMS.txt.sig\` Ed25519 signature)" \
             "" \
             "### Highlights" \
-            "- Hardened **Auto-Updater** with Ed25519 signature verification (\`ed25519-dalek\`), \`sha2\` + \`serde_json\`, typed \`UpdaterError\`, and preserved macOS Gatekeeper integrity" \
-            "- Modular overlay state (\`ToolState\`, \`UndoHistory\`, \`BlurCache\`, \`InteractionState\`) with deduplicated 50-step Undo/Redo" \
-            "- Overflow-safe \`i64\` multi-monitor virtual bounds (\`VirtualBounds\`, \`ScreenMetrics\`) and shared \`TextLayout\` + arrow geometry across live & export rendering" \
-            "- Documented \`// SAFETY:\` invariants on all \`unsafe\` FFI/GL blocks and named AppKit window/GL constants" \
-            "- Tight-stride dashed mode (\`Cmd/Ctrl\`) for **Pen**, **Marker**, **Line**, and **Arrow**; 2-point independent move handles for **Text** callouts" \
-            "- **Gaussian Blur** & **Pixelate**, vector **Step** numbering, **Screen Draw**, and 10 UI languages (\`En, Uk, Es, Fr, De, Pl, It, Pt, Tr, Nl\`)" \
+            "- Native platform & DXGI Desktop Duplication capture pipeline with zero-delay \`WDA_EXCLUDEFROMCAPTURE\` on Windows, multi-monitor lazy region cropping, and multi-format PNG + \`CF_DIB\` clipboard" \
+            "- DirectComposition + \`WGL_NV_DX_interop2\` transparent GPU presentation on Windows with automatic \`UpdateLayeredWindow\` fallback" \
+            "- Pure-Rust \`ureq\` (\`rustls\`) Auto-Updater with ETag caching, live streaming progress bar, SHA-256 verification, and zero-script NSIS relaunch" \
+            "- JSON settings (\`settings.json\`) with automatic legacy \`settings.conf\` migration, **Export Format** selector (\`PNG | JPEG | WebP\`), and **Launch at startup** toggle" \
+            "- Expanded hotkeys (\`PrintScreen\`, \`F1–F12\`, \`Insert/Home/End/PgUp/PgDn\`, \`Numpad0–9\`) with conflict/occupied registration warnings" \
+            "- Command-based 50-step Undo/Redo, \`fontdb\` system font discovery, single-instance guard, and panic crash logging" \
             > RELEASE_NOTES.md
 
           if gh release view "${TAG}" >/dev/null 2>&1; then

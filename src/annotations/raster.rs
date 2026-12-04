@@ -297,7 +297,7 @@ pub fn render_export(
                     cx,
                     cy,
                     rad + 0.75 * scale_factor,
-                    Rgba([255, 255, 255, 255]),
+                    Rgba([0, 0, 0, 255]),
                 );
                 raster_disc(&mut out, cx, cy, rad, to_rgba(*color, 255));
                 let fg = to_rgba(contrasting_fg(*color), 255);
@@ -556,6 +556,16 @@ pub fn bake_blur_patch(
         );
     }
     egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+}
+
+/// Crop `source` only to `rect` and apply strong frosted-glass blur on demand (zero full-screen blur cost).
+pub fn bake_text_blur_patch(
+    source: &RgbaImage,
+    rect: Rect,
+    scale_factor: f32,
+    prior: &[Annotation],
+) -> egui::ColorImage {
+    bake_blur_patch(source, rect, scale_factor, 18.0, false, prior)
 }
 
 /// Irreversible mosaic pixelation over `[x0..x1, y0..y1]`.

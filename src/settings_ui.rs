@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{CornerRadius, Pos2, Rect, Stroke, Vec2};
@@ -9,19 +8,21 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{WindowAttributes, WindowId};
 
-use crate::annotations::ROBOTO_FONT_BYTES;
-use crate::capture::pick_folder_dialog;
+use crate::app::AppEvent;
 use crate::diagnostics;
-use crate::gl_window::{GlEguiWindow, WindowChrome};
+use crate::export::ExportFormat;
+use crate::icons;
 use crate::material::{
-    m3_accent_slider, m3_bg_slider, morph_radius, spring_animate, spring_scale, ThemeColors,
+    m3_accent_slider, m3_bg_slider, morph_radius, spring_animate, spring_reset, spring_scale,
+    ThemeColors,
 };
+use crate::platform::{is_launch_at_startup, pick_folder_dialog, set_launch_at_startup};
+use crate::render::{cached_base_font_definitions, GlEguiWindow, WindowChrome};
 use crate::settings::{
     default_desktop_dir, AppSettings, HotkeyCode, HotkeySlot, HotkeySpec, Language, Strings,
     TextFont, ToolbarLayout,
 };
 use crate::updater::UpdateState;
-use crate::AppEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsOutcome {
@@ -51,6 +52,8 @@ pub struct SettingsWindow {
     modifiers: ModifiersState,
     recording: Option<HotkeySlot>,
     hotkey_warning: Option<(String, Instant)>,
+    hk_failed: [bool; 4],
+    launch_at_startup: bool,
     picking_folder: bool,
     lang_dropdown_open: bool,
     font_dropdown_open: bool,
@@ -79,11 +82,11 @@ impl SettingsWindow {
         let t = Strings::for_lang(lang);
         let title = format!("ShotCraft v{} — {}", env!("CARGO_PKG_VERSION"), t.settings_title);
         let is_wayland = detect_wayland();
-        let height = if is_wayland { 778.0 } else { 758.0 };
+        let height = if is_wayland { 845.0 } else { 825.0 };
         let win_attrs = WindowAttributes::default()
             .with_title(title)
             .with_resizable(false)
-            .with_inner_size(LogicalSize::new(500.0, height));
+            .with_inner_size(LogicalSize::new(520.0, height));
 
         let gl_win = GlEguiWindow::open(
             event_loop,
@@ -92,6 +95,7 @@ impl SettingsWindow {
             false,
             configure_m3_fonts,
         )?;
+        let launch_at_startup = is_launch_at_startup();
         gl_win.window.focus_window();
         gl_win.window.request_redraw();
 
@@ -101,6 +105,8 @@ impl SettingsWindow {
             modifiers: ModifiersState::empty(),
             recording: None,
             hotkey_warning: None,
+            hk_failed: [false; 4],
+            launch_at_startup,
             picking_folder: false,
             lang_dropdown_open: false,
             font_dropdown_open: false,
@@ -112,6 +118,11 @@ impl SettingsWindow {
             is_wayland,
             update_state,
         })
+    }
+
+    pub fn set_hotkey_failures(&mut self, failed: [bool; 4]) {
+        self.hk_failed = failed;
+        self.gl_win.window.request_redraw();
     }
 
     pub fn set_update_state(&mut self, state: UpdateState) {
@@ -208,7 +219,7 @@ impl SettingsWindow {
                         super_key: self.modifiers.super_key(),
                         key: hk_code,
                     };
-                    if !spec.has_modifier() {
+                    if !spec.is_valid_hotkey() {
                         self.hotkey_warning =
                             Some((Strings::with_mod(t.hotkey_need_modifier), Instant::now()));
                         self.recording = None;
@@ -283,41 +294,52 @@ impl SettingsWindow {
                 .frame(
                     egui::Frame::NONE
                         .fill(theme.surface)
-                        .inner_margin(egui::Margin::same(18)),
+                        .inner_margin(egui::Margin::same(12)),
                 )
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(
-                                egui::RichText::new(t.settings_title)
-                                    .size(20.0)
-                                    .color(theme.on_surface)
-                                    .strong(),
-                            );
-                            ui.add_space(12.0);
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.horizontal(|ui| {
+                                        icon_label(
+                                            ui,
+                                            icons::draw_tray_settings_icon,
+                                            t.settings_title,
+                                            20.0,
+                                            theme.accent,
+                                            theme.on_surface,
+                                            true,
+                                        );
+                                    });
+                                    ui.add_space(12.0);
 
-                            outcome = outcome.merge(self.draw_interface_card(
-                                ui,
-                                settings,
-                                t,
-                                &theme,
-                                &mut dropdown_anchor,
-                                &mut font_anchor,
-                            ));
-                            ui.add_space(10.0);
+                                    outcome = outcome.merge(self.draw_interface_card(
+                                        ui,
+                                        settings,
+                                        t,
+                                        &theme,
+                                        &mut dropdown_anchor,
+                                        &mut font_anchor,
+                                    ));
+                                    ui.add_space(10.0);
 
-                            outcome = outcome.merge(self.draw_theme_card(ui, settings, t, &theme));
-                            ui.add_space(10.0);
+                                    outcome = outcome
+                                        .merge(self.draw_theme_card(ui, settings, t, &theme));
+                                    ui.add_space(10.0);
 
-                            outcome = outcome.merge(self.draw_folder_card(ui, settings, t, &theme));
-                            ui.add_space(10.0);
+                                    outcome = outcome
+                                        .merge(self.draw_folder_card(ui, settings, t, &theme));
+                                    ui.add_space(10.0);
 
-                            self.draw_hotkeys_card(ui, settings, t, &theme);
-                            ui.add_space(10.0);
+                                    self.draw_hotkeys_card(ui, settings, t, &theme);
+                                    ui.add_space(10.0);
 
-                            self.draw_updates_card(ui, t, &theme);
+                                    self.draw_updates_card(ui, t, &theme);
+                                });
                         });
                 });
 
@@ -426,12 +448,17 @@ impl SettingsWindow {
         font_anchor: &mut Rect,
     ) -> SettingsOutcome {
         let mut outcome = SettingsOutcome::KeepOpen;
+        let icon_col = muted_text_color(theme.on_surface);
         m3_card(ui, theme, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t.settings_lang)
-                        .size(14.0)
-                        .color(theme.on_surface),
+                icon_label(
+                    ui,
+                    icons::draw_settings_lang_icon,
+                    t.settings_lang,
+                    14.0,
+                    icon_col,
+                    theme.on_surface,
+                    false,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let arrow = if self.lang_dropdown_open { "^" } else { "v" };
@@ -452,10 +479,14 @@ impl SettingsWindow {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t.settings_text_font)
-                        .size(13.5)
-                        .color(theme.on_surface),
+                icon_label(
+                    ui,
+                    icons::draw_text_icon,
+                    t.settings_text_font,
+                    13.5,
+                    icon_col,
+                    theme.on_surface,
+                    false,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let arrow = if self.font_dropdown_open { "^" } else { "v" };
@@ -476,10 +507,14 @@ impl SettingsWindow {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t.settings_toolbar_layout)
-                        .size(13.5)
-                        .color(theme.on_surface),
+                icon_label(
+                    ui,
+                    icons::draw_settings_layout_icon,
+                    t.settings_toolbar_layout,
+                    13.5,
+                    icon_col,
+                    theme.on_surface,
+                    false,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (seg_rect, _) =
@@ -498,8 +533,8 @@ impl SettingsWindow {
                         ui.ctx(),
                         egui::Id::new("settings_layout_slide"),
                         if is_vert { 1.0 } else { 0.0 },
-                        0.26,
-                        0.72,
+                        0.38,
+                        0.78,
                     )
                     .clamp(-0.04, 1.04);
                     let half_w = seg_rect.width() * 0.5;
@@ -566,6 +601,59 @@ impl SettingsWindow {
                     }
                 });
             });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                icon_label(
+                    ui,
+                    icons::draw_tray_settings_icon,
+                    t.settings_launch_at_startup,
+                    13.5,
+                    icon_col,
+                    theme.on_surface,
+                    false,
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let on = self.launch_at_startup;
+                    let (sw_rect, sw_resp) =
+                        ui.allocate_exact_size(Vec2::new(44.0, 24.0), egui::Sense::click());
+                    let anim_t = spring_animate(
+                        ui.ctx(),
+                        egui::Id::new("settings_autostart_sw"),
+                        if on { 1.0 } else { 0.0 },
+                        0.32,
+                        0.82,
+                    )
+                    .clamp(0.0, 1.0);
+                    let track_bg = if on {
+                        theme.accent
+                    } else {
+                        theme.surface_container_high
+                    };
+                    ui.painter().rect_filled(sw_rect, 12.0, track_bg);
+                    if !on {
+                        ui.painter().rect_stroke(
+                            sw_rect,
+                            12.0,
+                            Stroke::new(1.0_f32, theme.outline),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let knob_x = sw_rect.left() + 12.0 + anim_t * (sw_rect.width() - 24.0);
+                    let knob_col = if on { theme.on_accent } else { theme.on_surface };
+                    ui.painter().circle_filled(
+                        Pos2::new(knob_x, sw_rect.center().y),
+                        if sw_resp.hovered() { 8.5 } else { 7.5 },
+                        knob_col,
+                    );
+                    if sw_resp.clicked() {
+                        let next = !on;
+                        match set_launch_at_startup(next) {
+                            Ok(()) => self.launch_at_startup = next,
+                            Err(e) => diagnostics::log_error("autostart", &e),
+                        }
+                    }
+                });
+            });
         });
         outcome
     }
@@ -578,12 +666,17 @@ impl SettingsWindow {
         theme: &ThemeColors,
     ) -> SettingsOutcome {
         let mut outcome = SettingsOutcome::KeepOpen;
+        let icon_col = muted_text_color(theme.on_surface);
         m3_card(ui, theme, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t.settings_bg_color)
-                        .size(13.5)
-                        .color(theme.on_surface),
+                icon_label(
+                    ui,
+                    icons::draw_settings_bg_icon,
+                    t.settings_bg_color,
+                    13.5,
+                    icon_col,
+                    theme.on_surface,
+                    false,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (changed, committed) = m3_bg_slider(ui, &mut settings.bg_color_pos, theme);
@@ -600,10 +693,14 @@ impl SettingsWindow {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t.settings_accent_color)
-                        .size(13.5)
-                        .color(theme.on_surface),
+                icon_label(
+                    ui,
+                    icons::draw_settings_accent_icon,
+                    t.settings_accent_color,
+                    13.5,
+                    theme.accent,
+                    theme.on_surface,
+                    false,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (changed, committed) =
@@ -621,10 +718,14 @@ impl SettingsWindow {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t.settings_shift_angle)
-                        .size(13.5)
-                        .color(theme.on_surface),
+                icon_label(
+                    ui,
+                    icons::draw_settings_angle_icon,
+                    t.settings_shift_angle,
+                    13.5,
+                    icon_col,
+                    theme.on_surface,
+                    false,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if angle_step_widget(
@@ -658,12 +759,17 @@ impl SettingsWindow {
         theme: &ThemeColors,
     ) -> SettingsOutcome {
         let mut outcome = SettingsOutcome::KeepOpen;
+        let icon_col = muted_text_color(theme.on_surface);
         m3_card(ui, theme, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t.settings_folder)
-                        .size(13.5)
-                        .color(theme.on_surface),
+                icon_label(
+                    ui,
+                    icons::draw_tray_folder_icon,
+                    t.settings_folder,
+                    13.5,
+                    icon_col,
+                    theme.on_surface,
+                    false,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let can_pick = !self.picking_folder;
@@ -695,6 +801,63 @@ impl SettingsWindow {
                     }
                 });
             });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                icon_label(
+                    ui,
+                    icons::draw_settings_accent_icon,
+                    t.settings_export_format,
+                    13.5,
+                    icon_col,
+                    theme.on_surface,
+                    false,
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (seg_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(186.0, 28.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(seg_rect, 14.0, theme.surface_container_high);
+                    ui.painter().rect_stroke(
+                        seg_rect,
+                        14.0,
+                        Stroke::new(1.0_f32, theme.outline),
+                        egui::StrokeKind::Inside,
+                    );
+                    let seg_w = seg_rect.width() / 3.0;
+                    for (i, &fmt) in ExportFormat::ALL.iter().enumerate() {
+                        let btn_rect = Rect::from_min_size(
+                            Pos2::new(seg_rect.left() + seg_w * i as f32, seg_rect.top()),
+                            Vec2::new(seg_w, seg_rect.height()),
+                        );
+                        let resp = ui.interact(
+                            btn_rect,
+                            egui::Id::new(("settings_fmt", i)),
+                            egui::Sense::click(),
+                        );
+                        let selected = settings.export_format == fmt;
+                        if selected {
+                            let pill = btn_rect.shrink(2.0);
+                            ui.painter().rect_filled(pill, 12.0, theme.accent);
+                        }
+                        ui.painter().text(
+                            btn_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            fmt.label(),
+                            egui::FontId::proportional(11.5),
+                            if selected {
+                                theme.on_accent
+                            } else {
+                                theme.on_surface
+                            },
+                        );
+                        if resp.clicked() && !selected {
+                            settings.export_format = fmt;
+                            settings.save();
+                            outcome = SettingsOutcome::PrefsChanged;
+                        }
+                    }
+                });
+            });
         });
         outcome
     }
@@ -706,12 +869,17 @@ impl SettingsWindow {
         t: &Strings,
         theme: &ThemeColors,
     ) {
+        let icon_col = muted_text_color(theme.on_surface);
         m3_card(ui, theme, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t.settings_hotkeys)
-                        .size(13.5)
-                        .color(theme.on_surface),
+                icon_label(
+                    ui,
+                    icons::draw_settings_keyboard_icon,
+                    t.settings_hotkeys,
+                    13.5,
+                    icon_col,
+                    theme.on_surface,
+                    false,
                 );
                 if let Some((warn, _)) = &self.hotkey_warning {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -725,21 +893,50 @@ impl SettingsWindow {
             });
             ui.add_space(10.0);
 
-            let slots = [
-                (HotkeySlot::Fullscreen, t.hk_full, settings.hk_fullscreen),
-                (HotkeySlot::Area, t.hk_area, settings.hk_area),
-                (HotkeySlot::Window, t.hk_window, settings.hk_window),
-                (HotkeySlot::LiveDraw, t.hk_live_draw, settings.hk_live_draw),
+            type HotkeyRowEntry<'a> = (
+                HotkeySlot,
+                &'a str,
+                HotkeySpec,
+                fn(&egui::Painter, Rect, egui::Color32),
+            );
+            let slots: [HotkeyRowEntry<'_>; 4] = [
+                (
+                    HotkeySlot::Fullscreen,
+                    t.hk_full,
+                    settings.hk_fullscreen,
+                    icons::draw_tray_fullscreen_icon,
+                ),
+                (
+                    HotkeySlot::Area,
+                    t.hk_area,
+                    settings.hk_area,
+                    icons::draw_tray_area_icon,
+                ),
+                (
+                    HotkeySlot::Window,
+                    t.hk_window,
+                    settings.hk_window,
+                    icons::draw_tray_window_icon,
+                ),
+                (
+                    HotkeySlot::LiveDraw,
+                    t.hk_live_draw,
+                    settings.hk_live_draw,
+                    icons::draw_tray_live_draw_icon,
+                ),
             ];
-            for (idx, (slot, label, spec)) in slots.into_iter().enumerate() {
+            for (idx, (slot, label, spec, icon_fn)) in slots.into_iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(8.0);
                 }
                 hotkey_row(
                     ui,
+                    icon_fn,
                     label,
                     spec,
                     self.recording == Some(slot),
+                    self.hk_failed[idx],
+                    t.hotkey_register_failed,
                     t.hk_press,
                     theme,
                     || {
@@ -770,13 +967,24 @@ impl SettingsWindow {
                 env!("CARGO_PKG_VERSION"),
             );
 
+            let update_icon_col = if matches!(self.update_state, UpdateState::Available(_)) {
+                theme.accent
+            } else {
+                muted_text_color(theme.on_surface)
+            };
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(t.settings_updates)
-                            .size(13.5)
-                            .color(theme.on_surface),
-                    );
+                    ui.horizontal(|ui| {
+                        icon_label(
+                            ui,
+                            icons::draw_tray_update_icon,
+                            t.settings_updates,
+                            13.5,
+                            update_icon_col,
+                            theme.on_surface,
+                            false,
+                        );
+                    });
                     ui.add_space(2.0);
                     let status_resp = ui.add(
                         egui::Label::new(
@@ -800,6 +1008,19 @@ impl SettingsWindow {
                     } else if let Some(tip) = presentation.tooltip {
                         status_resp.on_hover_text(tip);
                     }
+                    if let UpdateState::Downloading { progress, .. } = &self.update_state {
+                        ui.add_space(4.0);
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(210.0, 5.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(bar_rect, 2.5, theme.surface_container_high);
+                        let fill_w = (bar_rect.width() * progress.clamp(0.0, 1.0)).max(5.0);
+                        let fill_rect = Rect::from_min_size(
+                            bar_rect.min,
+                            Vec2::new(fill_w, bar_rect.height()),
+                        );
+                        ui.painter().rect_filled(fill_rect, 2.5, theme.accent);
+                    }
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -809,12 +1030,15 @@ impl SettingsWindow {
                     ui.add_space(8.0);
                     let busy = matches!(
                         self.update_state,
-                        UpdateState::Checking | UpdateState::Downloading(_)
+                        UpdateState::Checking | UpdateState::Downloading { .. }
                     );
                     match &self.update_state {
                         UpdateState::Available(info) => {
                             if m3_sized_pill_btn(ui, 118.0, t.update_install, true, true, theme) {
-                                self.update_state = UpdateState::Downloading(info.version.clone());
+                                self.update_state = UpdateState::Downloading {
+                                    version: info.version.clone(),
+                                    progress: 0.0,
+                                };
                                 let _ = self
                                     .event_proxy
                                     .send_event(AppEvent::TriggerUpdateInstall);
@@ -823,7 +1047,7 @@ impl SettingsWindow {
                         _ => {
                             let btn_text = if matches!(
                                 self.update_state,
-                                UpdateState::Downloading(_)
+                                UpdateState::Downloading { .. }
                             ) {
                                 t.update_downloading
                             } else if matches!(self.update_state, UpdateState::Checking) {
@@ -858,10 +1082,10 @@ fn draw_dropdown_popup(
 ) -> Rect {
     let id = egui::Id::new(anim_id);
     if !open || anchor == Rect::NOTHING {
-        ctx.data_mut(|d| d.insert_temp(id, (0.0_f32, 0.0_f32)));
+        spring_reset(ctx, id, 0.0);
         return Rect::NOTHING;
     }
-    let pop_t = spring_animate(ctx, id, 1.0, 0.24, 0.72).clamp(0.0, 1.08);
+    let pop_t = spring_animate(ctx, id, 1.0, 0.36, 0.78).clamp(0.0, 1.08);
     let drop_pos = Pos2::new(anchor.left(), anchor.bottom() + 6.0 - (1.0 - pop_t) * 8.0);
     let area_resp = egui::Area::new(egui::Id::new(area_id))
         .fixed_pos(drop_pos)
@@ -915,12 +1139,15 @@ fn format_update_status(
             release_url: Some(info.html_url.clone()),
             tooltip: None,
         },
-        UpdateState::Downloading(ver) => UpdateStatusPresentation {
-            text: format!("{} v{ver}", t.update_downloading),
-            color: theme.accent,
-            release_url: None,
-            tooltip: None,
-        },
+        UpdateState::Downloading { version, progress } => {
+            let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+            UpdateStatusPresentation {
+                text: format!("{} v{version} ({pct}%)", t.update_downloading_pct),
+                color: theme.accent,
+                release_url: None,
+                tooltip: None,
+            }
+        }
         UpdateState::Installed(ver) => UpdateStatusPresentation {
             text: format!("{} (v{ver})", t.update_installed),
             color: theme.accent,
@@ -1029,6 +1256,12 @@ fn dropdown_popup_frame(
         .fill(theme.surface_container)
         .stroke(Stroke::new(1.2_f32, theme.accent))
         .corner_radius(CornerRadius::same(8))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 16,
+            spread: 0,
+            color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+        })
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
             ui.set_width(width);
@@ -1216,6 +1449,12 @@ fn m3_card(ui: &mut egui::Ui, theme: &ThemeColors, add_contents: impl FnOnce(&mu
         .fill(theme.surface_container)
         .stroke(Stroke::new(1.0_f32, theme.outline))
         .corner_radius(CornerRadius::same(12))
+        .shadow(egui::Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+        })
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1295,17 +1534,42 @@ fn m3_sized_pill_btn(
     enabled && resp.clicked()
 }
 
+fn icon_label(
+    ui: &mut egui::Ui,
+    icon_fn: fn(&egui::Painter, Rect, egui::Color32),
+    text: &str,
+    font_size: f32,
+    icon_color: egui::Color32,
+    text_color: egui::Color32,
+    strong: bool,
+) {
+    let icon_sz = if strong { 18.0 } else { 16.0 };
+    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(icon_sz), egui::Sense::hover());
+    icon_fn(ui.painter(), icon_rect, icon_color);
+    ui.add_space(7.0);
+    let mut rt = egui::RichText::new(text).size(font_size).color(text_color);
+    if strong {
+        rt = rt.strong();
+    }
+    ui.label(rt);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hotkey_row(
     ui: &mut egui::Ui,
+    icon_fn: fn(&egui::Painter, Rect, egui::Color32),
     label: &str,
     spec: HotkeySpec,
     recording: bool,
+    failed: bool,
+    failed_tip: &str,
     press_text: &str,
     theme: &ThemeColors,
     on_click: impl FnOnce(),
 ) {
+    let icon_col = muted_text_color(theme.on_surface);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(13.0).color(theme.on_surface));
+        icon_label(ui, icon_fn, label, 13.0, icon_col, theme.on_surface, false);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let text = if recording {
                 press_text.to_string()
@@ -1314,6 +1578,11 @@ fn hotkey_row(
             };
             let (bg, fg) = if recording {
                 (theme.accent_hover, theme.on_accent)
+            } else if failed {
+                (
+                    theme.surface_container_high,
+                    egui::Color32::from_rgb(255, 130, 130),
+                )
             } else {
                 (theme.surface_container_high, theme.accent)
             };
@@ -1341,6 +1610,8 @@ fn hotkey_row(
                     255,
                     (120.0 + 135.0 * pulse).round() as u8,
                 )
+            } else if failed {
+                egui::Color32::from_rgb(240, 110, 110)
             } else if resp.hovered() {
                 theme.accent
             } else {
@@ -1349,7 +1620,7 @@ fn hotkey_row(
             ui.painter().rect_stroke(
                 draw_rect,
                 r,
-                Stroke::new(if recording { 1.6_f32 } else { 1.0_f32 }, stroke_col),
+                Stroke::new(if recording || failed { 1.6_f32 } else { 1.0_f32 }, stroke_col),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
@@ -1359,7 +1630,11 @@ fn hotkey_row(
                 egui::FontId::proportional(12.5),
                 fg,
             );
-            if resp.clicked() {
+            let clicked = resp.clicked();
+            if failed && !recording {
+                resp.on_hover_text(failed_tip);
+            }
+            if clicked {
                 on_click();
             }
         });
@@ -1367,17 +1642,7 @@ fn hotkey_row(
 }
 
 fn configure_m3_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "roboto_m3".to_owned(),
-        Arc::new(egui::FontData::from_static(ROBOTO_FONT_BYTES)),
-    );
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "roboto_m3".to_owned());
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(cached_base_font_definitions());
 
     let mut style = (*ctx.style()).clone();
     style.visuals.dark_mode = true;

@@ -1,5 +1,6 @@
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::GlobalHotKeyManager;
+#[cfg(not(target_os = "windows"))]
 use muda::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -16,6 +17,7 @@ pub const ID_CHECK_UPDATES: &str = "check_updates";
 pub const ID_QUIT: &str = "quit";
 
 pub struct TrayState {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub tray: TrayIcon,
     pub hotkey_manager: Option<GlobalHotKeyManager>,
     pub registered_hotkeys: Vec<HotKey>,
@@ -23,6 +25,7 @@ pub struct TrayState {
     pub hk_area_id: Option<u32>,
     pub hk_window_id: Option<u32>,
     pub hk_live_draw_id: Option<u32>,
+    pub hk_failed: [bool; 4],
 }
 
 impl TrayState {
@@ -31,8 +34,13 @@ impl TrayState {
         settings: &AppSettings,
         available_version: Option<&str>,
     ) -> Result<(), String> {
-        let menu = build_menu(settings, available_version)?;
-        self.tray.set_menu(Some(Box::new(menu)));
+        #[cfg(not(target_os = "windows"))]
+        {
+            let menu = build_menu(settings, available_version)?;
+            self.tray.set_menu(Some(Box::new(menu)));
+        }
+        #[cfg(target_os = "windows")]
+        let _ = (settings, available_version);
         Ok(())
     }
 
@@ -42,12 +50,13 @@ impl TrayState {
                 let _ = mgr.unregister_all(&self.registered_hotkeys);
                 self.registered_hotkeys.clear();
             }
-            let (registered, ids) = register_hotkeys(mgr, settings);
+            let (registered, ids, failed) = register_hotkeys(mgr, settings);
             self.registered_hotkeys = registered;
             self.hk_full_id = ids[0];
             self.hk_area_id = ids[1];
             self.hk_window_id = ids[2];
             self.hk_live_draw_id = ids[3];
+            self.hk_failed = failed;
         }
     }
 }
@@ -55,7 +64,7 @@ impl TrayState {
 fn register_hotkeys(
     mgr: &GlobalHotKeyManager,
     settings: &AppSettings,
-) -> (Vec<HotKey>, [Option<u32>; 4]) {
+) -> (Vec<HotKey>, [Option<u32>; 4], [bool; 4]) {
     let specs = [
         settings.hk_fullscreen.to_hotkey(),
         settings.hk_area.to_hotkey(),
@@ -64,8 +73,10 @@ fn register_hotkeys(
     ];
     let mut registered = Vec::with_capacity(4);
     let mut ids = [None; 4];
+    let mut failed = [false; 4];
     for (idx, hk) in specs.into_iter().enumerate() {
         if let Err(e) = mgr.register(hk) {
+            failed[idx] = true;
             diagnostics::log_error(
                 "tray.hotkey",
                 &format!("Could not register hotkey {}: {e}", hk.id()),
@@ -75,22 +86,30 @@ fn register_hotkeys(
             registered.push(hk);
         }
     }
-    (registered, ids)
+    (registered, ids, failed)
 }
 
 pub fn build_tray(
     settings: &AppSettings,
     available_version: Option<&str>,
 ) -> Result<TrayState, String> {
-    let menu = build_menu(settings, available_version)?;
-
     let icon = make_shotcraft_icon()?;
     #[allow(unused_mut)]
     let mut tray_builder = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(true)
         .with_tooltip("ShotCraft")
         .with_icon(icon);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let menu = build_menu(settings, available_version)?;
+        tray_builder = tray_builder
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(true);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = available_version;
+        tray_builder = tray_builder.with_menu_on_left_click(false);
+    }
     #[cfg(target_os = "macos")]
     {
         tray_builder = tray_builder.with_icon_as_template(true);
@@ -101,11 +120,13 @@ pub fn build_tray(
 
     let mut registered_hotkeys = Vec::new();
     let mut ids = [None; 4];
+    let mut failed = [true; 4];
     let hotkey_manager = match GlobalHotKeyManager::new() {
         Ok(mgr) => {
-            let (reg, reg_ids) = register_hotkeys(&mgr, settings);
+            let (reg, reg_ids, reg_failed) = register_hotkeys(&mgr, settings);
             registered_hotkeys = reg;
             ids = reg_ids;
+            failed = reg_failed;
             Some(mgr)
         }
         Err(e) => {
@@ -133,6 +154,7 @@ pub fn build_tray(
         hk_area_id: ids[1],
         hk_window_id: ids[2],
         hk_live_draw_id: ids[3],
+        hk_failed: failed,
     })
 }
 
@@ -143,6 +165,7 @@ pub fn format_update_menu_label(t: &Strings, available_version: Option<&str>) ->
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn build_menu(settings: &AppSettings, available_version: Option<&str>) -> Result<Menu, String> {
     let menu = Menu::new();
     let t = Strings::for_lang(settings.language);
@@ -193,82 +216,128 @@ fn build_menu(settings: &AppSettings, available_version: Option<&str>) -> Result
     Ok(menu)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn inside_rounded_rect(x: f32, y: f32, min: f32, max: f32, radius: f32) -> bool {
-    let cx = x.clamp(min + radius, max - radius);
-    let cy = y.clamp(min + radius, max - radius);
-    let dx = x - cx;
-    let dy = y - cy;
-    dx * dx + dy * dy <= radius * radius
+fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
-/// Generate a minimalist 32x32 tray icon featuring a screenshot viewfinder + "SC" monogram.
+fn sdf_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let len_sq = (bax * bax + bay * bay).max(1e-6);
+    let h = ((pax * bax + pay * bay) / len_sq).clamp(0.0, 1.0);
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn blend_over(dst: &mut [u8; 4], src_rgb: [u8; 3], cov: f32) {
+    let a = cov.clamp(0.0, 1.0);
+    if a <= 0.001 {
+        return;
+    }
+    let da = dst[3] as f32 / 255.0;
+    let out_a = a + da * (1.0 - a);
+    if out_a <= 1e-5 {
+        return;
+    }
+    for i in 0..3 {
+        let sc = src_rgb[i] as f32;
+        let dc = dst[i] as f32;
+        let out_c = (sc * a + dc * da * (1.0 - a)) / out_a;
+        dst[i] = out_c.round().clamp(0.0, 255.0) as u8;
+    }
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+/// Generate a crisp 32x32 anti-aliased tray icon (64x64 SDF supersampled + 2x2 box downsampled).
 pub(crate) fn make_shotcraft_icon_rgba() -> (Vec<u8>, u32) {
-    const SIZE: usize = 32;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    const OUT_SIZE: usize = 32;
+    const SS: usize = 64;
 
     #[cfg(target_os = "macos")]
-    let fg: [u8; 4] = [0, 0, 0, 255];
+    let fg_rgb: [u8; 3] = [0, 0, 0];
     #[cfg(not(target_os = "macos"))]
-    let fg: [u8; 4] = [94, 234, 212, 255];
+    let fg_rgb: [u8; 3] = [94, 234, 212];
 
-    let mut set_px = |x: usize, y: usize, col: [u8; 4]| {
-        if x < SIZE && y < SIZE {
-            let idx = (y * SIZE + x) * 4;
-            rgba[idx..idx + 4].copy_from_slice(&col);
-        }
-    };
+    let mut hi = vec![[0u8; 4]; SS * SS];
+    for sy in 0..SS {
+        for sx in 0..SS {
+            let px = (sx as f32 + 0.5) * 0.5; // [0..32] logical space
+            let py = (sy as f32 + 0.5) * 0.5;
+            let mut px_col = [0u8; 4];
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        let bg: [u8; 4] = [15, 22, 38, 255];
-        for y in 1..(SIZE - 1) {
-            for x in 1..(SIZE - 1) {
-                if inside_rounded_rect(x as f32 + 0.5, y as f32 + 0.5, 1.0, (SIZE - 1) as f32, 6.0)
-                {
-                    set_px(x, y, bg);
-                }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let bg_d = sdf_rounded_box(px, py, 16.0, 16.0, 15.0, 15.0, 6.2);
+                let bg_cov = (0.5 - bg_d).clamp(0.0, 1.0);
+                blend_over(&mut px_col, [15, 22, 38], bg_cov);
             }
+
+            // Rounded viewfinder corner brackets
+            let brackets = [
+                ((4.2, 10.0), (4.2, 4.2), (10.0, 4.2)),
+                ((22.0, 4.2), (27.8, 4.2), (27.8, 10.0)),
+                ((4.2, 22.0), (4.2, 27.8), (10.0, 27.8)),
+                ((22.0, 27.8), (27.8, 27.8), (27.8, 22.0)),
+            ];
+            let mut fg_d = f32::INFINITY;
+            for (a, b, c) in brackets {
+                fg_d = fg_d.min(sdf_segment(px, py, a.0, a.1, b.0, b.1) - 1.15);
+                fg_d = fg_d.min(sdf_segment(px, py, b.0, b.1, c.0, c.1) - 1.15);
+            }
+
+            // Clean rounded "S" (left)
+            let s_segs = [
+                ((14.2, 11.2), (9.8, 11.2)),
+                ((9.8, 11.2), (9.8, 15.8)),
+                ((9.8, 15.8), (14.2, 15.8)),
+                ((14.2, 15.8), (14.2, 20.8)),
+                ((14.2, 20.8), (9.8, 20.8)),
+            ];
+            for (a, b) in s_segs {
+                fg_d = fg_d.min(sdf_segment(px, py, a.0, a.1, b.0, b.1) - 1.15);
+            }
+
+            // Clean rounded "C" (right)
+            let c_segs = [
+                ((22.2, 11.2), (17.8, 11.2)),
+                ((17.8, 11.2), (17.8, 20.8)),
+                ((17.8, 20.8), (22.2, 20.8)),
+            ];
+            for (a, b) in c_segs {
+                fg_d = fg_d.min(sdf_segment(px, py, a.0, a.1, b.0, b.1) - 1.15);
+            }
+
+            let fg_cov = (0.45 - fg_d).clamp(0.0, 1.0);
+            blend_over(&mut px_col, fg_rgb, fg_cov);
+            hi[sy * SS + sx] = px_col;
         }
     }
 
-    let mut fill_rect = |x0: usize, y0: usize, x1: usize, y1: usize| {
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                set_px(x, y, fg);
+    let mut rgba = Vec::with_capacity(OUT_SIZE * OUT_SIZE * 4);
+    for y in 0..OUT_SIZE {
+        for x in 0..OUT_SIZE {
+            let mut sum = [0u32; 4];
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let s = hi[(y * 2 + dy) * SS + (x * 2 + dx)];
+                    for c in 0..4 {
+                        sum[c] += u32::from(s[c]);
+                    }
+                }
+            }
+            for s in sum {
+                rgba.push(((s + 2) / 4) as u8);
             }
         }
-    };
-
-    // Viewfinder brackets (2px thick, 6px arms, 3px inset)
-    let pad = 3;
-    let arm = 6;
-    let max = SIZE - 1 - pad;
-    fill_rect(pad, pad, pad + arm, pad + 1);
-    fill_rect(pad, pad, pad + 1, pad + arm);
-
-    fill_rect(max - arm, pad, max, pad + 1);
-    fill_rect(max - 1, pad, max, pad + arm);
-
-    fill_rect(pad, max - 1, pad + arm, max);
-    fill_rect(pad, max - arm, pad + 1, max);
-
-    fill_rect(max - arm, max - 1, max, max);
-    fill_rect(max - 1, max - arm, max, max);
-
-    // Minimalist "S"
-    fill_rect(9, 10, 14, 11);
-    fill_rect(9, 11, 10, 15);
-    fill_rect(9, 15, 14, 16);
-    fill_rect(13, 16, 14, 20);
-    fill_rect(9, 20, 14, 21);
-
-    // Minimalist "C"
-    fill_rect(17, 11, 18, 20);
-    fill_rect(18, 10, 22, 11);
-    fill_rect(18, 20, 22, 21);
-
-    (rgba, SIZE as u32)
+    }
+    (rgba, OUT_SIZE as u32)
 }
 
 fn make_shotcraft_icon() -> Result<Icon, String> {

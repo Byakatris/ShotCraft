@@ -486,24 +486,36 @@ fn text_callout_has_two_independent_line_handles() {
         box_size: None,
     };
     let cps = callout.control_points();
-    assert_eq!(cps.len(), 2);
-    assert_eq!(cps[1], Pos2::new(20.0, 30.0));
-    assert!(callout.bounding_rect().contains(cps[0]));
-    assert!(callout.bounding_rect().contains(cps[1]));
+    assert_eq!(cps.len(), 6);
+    assert_eq!(cps[5], Pos2::new(20.0, 30.0));
+    let init_layout = text_box_and_content_rects(
+        Pos2::new(100.0, 80.0),
+        "Note",
+        20.0,
+        TextPlacement::LeftTop,
+        TextFont::Roboto,
+        None,
+    );
+    assert_eq!(cps[4], init_layout.content_rect.center());
+    for cp in &cps {
+        assert!(callout.bounding_rect().contains(*cp));
+    }
 
-    let target_cp0 = Pos2::new(200.0, 140.0);
-    callout.move_control_point(0, target_cp0);
+    // Center handle (4) moves text card without moving arrow tip (5)
+    let target_cp4 = Pos2::new(200.0, 140.0);
+    callout.move_control_point(4, target_cp4);
     let after_move_text = callout.control_points();
-    assert_eq!(after_move_text.len(), 2);
-    assert!((after_move_text[0].x - target_cp0.x).abs() < 0.01);
-    assert!((after_move_text[0].y - target_cp0.y).abs() < 0.01);
-    assert_eq!(after_move_text[1], Pos2::new(20.0, 30.0));
+    assert_eq!(after_move_text.len(), 6);
+    assert!((after_move_text[4].x - target_cp4.x).abs() < 0.01);
+    assert!((after_move_text[4].y - target_cp4.y).abs() < 0.01);
+    assert_eq!(after_move_text[5], Pos2::new(20.0, 30.0));
 
+    // Arrow tip handle (5) moves arrow_to without moving pos
     let pos_before = match &callout {
         Annotation::Text { pos, .. } => *pos,
         _ => unreachable!(),
     };
-    callout.move_control_point(1, Pos2::new(45.0, 65.0));
+    callout.move_control_point(5, Pos2::new(45.0, 65.0));
     match &callout {
         Annotation::Text { pos, arrow_to, .. } => {
             assert_eq!(*pos, pos_before);
@@ -512,9 +524,10 @@ fn text_callout_has_two_independent_line_handles() {
         _ => unreachable!(),
     }
 
-    let plain = Annotation::Text {
+    // Plain text has 4 box corners + center handle (5 handles total) and resizes box cleanly
+    let mut plain = Annotation::Text {
         pos: Pos2::new(10.0, 10.0),
-        text: "Plain".to_string(),
+        text: "Plain wrapping text sample".to_string(),
         color: Color32::WHITE,
         size: 20.0,
         arrow_to: None,
@@ -523,7 +536,17 @@ fn text_callout_has_two_independent_line_handles() {
         font: TextFont::Roboto,
         box_size: None,
     };
-    assert!(plain.control_points().is_empty());
+    let plain_cps = plain.control_points();
+    assert_eq!(plain_cps.len(), 5);
+    let orig_tl = plain_cps[0];
+    plain.move_control_point(2, Pos2::new(orig_tl.x + 120.0, orig_tl.y + 90.0));
+    let resized_cps = plain.control_points();
+    assert!((resized_cps[0].x - orig_tl.x).abs() < 0.5);
+    assert!((resized_cps[0].y - orig_tl.y).abs() < 0.5);
+    match &plain {
+        Annotation::Text { box_size, .. } => assert!(box_size.is_some()),
+        _ => unreachable!(),
+    }
 }
 
 #[test]
@@ -636,7 +659,7 @@ fn text_callout_anchor_consistent_across_hit_test_and_handles() {
     let anchor = callout_anchor(layout.content_rect, target);
     let midpoint = Pos2::new((anchor.x + target.x) * 0.5, (anchor.y + target.y) * 0.5);
 
-    assert_eq!(ann.control_points().len(), 2);
+    assert_eq!(ann.control_points().len(), 6);
     assert!(ann.hit_test(anchor));
     assert!(ann.hit_test(midpoint));
 }
@@ -679,8 +702,121 @@ fn thin_stroke_and_step_border_export_accurately() {
     assert_eq!(out.get_pixel(50, 20)[0], 191);
     assert_eq!(out.get_pixel(50, 22)[0], 0);
 
-    // Step outer white rim matches 0.75 * scale centered 1.5px border (at dx=12px it is background)
+    // Step outer black rim matches 0.75 * scale centered 1.5px border (at dx=12px it is background)
     assert_eq!(*out.get_pixel(62, 65), bg);
+}
+
+#[test]
+fn step_renders_black_border_and_black_digits_on_colors() {
+    let bg = Rgba([220, 220, 220, 255]);
+    let src = RgbaImage::from_pixel(120, 60, bg);
+    let anns = vec![
+        Annotation::Step {
+            pos: Pos2::new(30.0, 30.0),
+            number: 1,
+            color: Color32::from_rgb(255, 45, 85),
+            radius: 14.0,
+        },
+        Annotation::Step {
+            pos: Pos2::new(85.0, 30.0),
+            number: 2,
+            color: Color32::from_rgb(10, 12, 16),
+            radius: 14.0,
+        },
+    ];
+    let out = render_export(
+        &src,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(120.0, 60.0)),
+        1.0,
+        &anns,
+    );
+
+    // Outer rim on pink step at r=14.5px (y=15, pixel center 15.5) is dark/black (not white)
+    let rim = out.get_pixel(30, 15);
+    assert!(
+        rim[0] < 130 && rim[1] < 130 && rim[2] < 130,
+        "expected dark/black rim on pink step, got {rim:?}"
+    );
+    // Digit pixels inside pink step are dark/black
+    let dark_digit_hits = (24..=36)
+        .flat_map(|y| (24..=36).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let p = out.get_pixel(x, y);
+            p[0] < 40 && p[1] < 40 && p[2] < 40
+        })
+        .count();
+    assert!(dark_digit_hits >= 5, "expected black digit on pink step");
+
+    // Near-black step keeps legible white digit
+    let white_digit_hits = (24..=36)
+        .flat_map(|y| (79..=91).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let p = out.get_pixel(x, y);
+            p[0] > 200 && p[1] > 200 && p[2] > 200
+        })
+        .count();
+    assert!(white_digit_hits >= 5, "expected white digit on near-black step");
+}
+
+#[test]
+fn self_overlapping_marker_is_single_layer_while_two_strokes_stack() {
+    let bg = Rgba([255, 255, 255, 255]);
+    let src = RgbaImage::from_pixel(120, 120, bg);
+    let single = vec![Annotation::Marker {
+        points: vec![
+            Pos2::new(20.0, 60.0),
+            Pos2::new(90.0, 60.0),
+            Pos2::new(40.0, 60.0),
+        ],
+        color: Color32::from_rgb(0, 0, 255),
+        thickness: 5.0,
+        dashed: false,
+    }];
+    let out_single = render_export(
+        &src,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(120.0, 120.0)),
+        1.0,
+        &single,
+    );
+    let p_once = *out_single.get_pixel(25, 60);
+    let p_overlap = *out_single.get_pixel(55, 60);
+    assert_eq!(p_once, p_overlap);
+
+    let two = vec![
+        Annotation::Marker {
+            points: vec![Pos2::new(20.0, 60.0), Pos2::new(90.0, 60.0)],
+            color: Color32::from_rgb(0, 0, 255),
+            thickness: 5.0,
+            dashed: false,
+        },
+        Annotation::Marker {
+            points: vec![Pos2::new(40.0, 60.0), Pos2::new(70.0, 60.0)],
+            color: Color32::from_rgb(0, 0, 255),
+            thickness: 5.0,
+            dashed: false,
+        },
+    ];
+    let out_two = render_export(
+        &src,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(120.0, 120.0)),
+        1.0,
+        &two,
+    );
+    assert!(out_two.get_pixel(55, 60)[0] < p_once[0]);
+}
+
+#[test]
+fn tessellate_polylines_aa_caps_match_radius_without_dot_artifacts() {
+    let (_, _, bbox) = super::paint::tessellate_polylines_aa(
+        &[vec![Pos2::new(20.0, 50.0), Pos2::new(120.0, 50.0)]],
+        10.0,
+        true,
+        1.0,
+    );
+    assert!((bbox.min.x - 14.5).abs() < 0.1);
+    assert!((bbox.max.x - 125.5).abs() < 0.1);
+    assert!((bbox.min.y - 44.5).abs() < 0.1);
+    assert!((bbox.max.y - 55.5).abs() < 0.1);
 }
 
 #[test]
@@ -735,6 +871,7 @@ fn paint_annotations_headless_emits_dashed_segments_and_callout_handles() {
                 None,
                 Vec2::new(400.0, 300.0),
                 Color32::from_rgb(94, 234, 212),
+                None,
             );
         });
     });
@@ -796,8 +933,7 @@ fn paint_vs_raster_parity_all_tools() {
                 thickness: 4.0,
                 dashed: false,
             },
-            // Solid marker uses rounded caps on CPU export (radius ~7.6px) vs flat caps in egui
-            8.0,
+            4.0,
         ),
         (
             "marker_dashed",
@@ -911,6 +1047,7 @@ fn paint_vs_raster_parity_all_tools() {
                         None,
                         Vec2::new(200.0, 200.0),
                         Color32::from_rgb(94, 234, 212),
+                        None,
                     );
                 });
         });
@@ -944,4 +1081,24 @@ fn paint_vs_raster_parity_all_tools() {
             "{name}: GPU bbox {gpu_bbox:?} vs CPU bbox {cpu_bbox:?} exceeded tol {tol}"
         );
     }
+}
+
+#[test]
+fn bake_text_blur_patch_crops_and_smooths_only_target_region() {
+    let mut checker = RgbaImage::new(80, 60);
+    for y in 0..60 {
+        for x in 0..80 {
+            let v = if (x + y) % 2 == 0 { 0 } else { 200 };
+            checker.put_pixel(x, y, Rgba([v, v, v, 255]));
+        }
+    }
+    let patch = bake_text_blur_patch(
+        &checker,
+        Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(50.0, 34.0)),
+        1.0,
+        &[],
+    );
+    assert_eq!(patch.size, [40, 24]);
+    let center = patch.pixels[patch.size[0] * 12 + 20];
+    assert!((center.r() as i32 - 100).abs() <= 15, "got {center:?}");
 }

@@ -1,8 +1,12 @@
 use std::fmt::Write as _;
+#[cfg(test)]
 use std::fs;
+#[cfg(test)]
 use std::io::{BufReader, Read};
+#[cfg(test)]
 use std::path::Path;
 
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 #[cfg(test)]
@@ -10,7 +14,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     format_digest(&Sha256::digest(data))
 }
 
-fn format_digest(bytes: &[u8]) -> String {
+pub(super) fn format_digest(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let _ = write!(hex, "{b:02x}");
@@ -19,6 +23,7 @@ fn format_digest(bytes: &[u8]) -> String {
 }
 
 /// Stream-hash `path` in 16 KiB chunks via `sha2::Sha256` and return its lowercase 64-character hex digest.
+#[cfg(test)]
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let file =
         fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
@@ -64,6 +69,7 @@ pub fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {
 }
 
 /// Verify a file on disk matches the expected 64-character SHA-256 hex digest.
+#[cfg(test)]
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
     let expected = expected_hex.trim();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {

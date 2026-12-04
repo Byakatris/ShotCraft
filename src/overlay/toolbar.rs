@@ -5,7 +5,7 @@ use crate::icons;
 use crate::material::{
     draw_m3_panel, draw_rounded_texture_uv, m3_action_button, m3_color_slider,
     m3_color_slider_vertical, m3_size_slider, m3_size_slider_vertical, m3_tool_button,
-    spring_animate, ThemeColors,
+    spring_animate, spring_init_if_missing, ThemeColors,
 };
 use crate::settings::{Strings, TextFont, ToolbarLayout};
 
@@ -20,8 +20,7 @@ pub(super) fn draw_text_callout_preview(
     shared: &OverlayShared,
     offset: Vec2,
     view_scale: f32,
-    text_blur_tex: Option<TextureId>,
-    virtual_size: Vec2,
+    pending_blur_tex: Option<(Rect, TextureId)>,
 ) {
     let map_pt = |p: Pos2| -> Pos2 {
         let s = p + offset;
@@ -62,12 +61,12 @@ pub(super) fn draw_text_callout_preview(
         let frame_h = inner_h + 8.0;
         let live_box = pending.placement.box_rect(pending.pos, frame_w, frame_h);
         let bg_local = map_rect(live_box);
-        if let Some(tex) = text_blur_tex {
+        if let Some((patch_rect, tex)) = pending_blur_tex {
             draw_rounded_texture_uv(
                 painter,
                 tex,
-                virtual_size,
-                live_box,
+                patch_rect.size(),
+                Rect::from_min_size(Pos2::ZERO, patch_rect.size()),
                 bg_local,
                 8.0 * view_scale,
                 Color32::WHITE,
@@ -231,11 +230,9 @@ pub(super) fn draw_floating_toolbar(
     };
 
     let pop_id = egui::Id::new("toolbar_pop_in");
-    if ctx.data(|d| d.get_temp::<(f32, f32)>(pop_id)).is_none() {
-        ctx.data_mut(|d| d.insert_temp(pop_id, (0.0_f32, 0.0_f32)));
-    }
-    let pop_t = spring_animate(ctx, pop_id, 1.0, 0.28, 0.72);
-    let pop_offset_y = (1.0 - pop_t) * 10.0;
+    spring_init_if_missing(ctx, pop_id, 0.0);
+    let pop_t = spring_animate(ctx, pop_id, 1.0, 0.42, 0.76);
+    let pop_offset_y = (1.0 - pop_t) * 14.0;
     let bar_rect = Rect::from_min_size(Pos2::new(tx, ty + pop_offset_y), Vec2::new(bar_w, bar_h));
     let bar_radius = 14.0;
     let mut outcome: Option<OverlayOutcome> = None;
@@ -273,8 +270,8 @@ pub(super) fn draw_floating_toolbar(
                 } else {
                     0.0
                 },
-                0.22,
-                0.65,
+                0.32,
+                0.74,
             )
             .clamp(0.0, 1.2);
             let grip_alpha = (205.0 + 50.0 * grip_hov).round() as u8;
@@ -521,39 +518,37 @@ pub(super) fn draw_floating_toolbar(
             let color_changed = (shared.tools.color_pos - prev_color_pos).abs() > 1e-4;
             let thick_changed = (shared.tools.thickness - prev_thick).abs() > 1e-4;
 
-            if (color_changed || thick_changed) && target_idx.is_some() {
-                if !shared.history.slider_undo_pushed {
-                    shared.push_undo_snapshot();
-                    shared.history.slider_undo_pushed = true;
+            if (color_changed || thick_changed)
+                && let Some(idx) = target_idx
+                && let Some(ann) = shared.annotations.get_mut(idx)
+            {
+                if shared.tools.slider_orig.is_none() {
+                    shared.tools.slider_orig = Some((idx, ann.clone()));
                 }
-                if let Some(idx) = target_idx {
-                    if let Some(ann) = shared.annotations.get_mut(idx) {
-                        if color_changed {
-                            ann.set_color(shared.tools.active_color);
-                        }
-                        if thick_changed {
-                            ann.apply_thickness(shared.tools.thickness);
-                        }
-                    }
-                    let affects_blur = shared
-                        .annotations
-                        .iter()
-                        .skip(idx)
-                        .any(|a| matches!(a, Annotation::Blur { .. } | Annotation::Text { .. }));
-                    if affects_blur {
-                        if slider_dragging {
-                            shared.blur.defer_blur_idx = Some(idx);
-                            shared.blur.pending_blur_rebake = Some(idx);
-                        } else {
-                            shared.blur.clear_deferred();
-                            shared.rebake_blurs_from(idx);
-                        }
+                if color_changed {
+                    ann.set_color(shared.tools.active_color);
+                }
+                if thick_changed {
+                    ann.apply_thickness(shared.tools.thickness);
+                }
+                let affects_blur = shared
+                    .annotations
+                    .iter()
+                    .skip(idx)
+                    .any(|a| matches!(a, Annotation::Blur { .. } | Annotation::Text { .. }));
+                if affects_blur {
+                    if slider_dragging {
+                        shared.blur.defer_blur_idx = Some(idx);
+                        shared.blur.pending_blur_rebake = Some(idx);
+                    } else {
+                        shared.blur.clear_deferred();
+                        shared.rebake_blurs_from(idx);
                     }
                 }
             }
 
             if !slider_dragging && ctx.input(|i| !i.pointer.any_down()) {
-                shared.history.slider_undo_pushed = false;
+                shared.commit_slider_undo();
                 shared.flush_pending_blur_rebake();
             }
         });
@@ -724,4 +719,16 @@ fn pending_editor_metrics(
     };
     let box_h = galley_sz.y.max(font_size * 1.25);
     (box_w, box_h, font_size, edit_font, orig_wrap)
+}
+
+/// Compute the live frosted backdrop box for an open inline text editor.
+pub(super) fn pending_text_live_box(ctx: &egui::Context, shared: &OverlayShared) -> Option<Rect> {
+    let pending = shared.input.pending_text.as_ref()?;
+    let (inner_w, inner_h, _, _, _) =
+        pending_editor_metrics(ctx, pending, shared.tools.thickness, shared.text_font);
+    Some(
+        pending
+            .placement
+            .box_rect(pending.pos, inner_w + 12.0, inner_h + 8.0),
+    )
 }

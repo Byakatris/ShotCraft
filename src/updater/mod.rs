@@ -3,22 +3,20 @@ mod signature;
 
 use std::fmt;
 use std::fs;
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-pub use sha256::{parse_sha256sums, verify_file_sha256};
+use ::sha2::{Digest, Sha256};
+pub use sha256::parse_sha256sums;
 pub use signature::{verify_checksums_if_configured, RELEASE_SIGNING_PUBKEY_HEX};
 
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/Byakatris/ShotCraft/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Byakatris/ShotCraft/releases/latest";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Typed errors emitted by the ShotCraft auto-updater pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,21 +64,34 @@ pub struct ReleaseInfo {
     pub checksums_sig_url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UpdateState {
     Idle,
     Checking,
     UpToDate,
     Available(ReleaseInfo),
-    Downloading(String),
+    Downloading { version: String, progress: f32 },
     Installed(String),
     OpenedManual(String),
     Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckResult {
+    UpToDate {
+        etag: Option<String>,
+    },
+    NotModified,
+    Available {
+        info: ReleaseInfo,
+        etag: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallAction {
     ExitToComplete(String),
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     OpenedManual(String),
 }
 
@@ -420,58 +431,67 @@ pub fn parse_github_release_json(
     })
 }
 
-fn curl_binary() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
+fn build_agent(connect_secs: u64, global_secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .https_only(true)
+        .http_status_as_error(false)
+        .max_redirects(5)
+        .timeout_connect(Some(Duration::from_secs(connect_secs)))
+        .timeout_global(Some(Duration::from_secs(global_secs)))
+        .user_agent(format!("ShotCraft/{CURRENT_VERSION}"))
+        .build()
+        .into()
+}
+
+fn http_get_text_with_etag(
+    url: &str,
+    if_none_match: Option<&str>,
+) -> Result<Option<(String, Option<String>)>, UpdaterError> {
+    let agent = build_agent(10, 25);
+    let mut req = agent
+        .get(url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(etag) = if_none_match.filter(|s| !s.trim().is_empty()) {
+        req = req.header("If-None-Match", etag);
     }
+    let mut res = req
+        .call()
+        .map_err(|e| UpdaterError::Network(format!("HTTP request failed: {e}")))?;
+    let status = res.status().as_u16();
+    if status == 304 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        return Err(UpdaterError::Network(format!(
+            "HTTP request returned status {status}"
+        )));
+    }
+    let etag = res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let text = res
+        .body_mut()
+        .with_config()
+        .limit(2 * 1024 * 1024)
+        .read_to_string()
+        .map_err(|e| UpdaterError::Parse(format!("Invalid HTTP body: {e}")))?;
+    Ok(Some((text, etag)))
 }
 
 fn http_get_text(url: &str) -> Result<String, UpdaterError> {
-    let ua = format!("ShotCraft/{CURRENT_VERSION}");
-    let mut cmd = Command::new(curl_binary());
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "25",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-A",
-        &ua,
-        url,
-    ]);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let out = cmd
-        .output()
-        .map_err(|e| UpdaterError::Network(format!("Failed to run {}: {e}", curl_binary())))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(UpdaterError::Network(if stderr.is_empty() {
-            format!("HTTP request failed with status {}", out.status)
-        } else {
-            stderr
-        }));
-    }
-
-    String::from_utf8(out.stdout)
-        .map_err(|e| UpdaterError::Parse(format!("Invalid UTF-8 response: {e}")))
+    http_get_text_with_etag(url, None)?
+        .map(|(text, _)| text)
+        .ok_or_else(|| UpdaterError::Network("Unexpected 304 response".to_string()))
 }
 
-fn http_download_file(
+fn http_download_file<F: FnMut(u64, Option<u64>)>(
     url: &str,
     dest: &Path,
     expected_size: Option<u64>,
     expected_sha256: Option<&str>,
+    mut on_progress: F,
 ) -> Result<(), UpdaterError> {
     if !is_trusted_download_url(url) {
         return Err(UpdaterError::UntrustedUrl(format!(
@@ -486,60 +506,86 @@ fn http_download_file(
     let part_path = append_part_suffix(dest);
     let _ = fs::remove_file(&part_path);
 
-    let ua = format!("ShotCraft/{CURRENT_VERSION}");
-    let mut cmd = Command::new(curl_binary());
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--connect-timeout",
-        "12",
-        "--max-time",
-        "180",
-        "-A",
-        &ua,
-        "-o",
-    ])
-    .arg(&part_path)
-    .arg(url);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let out = cmd
-        .output()
-        .map_err(|e| UpdaterError::Network(format!("Download failed to start {}: {e}", curl_binary())))?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&part_path);
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(UpdaterError::Network(if stderr.is_empty() {
-            format!("Download failed with status {}", out.status)
-        } else {
-            stderr
-        }));
+    let agent = build_agent(12, 180);
+    let mut res = agent
+        .get(url)
+        .call()
+        .map_err(|e| UpdaterError::Network(format!("Download failed: {e}")))?;
+    let status = res.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(UpdaterError::Network(format!(
+            "Download failed with status {status}"
+        )));
     }
+    let content_len = res
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or(expected_size);
 
-    let size = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    if size < 1024 {
+    let file = fs::File::create(&part_path)
+        .map_err(|e| UpdaterError::Io(format!("Cannot create temp update file: {e}")))?;
+    let mut writer = BufWriter::new(file);
+    let mut reader = res.body_mut().as_reader();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_notify = Instant::now();
+
+    on_progress(0, content_len);
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(writer);
+                let _ = fs::remove_file(&part_path);
+                return Err(UpdaterError::Network(format!("Download stream failed: {e}")));
+            }
+        };
+        if let Err(e) = writer.write_all(&buf[..n]) {
+            drop(writer);
+            let _ = fs::remove_file(&part_path);
+            return Err(UpdaterError::Io(format!("Failed to write download: {e}")));
+        }
+        hasher.update(&buf[..n]);
+        downloaded += n as u64;
+        if last_notify.elapsed() >= Duration::from_millis(50) {
+            on_progress(downloaded, content_len);
+            last_notify = Instant::now();
+        }
+    }
+    if let Err(e) = writer.flush() {
+        drop(writer);
+        let _ = fs::remove_file(&part_path);
+        return Err(UpdaterError::Io(format!("Failed to flush download: {e}")));
+    }
+    drop(writer);
+    on_progress(downloaded, content_len.or(Some(downloaded)));
+
+    if downloaded < 1024 {
         let _ = fs::remove_file(&part_path);
         return Err(UpdaterError::Verification(
             "Downloaded update file is unexpectedly small".to_string(),
         ));
     }
     if let Some(expected) = expected_size.filter(|&s| s > 0)
-        && size != expected
+        && downloaded != expected
     {
         let _ = fs::remove_file(&part_path);
         return Err(UpdaterError::Verification(format!(
-            "Downloaded file size mismatch (expected {expected} bytes, got {size})"
+            "Downloaded file size mismatch (expected {expected} bytes, got {downloaded})"
         )));
     }
-    if let Some(expected_hex) = expected_sha256
-        && let Err(err) = verify_file_sha256(&part_path, expected_hex)
-    {
-        let _ = fs::remove_file(&part_path);
-        return Err(UpdaterError::Verification(err));
+    if let Some(expected_hex) = expected_sha256 {
+        let actual_hex = sha256::format_digest(&hasher.finalize());
+        if actual_hex != expected_hex.to_ascii_lowercase() {
+            let _ = fs::remove_file(&part_path);
+            return Err(UpdaterError::Verification(format!(
+                "SHA-256 mismatch (expected {expected_hex}, got {actual_hex})"
+            )));
+        }
     }
 
     let _ = fs::remove_file(dest);
@@ -548,19 +594,40 @@ fn http_download_file(
     Ok(())
 }
 
-/// Check GitHub Releases (`latest`) and return `Some(ReleaseInfo)` if a newer version exists.
-pub fn check_for_updates() -> Result<Option<ReleaseInfo>, UpdaterError> {
-    let json = http_get_text(RELEASES_API_URL)?;
+/// Remove stale installer / partial download files left over from prior self-updates.
+pub fn cleanup_old_updates() {
+    let Ok(dir) = private_update_dir() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Check GitHub Releases (`latest`) using optional `If-None-Match` ETag caching.
+pub fn check_for_updates(cached_etag: Option<&str>) -> Result<UpdateCheckResult, UpdaterError> {
+    let Some((json, etag)) = http_get_text_with_etag(RELEASES_API_URL, cached_etag)? else {
+        return Ok(UpdateCheckResult::NotModified);
+    };
     let info = parse_github_release_json(&json, current_platform_target())?;
     if is_newer_version(CURRENT_VERSION, &info.version) {
-        Ok(Some(info))
+        Ok(UpdateCheckResult::Available { info, etag })
     } else {
-        Ok(None)
+        Ok(UpdateCheckResult::UpToDate { etag })
     }
 }
 
 /// Download the asset in `info`, verify its signature (when configured) and SHA-256 against `SHA256SUMS.txt`, and trigger installation.
-pub fn download_and_install(info: &ReleaseInfo) -> Result<InstallAction, UpdaterError> {
+pub fn download_and_install<F: FnMut(u64, Option<u64>)>(
+    info: &ReleaseInfo,
+    on_progress: F,
+) -> Result<InstallAction, UpdaterError> {
     if !is_trusted_download_url(&info.download_url) {
         return Err(UpdaterError::UntrustedUrl(
             "Untrusted release download URL".to_string(),
@@ -614,6 +681,7 @@ pub fn download_and_install(info: &ReleaseInfo) -> Result<InstallAction, Updater
         &download_path,
         info.asset_size,
         Some(expected_sha.as_str()),
+        on_progress,
     )?;
 
     #[cfg(target_os = "macos")]
@@ -623,8 +691,8 @@ pub fn download_and_install(info: &ReleaseInfo) -> Result<InstallAction, Updater
     }
     #[cfg(target_os = "windows")]
     {
-        install_windows_exe(&download_path, &update_dir, &info.version)
-            .map_err(UpdaterError::Io)
+        let _ = &update_dir;
+        install_windows_exe(&download_path, &info.version).map_err(UpdaterError::Io)
     }
     #[cfg(target_os = "linux")]
     {
@@ -800,93 +868,15 @@ rm -f "$dmg" 2>/dev/null || true
     Ok(InstallAction::ExitToComplete(version.to_string()))
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn escape_cmd_percent(s: &str) -> String {
-    s.replace('%', "%%")
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn validate_windows_cmd_path(path: &str) -> Result<(), String> {
-    if path.is_empty() || path.chars().any(|c| matches!(c, '\r' | '\n' | '"' | '\0')) {
-        return Err("Unsafe characters in Windows installer path".to_string());
-    }
-    Ok(())
-}
-
-/// Build the UTF-8 (`chcp 65001`) Windows update `.cmd` script with disabled delayed expansion
-/// so non-ASCII user profile paths and special shell characters stay literal inside quotes.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn build_windows_update_cmd(
-    pid: u32,
-    installer_path: &str,
-    fallback_exe: &str,
-    current_exe: &str,
-) -> Result<String, String> {
-    validate_windows_cmd_path(installer_path)?;
-    validate_windows_cmd_path(fallback_exe)?;
-    validate_windows_cmd_path(current_exe)?;
-
-    let inst_esc = escape_cmd_percent(installer_path);
-    let fallback_esc = escape_cmd_percent(fallback_exe);
-    let cur_esc = escape_cmd_percent(current_exe);
-
-    Ok(format!(
-        "@echo off\r\n\
-         chcp 65001 >nul\r\n\
-         setlocal DisableDelayedExpansion\r\n\
-         set /a _tries=0\r\n\
-         :wait_exit\r\n\
-         tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n\
-         if not errorlevel 1 (\r\n\
-           set /a _tries+=1\r\n\
-           if %_tries% LSS 40 (\r\n\
-             ping -n 2 127.0.0.1 >nul\r\n\
-             goto wait_exit\r\n\
-           )\r\n\
-         )\r\n\
-         \"{inst_esc}\" /S\r\n\
-         if exist \"{fallback_esc}\" (\r\n\
-           start \"\" \"{fallback_esc}\"\r\n\
-         ) else if exist \"{cur_esc}\" (\r\n\
-           start \"\" \"{cur_esc}\"\r\n\
-         )\r\n\
-         del \"{inst_esc}\" >nul 2>&1\r\n\
-         del \"%~f0\" >nul 2>&1\r\n"
-    ))
-}
-
 #[cfg(target_os = "windows")]
-fn install_windows_exe(
-    installer_path: &Path,
-    update_dir: &Path,
-    version: &str,
-) -> Result<InstallAction, String> {
-    let exe_fallback = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("ShotCraft")
-        .join("ShotCraft.exe");
-    let current_exe = std::env::current_exe().unwrap_or_else(|_| exe_fallback.clone());
-    let pid = std::process::id();
-
-    let cmd_path = update_dir.join(format!("apply_update_{pid}.cmd"));
-    let script = build_windows_update_cmd(
-        pid,
-        &installer_path.display().to_string(),
-        &exe_fallback.display().to_string(),
-        &current_exe.display().to_string(),
-    )?;
-    fs::write(&cmd_path, script)
-        .map_err(|e| format!("Failed to write Windows update script: {e}"))?;
-
-    Command::new("cmd.exe")
-        .args(["/C"])
-        .arg(&cmd_path)
-        .creation_flags(CREATE_NO_WINDOW)
+fn install_windows_exe(installer_path: &Path, version: &str) -> Result<InstallAction, String> {
+    Command::new(installer_path)
+        .arg("/S")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Failed to spawn Windows updater: {e}"))?;
+        .map_err(|e| format!("Failed to spawn Windows installer: {e}"))?;
 
     Ok(InstallAction::ExitToComplete(version.to_string()))
 }
@@ -1030,15 +1020,7 @@ pub fn open_url_in_browser(url: &str) {
     } else {
         RELEASES_PAGE_URL
     };
-    #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(target).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", target])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = Command::new("xdg-open").arg(target).spawn();
+    crate::platform::open_url(target);
 }
 
 #[cfg(test)]
@@ -1152,21 +1134,8 @@ mod tests {
     }
 
     #[test]
-    fn windows_update_cmd_utf8_escaping_and_injection_guard() {
-        let cmd = build_windows_update_cmd(
-            4242,
-            r"C:\Users\Дмитро & Ко\AppData\Local\ShotCraft\update\100%real!Setup.exe",
-            r"C:\Users\Дмитро & Ко\AppData\Local\ShotCraft\ShotCraft.exe",
-            r"C:\Tools^Dev\ShotCraft.exe",
-        )
-        .unwrap();
-        assert!(cmd.contains("chcp 65001 >nul\r\n"));
-        assert!(cmd.contains("setlocal DisableDelayedExpansion\r\n"));
-        assert!(cmd.contains("100%%real!Setup.exe"));
-        assert!(cmd.contains("PID eq 4242"));
-
-        assert!(build_windows_update_cmd(1, "bad\"path.exe", "b", "c").is_err());
-        assert!(build_windows_update_cmd(1, "a", "bad\npath.exe", "c").is_err());
+    fn cleanup_old_updates_does_not_panic() {
+        cleanup_old_updates();
     }
 
     #[test]
@@ -1261,7 +1230,7 @@ mod tests {
             checksums_url: None,
             checksums_sig_url: None,
         };
-        let err = download_and_install(&info).unwrap_err();
+        let err = download_and_install(&info, |_, _| {}).unwrap_err();
         assert!(matches!(err, UpdaterError::Verification(_)));
         assert!(err.to_string().contains("SHA256SUMS.txt"));
     }

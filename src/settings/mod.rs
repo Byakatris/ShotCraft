@@ -5,23 +5,32 @@ pub mod i18n;
 use std::fs;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::annotations::Tool;
 use crate::diagnostics;
+use crate::export::ExportFormat;
 
 pub use fonts::TextFont;
 pub use hotkey::{HotkeyCode, HotkeySlot, HotkeySpec};
 pub use i18n::{Language, Strings};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolbarLayout {
     Horizontal,
     Vertical,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
+    pub schema_version: u32,
     pub language: Language,
     pub save_dir: PathBuf,
+    pub export_format: ExportFormat,
+    pub jpeg_quality: u8,
+    pub filename_template: String,
     pub hk_fullscreen: HotkeySpec,
     pub hk_area: HotkeySpec,
     pub hk_window: HotkeySpec,
@@ -34,13 +43,18 @@ pub struct AppSettings {
     pub text_font: TextFont,
     pub toolbar_layout: ToolbarLayout,
     pub last_tool: Tool,
+    pub update_etag: Option<String>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            schema_version: 1,
             language: Language::En,
             save_dir: default_desktop_dir(),
+            export_format: ExportFormat::Png,
+            jpeg_quality: 90,
+            filename_template: "ShotCraft_{timestamp}".to_string(),
             hk_fullscreen: HotkeySpec::opt_shift(HotkeyCode::Digit1),
             hk_area: HotkeySpec::opt_shift(HotkeyCode::Digit2),
             hk_window: HotkeySpec::opt_shift(HotkeyCode::Digit3),
@@ -53,6 +67,7 @@ impl Default for AppSettings {
             text_font: TextFont::Roboto,
             toolbar_layout: ToolbarLayout::Horizontal,
             last_tool: Tool::Arrow,
+            update_etag: None,
         }
     }
 }
@@ -69,7 +84,11 @@ fn app_config_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn config_path() -> PathBuf {
+fn json_config_path() -> PathBuf {
+    app_config_root().join("ShotCraft").join("settings.json")
+}
+
+fn legacy_config_path() -> PathBuf {
     app_config_root().join("ShotCraft").join("settings.conf")
 }
 
@@ -81,6 +100,7 @@ fn parse_clamped_f32(raw: &str, min: f32, max: f32) -> Option<f32> {
         .map(|v| v.clamp(min, max))
 }
 
+#[cfg(test)]
 fn sanitize_path_for_line(path: &std::path::Path) -> String {
     path.to_string_lossy()
         .chars()
@@ -102,12 +122,62 @@ impl AppSettings {
             .map(|(s, _)| s)
     }
 
+    fn sanitize(&mut self) {
+        self.schema_version = self.schema_version.max(1);
+        if self.save_dir.as_os_str().is_empty() {
+            self.save_dir = default_desktop_dir();
+        }
+        self.jpeg_quality = self.jpeg_quality.clamp(60, 100);
+        if self.filename_template.trim().is_empty() {
+            self.filename_template = "ShotCraft_{timestamp}".to_string();
+        }
+        let clamp_unit = |v: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback }
+        };
+        let def = Self::default();
+        self.bg_color_pos = clamp_unit(self.bg_color_pos, def.bg_color_pos);
+        self.accent_color_pos = clamp_unit(self.accent_color_pos, def.accent_color_pos);
+        self.draw_color_pos = clamp_unit(self.draw_color_pos, def.draw_color_pos);
+        self.draw_thickness = if self.draw_thickness.is_finite() {
+            self.draw_thickness.clamp(1.5, 20.0)
+        } else {
+            def.draw_thickness
+        };
+        self.snap_angle_deg = self.snap_angle_deg.clamp(1, 90);
+        if !self.hk_fullscreen.is_valid_hotkey() {
+            self.hk_fullscreen = def.hk_fullscreen;
+        }
+        if !self.hk_area.is_valid_hotkey() {
+            self.hk_area = def.hk_area;
+        }
+        if !self.hk_window.is_valid_hotkey() {
+            self.hk_window = def.hk_window;
+        }
+        if !self.hk_live_draw.is_valid_hotkey() {
+            self.hk_live_draw = def.hk_live_draw;
+        }
+        self.deduplicate_hotkeys();
+    }
+
     pub fn load() -> Self {
-        let path = config_path();
-        let content = fs::read_to_string(&path)
+        let json_path = json_config_path();
+        if let Ok(json_text) = fs::read_to_string(&json_path) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&json_text) {
+                parsed.sanitize();
+                return parsed;
+            }
+            diagnostics::log_error("settings.load", "Failed to parse settings.json; checking fallback");
+        }
+
+        let legacy_content = fs::read_to_string(legacy_config_path())
             .or_else(|_| fs::read_to_string(app_config_root().join("LightCraft").join("settings.conf")));
-        match content {
-            Ok(text) => Self::parse_from_str(&text),
+        match legacy_content {
+            Ok(text) => {
+                let mut migrated = Self::parse_from_str(&text);
+                migrated.sanitize();
+                migrated.save();
+                migrated
+            }
             Err(_) => Self::default(),
         }
     }
@@ -129,22 +199,22 @@ impl AppSettings {
                     }
                 }
                 "hk_fullscreen" => {
-                    if let Some(hk) = HotkeySpec::deserialize(v).filter(|h| h.has_modifier()) {
+                    if let Some(hk) = HotkeySpec::deserialize(v).filter(|h| h.is_valid_hotkey()) {
                         s.hk_fullscreen = hk;
                     }
                 }
                 "hk_area" => {
-                    if let Some(hk) = HotkeySpec::deserialize(v).filter(|h| h.has_modifier()) {
+                    if let Some(hk) = HotkeySpec::deserialize(v).filter(|h| h.is_valid_hotkey()) {
                         s.hk_area = hk;
                     }
                 }
                 "hk_window" => {
-                    if let Some(hk) = HotkeySpec::deserialize(v).filter(|h| h.has_modifier()) {
+                    if let Some(hk) = HotkeySpec::deserialize(v).filter(|h| h.is_valid_hotkey()) {
                         s.hk_window = hk;
                     }
                 }
                 "hk_live_draw" => {
-                    if let Some(hk) = HotkeySpec::deserialize(v).filter(|h| h.has_modifier()) {
+                    if let Some(hk) = HotkeySpec::deserialize(v).filter(|h| h.is_valid_hotkey()) {
                         s.hk_live_draw = hk;
                     }
                 }
@@ -230,6 +300,7 @@ impl AppSettings {
         }
     }
 
+    #[cfg(test)]
     pub fn serialize_to_string(&self) -> String {
         let layout_str = match self.toolbar_layout {
             ToolbarLayout::Horizontal => "horizontal",
@@ -255,15 +326,21 @@ impl AppSettings {
     }
 
     pub fn save(&self) {
-        let path = config_path();
+        let path = json_config_path();
         if let Some(parent) = path.parent()
             && let Err(e) = fs::create_dir_all(parent)
         {
             diagnostics::log_error("settings.save", &format!("mkdir failed: {e}"));
             return;
         }
-        let data = self.serialize_to_string();
-        let tmp = path.with_extension(format!("conf.{}.tmp", std::process::id()));
+        let data = match serde_json::to_string_pretty(self) {
+            Ok(s) => s,
+            Err(e) => {
+                diagnostics::log_error("settings.save", &format!("json encode failed: {e}"));
+                return;
+            }
+        };
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         if let Err(e) = fs::write(&tmp, &data) {
             diagnostics::log_error("settings.save", &format!("write tmp failed: {e}"));
             return;
@@ -322,15 +399,16 @@ mod tests {
 
     #[test]
     fn hotkey_codes_and_spec_roundtrip() {
-        assert_eq!(HotkeyCode::ALL.len(), 36);
+        assert_eq!(HotkeyCode::ALL.len(), 66);
         for &code in HotkeyCode::ALL {
             assert_eq!(HotkeyCode::from_label(code.label()), Some(code));
             let _ = code.to_ghk();
             let _ = code.to_muda();
         }
         assert_eq!(HotkeyCode::from_winit(winit::keyboard::KeyCode::KeyQ), Some(HotkeyCode::KeyQ));
-        assert_eq!(HotkeyCode::from_winit(winit::keyboard::KeyCode::F1), None);
-        assert_eq!(HotkeyCode::from_winit(winit::keyboard::KeyCode::Space), None);
+        assert_eq!(HotkeyCode::from_winit(winit::keyboard::KeyCode::F1), Some(HotkeyCode::F1));
+        assert_eq!(HotkeyCode::from_winit(winit::keyboard::KeyCode::Space), Some(HotkeyCode::Space));
+        assert_eq!(HotkeyCode::from_winit(winit::keyboard::KeyCode::CapsLock), None);
 
         let spec = HotkeySpec {
             ctrl: true,
@@ -427,5 +505,52 @@ mod tests {
         );
         let unique = HotkeySpec::opt_shift(HotkeyCode::KeyZ);
         assert_eq!(s.hotkey_conflict(HotkeySlot::Area, unique), None);
+    }
+
+    #[test]
+    fn hotkeys_support_printscreen_and_function_keys() {
+        let prt = HotkeySpec {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            super_key: false,
+            key: HotkeyCode::PrintScreen,
+        };
+        assert!(prt.key.allows_bare());
+        assert!(prt.is_valid_hotkey());
+        assert_eq!(HotkeySpec::deserialize(&prt.serialize()), Some(prt));
+
+        let f9 = HotkeySpec {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            super_key: false,
+            key: HotkeyCode::F9,
+        };
+        assert!(f9.is_valid_hotkey());
+        assert_eq!(HotkeyCode::from_label("PrtSc"), Some(HotkeyCode::PrintScreen));
+        assert_eq!(
+            HotkeyCode::from_winit(winit::keyboard::KeyCode::PrintScreen),
+            Some(HotkeyCode::PrintScreen)
+        );
+        assert_eq!(
+            HotkeyCode::from_egui_key(egui::Key::F12),
+            Some(HotkeyCode::F12)
+        );
+    }
+
+    #[test]
+    fn settings_json_roundtrip_and_missing_field_defaults() {
+        let partial_json = r#"{"language":"uk","export_format":"webp"}"#;
+        let mut parsed: AppSettings = serde_json::from_str(partial_json).unwrap();
+        parsed.sanitize();
+        assert_eq!(parsed.language, Language::Uk);
+        assert_eq!(parsed.export_format, ExportFormat::Webp);
+        assert_eq!(parsed.jpeg_quality, 90);
+        assert_eq!(parsed.schema_version, 1);
+
+        let full_json = serde_json::to_string_pretty(&parsed).unwrap();
+        let roundtrip: AppSettings = serde_json::from_str(&full_json).unwrap();
+        assert_eq!(roundtrip, parsed);
     }
 }

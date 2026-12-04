@@ -1,7 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(usize)]
 pub enum TextFont {
     GostTypeAU = 0,
@@ -250,8 +254,53 @@ impl TextFont {
         paths
     }
 
-    /// Read the first available system font file for this variant.
+    fn fontdb_families(self) -> &'static [&'static str] {
+        match self {
+            Self::Roboto | Self::GostTypeAU => &[],
+            Self::TimesNewRoman => &["Times New Roman", "Liberation Serif", "DejaVu Serif"],
+            Self::SanFrancisco => &["San Francisco", "SF Pro Text", "Segoe UI", "Ubuntu", "Noto Sans"],
+            Self::Arial => &["Arial", "Liberation Sans", "DejaVu Sans"],
+            Self::ArialBlack => &["Arial Black", "Liberation Sans"],
+            Self::Georgia => &["Georgia", "Noto Serif", "Liberation Serif"],
+            Self::Verdana => &["Verdana", "DejaVu Sans"],
+            Self::Tahoma => &["Tahoma", "DejaVu Sans"],
+            Self::TrebuchetMS => &["Trebuchet MS", "Liberation Sans"],
+            Self::CourierNew => &["Courier New", "Liberation Mono", "DejaVu Sans Mono"],
+            Self::Impact => &["Impact", "Liberation Sans"],
+            Self::ComicSansMS => &["Comic Sans MS", "Comic Neue"],
+            Self::SFRounded => &["SF Pro Rounded", "Calibri", "Carlito"],
+            Self::SFMono => &["SF Mono", "Consolas", "Liberation Mono", "DejaVu Sans Mono"],
+        }
+    }
+
+    fn resolve_via_fontdb(self) -> Option<Vec<u8>> {
+        let wanted = self.fontdb_families();
+        if wanted.is_empty() {
+            return None;
+        }
+        static DB: OnceLock<fontdb::Database> = OnceLock::new();
+        let db = DB.get_or_init(|| {
+            let mut db = fontdb::Database::new();
+            db.load_system_fonts();
+            db
+        });
+        let families: Vec<fontdb::Family<'_>> =
+            wanted.iter().map(|&name| fontdb::Family::Name(name)).collect();
+        let query = fontdb::Query {
+            families: &families,
+            weight: fontdb::Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            style: fontdb::Style::Normal,
+        };
+        let id = db.query(&query)?;
+        db.with_face_data(id, |data, _| data.to_vec())
+    }
+
+    /// Read the first available system font file for this variant (`fontdb` lookup + legacy paths fallback).
     pub fn resolve_font_bytes(self) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.resolve_via_fontdb() {
+            return Some(bytes);
+        }
         self.system_paths()
             .into_iter()
             .find_map(|p| fs::read(p).ok())

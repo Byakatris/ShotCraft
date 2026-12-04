@@ -1,21 +1,8 @@
-use std::borrow::Cow;
-use std::fs::{self, File, OpenOptions};
-use std::io::BufWriter;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
-use std::thread::JoinHandle;
-
-use arboard::{Clipboard, ImageData};
-use chrono::Local;
 use egui::{Pos2, Rect, Vec2};
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ImageEncoder, RgbaImage};
+use image::RgbaImage;
 use xcap::{Monitor, Window};
 
-use crate::diagnostics;
-
-static PENDING_SAVES: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+use crate::platform;
 
 pub struct CapturedScreen {
     pub image: RgbaImage,
@@ -96,77 +83,64 @@ pub fn compute_screen_metrics(
     }
 }
 
-/// Get the current global mouse cursor position on macOS, Windows, or Linux (X11/GDK).
-fn cursor_position() -> Option<(i32, i32)> {
-    #[cfg(target_os = "macos")]
-    {
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct CGPoint {
-            x: f64,
-            y: f64,
-        }
-        // SAFETY: CoreGraphics / CoreFoundation C FFI functions linked on macOS with matching C ABI signatures.
-        unsafe extern "C" {
-            fn CGEventCreate(source: *const std::ffi::c_void) -> *const std::ffi::c_void;
-            fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
-            fn CFRelease(cf: *const std::ffi::c_void);
-        }
-        // SAFETY: `CGEventCreate(null)` returns either null or an owned CGEventRef; we check null before calling `CGEventGetLocation` and release the non-null event via `CFRelease`.
-        unsafe {
-            let ev = CGEventCreate(std::ptr::null());
-            if ev.is_null() {
-                return None;
-            }
-            let pt = CGEventGetLocation(ev);
-            CFRelease(ev);
-            Some((pt.x.round() as i32, pt.y.round() as i32))
-        }
-    }
+fn finalize_captured_screen(
+    img: RgbaImage,
+    x: i32,
+    y: i32,
+    raw_w: u32,
+    raw_h: u32,
+    reported_scale: f32,
+) -> CapturedScreen {
+    let native_physical = cfg!(any(target_os = "windows", target_os = "linux"));
+    let metrics = compute_screen_metrics(
+        raw_w,
+        raw_h,
+        img.width(),
+        img.height(),
+        reported_scale,
+        native_physical,
+    );
 
-    #[cfg(target_os = "windows")]
-    {
-        #[repr(C)]
-        struct Point {
-            x: i32,
-            y: i32,
-        }
-        // SAFETY: Standard Win32 user32 `GetCursorPos` import taking a valid out-pointer to `POINT`.
-        unsafe extern "system" {
-            fn GetCursorPos(lp_point: *mut Point) -> i32;
-        }
-        let mut pt = Point { x: 0, y: 0 };
-        // SAFETY: `&mut pt` points to stack-allocated, properly aligned `Point` initialized above.
-        let ok = unsafe { GetCursorPos(&mut pt) };
-        if ok != 0 {
-            Some((pt.x, pt.y))
-        } else {
-            None
-        }
+    CapturedScreen {
+        image: img,
+        x,
+        y,
+        logical_width: metrics.logical_width,
+        logical_height: metrics.logical_height,
+        scale_factor: metrics.scale_factor,
+        physical_width: metrics.physical_width,
+        physical_height: metrics.physical_height,
+        physical_coords: metrics.physical_coords,
     }
+}
 
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland") {
-            return None;
-        }
-        use gtk::gdk::prelude::{DeviceExt, SeatExt};
-        let display = gtk::gdk::Display::default()?;
-        let seat = display.default_seat()?;
-        let pointer = seat.pointer()?;
-        let (_, x, y) = pointer.position();
-        Some((x, y))
-    }
+fn capture_single_monitor(monitor: &Monitor) -> Result<CapturedScreen, String> {
+    let x = monitor.x().map_err(|e| e.to_string())?;
+    let y = monitor.y().map_err(|e| e.to_string())?;
+    let raw_w = monitor.width().map_err(|e| e.to_string())?;
+    let raw_h = monitor.height().map_err(|e| e.to_string())?;
+    let reported_scale = monitor.scale_factor().unwrap_or(1.0).max(1.0);
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        None
-    }
+    let img = match platform::capture_monitor_fast(x, y, raw_w, raw_h) {
+        Some(fast) => fast,
+        None => monitor
+            .capture_image()
+            .map_err(|e| format!("Screen capture failed (check Screen Recording permission): {e}"))?,
+    };
+
+    Ok(finalize_captured_screen(
+        img,
+        x,
+        y,
+        raw_w,
+        raw_h,
+        reported_scale,
+    ))
 }
 
 /// Capture the monitor currently under the mouse cursor (falling back to primary monitor).
 pub fn capture_primary_screen() -> Result<CapturedScreen, String> {
-    let monitor = cursor_position()
+    let monitor = platform::cursor_position()
         .and_then(|(cx, cy)| Monitor::from_point(cx, cy).ok())
         .or_else(|| {
             let monitors = Monitor::all().ok()?;
@@ -178,71 +152,62 @@ pub fn capture_primary_screen() -> Result<CapturedScreen, String> {
         })
         .ok_or_else(|| "No monitors found".to_string())?;
 
-    let x = monitor.x().map_err(|e| e.to_string())?;
-    let y = monitor.y().map_err(|e| e.to_string())?;
-    let raw_w = monitor.width().map_err(|e| e.to_string())?;
-    let raw_h = monitor.height().map_err(|e| e.to_string())?;
-    let reported_scale = monitor.scale_factor().unwrap_or(1.0).max(1.0);
-
-    let img = monitor
-        .capture_image()
-        .map_err(|e| format!("Screen capture failed (check Screen Recording permission): {e}"))?;
-
-    let native_physical = cfg!(any(target_os = "windows", target_os = "linux"));
-    let metrics = compute_screen_metrics(
-        raw_w,
-        raw_h,
-        img.width(),
-        img.height(),
-        reported_scale,
-        native_physical,
-    );
-
-    Ok(CapturedScreen {
-        image: img,
-        x,
-        y,
-        logical_width: metrics.logical_width,
-        logical_height: metrics.logical_height,
-        scale_factor: metrics.scale_factor,
-        physical_width: metrics.physical_width,
-        physical_height: metrics.physical_height,
-        physical_coords: metrics.physical_coords,
-    })
+    capture_single_monitor(&monitor)
 }
 
-/// Capture every connected monitor separately (one `CapturedScreen` per display).
+/// Capture every connected monitor concurrently (one `CapturedScreen` per display).
 pub fn capture_all_monitors() -> Result<Vec<CapturedScreen>, String> {
     let monitors = Monitor::all().map_err(|e| format!("Failed to list monitors: {e}"))?;
-    let mut caps = Vec::with_capacity(monitors.len());
-    let native_physical = cfg!(any(target_os = "windows", target_os = "linux"));
-    for m in monitors {
-        let Ok(x) = m.x() else { continue };
-        let Ok(y) = m.y() else { continue };
-        let Ok(rw) = m.width() else { continue };
-        let Ok(rh) = m.height() else { continue };
-        let Ok(img) = m.capture_image() else { continue };
-        let reported_scale = m.scale_factor().unwrap_or(1.0).max(1.0);
-        let metrics = compute_screen_metrics(
-            rw,
-            rh,
-            img.width(),
-            img.height(),
-            reported_scale,
-            native_physical,
-        );
-        caps.push(CapturedScreen {
-            image: img,
-            x,
-            y,
-            logical_width: metrics.logical_width,
-            logical_height: metrics.logical_height,
-            scale_factor: metrics.scale_factor,
-            physical_width: metrics.physical_width,
-            physical_height: metrics.physical_height,
-            physical_coords: metrics.physical_coords,
-        });
+    if monitors.len() <= 1 {
+        return match monitors.first() {
+            Some(m) => Ok(vec![capture_single_monitor(m)?]),
+            None => Ok(vec![capture_primary_screen()?]),
+        };
     }
+
+    let meta: Vec<(i32, i32, u32, u32, f32)> = monitors
+        .iter()
+        .filter_map(|m| {
+            let x = m.x().ok()?;
+            let y = m.y().ok()?;
+            let raw_w = m.width().ok()?;
+            let raw_h = m.height().ok()?;
+            let rep_scale = m.scale_factor().unwrap_or(1.0).max(1.0);
+            Some((x, y, raw_w, raw_h, rep_scale))
+        })
+        .collect();
+
+    let mut caps = Vec::with_capacity(meta.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = meta
+            .iter()
+            .map(|&(x, y, raw_w, raw_h, reported_scale)| {
+                scope.spawn(move || {
+                    let img = platform::capture_monitor_fast(x, y, raw_w, raw_h).or_else(|| {
+                        let cx = x.saturating_add((raw_w / 2) as i32);
+                        let cy = y.saturating_add((raw_h / 2) as i32);
+                        Monitor::from_point(cx, cy)
+                            .ok()
+                            .and_then(|m| m.capture_image().ok())
+                    })?;
+                    Some(finalize_captured_screen(
+                        img,
+                        x,
+                        y,
+                        raw_w,
+                        raw_h,
+                        reported_scale,
+                    ))
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(Some(cap)) = h.join() {
+                caps.push(cap);
+            }
+        }
+    });
+
     if caps.is_empty() {
         caps.push(capture_primary_screen()?);
     }
@@ -426,7 +391,92 @@ pub fn composite_monitors_metadata(caps: &[CapturedScreen]) -> CapturedScreen {
     }
 }
 
-/// Composite all captured monitors into one unified virtual-desktop image for export.
+fn pane_placement_in_virtual(
+    screen: &CapturedScreen,
+    virtual_screen: &CapturedScreen,
+) -> (u32, u32, i64, i64) {
+    if virtual_screen.physical_coords {
+        (
+            screen.physical_width.max(1),
+            screen.physical_height.max(1),
+            i64::from(screen.x) - i64::from(virtual_screen.x),
+            i64::from(screen.y) - i64::from(virtual_screen.y),
+        )
+    } else {
+        (
+            (screen.logical_width * virtual_screen.scale_factor)
+                .round()
+                .max(1.0) as u32,
+            (screen.logical_height * virtual_screen.scale_factor)
+                .round()
+                .max(1.0) as u32,
+            ((i64::from(screen.x) - i64::from(virtual_screen.x)) as f32 * virtual_screen.scale_factor)
+                .round() as i64,
+            ((i64::from(screen.y) - i64::from(virtual_screen.y)) as f32 * virtual_screen.scale_factor)
+                .round() as i64,
+        )
+    }
+}
+
+/// Lazily crop only the exact `selection` pixel region from per-monitor captures without allocating a full multi-monitor canvas.
+pub fn crop_monitors_region(
+    screens: &[CapturedScreen],
+    virtual_screen: &CapturedScreen,
+    selection: Rect,
+) -> RgbaImage {
+    let vw = virtual_screen.physical_width.max(1) as i32;
+    let vh = virtual_screen.physical_height.max(1) as i32;
+    let sf = virtual_screen.scale_factor;
+
+    let x0 = ((selection.min.x * sf).round() as i32).clamp(0, vw - 1);
+    let x1 = ((selection.max.x * sf).round() as i32).clamp(x0 + 1, vw);
+    let y0 = ((selection.min.y * sf).round() as i32).clamp(0, vh - 1);
+    let y1 = ((selection.max.y * sf).round() as i32).clamp(y0 + 1, vh);
+
+    let out_w = (x1 - x0) as u32;
+    let out_h = (y1 - y0) as u32;
+    let mut canvas = RgbaImage::from_pixel(out_w, out_h, image::Rgba([0, 0, 0, 255]));
+
+    for s in screens {
+        if s.image.width() <= 1 && s.image.height() <= 1 {
+            continue;
+        }
+        let (target_w, target_h, dx, dy) = pane_placement_in_virtual(s, virtual_screen);
+        let ix0 = dx.max(i64::from(x0));
+        let iy0 = dy.max(i64::from(y0));
+        let ix1 = (dx + i64::from(target_w)).min(i64::from(x1));
+        let iy1 = (dy + i64::from(target_h)).min(i64::from(y1));
+        if ix0 >= ix1 || iy0 >= iy1 {
+            continue;
+        }
+
+        let dst_x = ix0 - i64::from(x0);
+        let dst_y = iy0 - i64::from(y0);
+        let crop_w = (ix1 - ix0) as u32;
+        let crop_h = (iy1 - iy0) as u32;
+        let src_x = (ix0 - dx) as u32;
+        let src_y = (iy0 - dy) as u32;
+
+        if s.image.width() == target_w && s.image.height() == target_h {
+            let sub = image::imageops::crop_imm(&s.image, src_x, src_y, crop_w, crop_h).to_image();
+            image::imageops::overlay(&mut canvas, &sub, dst_x, dst_y);
+        } else {
+            let resized = image::imageops::resize(
+                &s.image,
+                target_w,
+                target_h,
+                image::imageops::FilterType::Triangle,
+            );
+            let sub = image::imageops::crop_imm(&resized, src_x, src_y, crop_w, crop_h).to_image();
+            image::imageops::overlay(&mut canvas, &sub, dst_x, dst_y);
+        }
+    }
+
+    canvas
+}
+
+/// Composite all captured monitors into one unified virtual-desktop image.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn composite_monitors(caps: &[CapturedScreen]) -> CapturedScreen {
     if caps.len() == 1 {
         let c = &caps[0];
@@ -450,25 +500,20 @@ pub fn composite_monitors(caps: &[CapturedScreen]) -> CapturedScreen {
         image::Rgba([0, 0, 0, 255]),
     );
 
-    for c in caps {
-        let (target_w, target_h, dx, dy) = if bounds.physical_coords {
-            (
-                c.physical_width.max(1),
-                c.physical_height.max(1),
-                i64::from(c.x) - i64::from(bounds.min_x),
-                i64::from(c.y) - i64::from(bounds.min_y),
-            )
-        } else {
-            (
-                (c.logical_width * bounds.scale_factor).round().max(1.0) as u32,
-                (c.logical_height * bounds.scale_factor).round().max(1.0) as u32,
-                ((i64::from(c.x) - i64::from(bounds.min_x)) as f32 * bounds.scale_factor).round()
-                    as i64,
-                ((i64::from(c.y) - i64::from(bounds.min_y)) as f32 * bounds.scale_factor).round()
-                    as i64,
-            )
-        };
+    let virt_meta = CapturedScreen {
+        image: RgbaImage::new(1, 1),
+        x: bounds.min_x,
+        y: bounds.min_y,
+        logical_width: bounds.logical_width,
+        logical_height: bounds.logical_height,
+        scale_factor: bounds.scale_factor,
+        physical_width: bounds.physical_width,
+        physical_height: bounds.physical_height,
+        physical_coords: bounds.physical_coords,
+    };
 
+    for c in caps {
+        let (target_w, target_h, dx, dy) = pane_placement_in_virtual(c, &virt_meta);
         if c.image.width() == target_w && c.image.height() == target_h {
             image::imageops::overlay(&mut canvas, &c.image, dx, dy);
         } else {
@@ -495,8 +540,11 @@ pub fn composite_monitors(caps: &[CapturedScreen]) -> CapturedScreen {
     }
 }
 
-/// Consume `screens` without duplicating the single-monitor screenshot buffer in RAM.
-pub fn take_composite_virtual_screen(mut screens: Vec<CapturedScreen>) -> (CapturedScreen, Vec<CapturedScreen>) {
+/// Prepare virtual-screen metadata without duplicating multi-monitor buffers up front.
+/// Single-monitor captures move their buffer directly into `virtual_screen`.
+pub fn take_composite_virtual_screen(
+    mut screens: Vec<CapturedScreen>,
+) -> (CapturedScreen, Vec<CapturedScreen>) {
     if screens.len() == 1 {
         let mut single = screens.remove(0);
         let full_img = std::mem::replace(&mut single.image, RgbaImage::new(1, 1));
@@ -513,13 +561,17 @@ pub fn take_composite_virtual_screen(mut screens: Vec<CapturedScreen>) -> (Captu
         };
         (virtual_screen, vec![single])
     } else {
-        let virtual_screen = composite_monitors(&screens);
-        (virtual_screen, screens)
+        let virt_meta = composite_monitors_metadata(&screens);
+        (virt_meta, screens)
     }
 }
 
 /// List visible application windows in front-to-back order mapped onto `screen` virtual coordinates.
 pub fn list_windows_on_screen(screen: &CapturedScreen) -> Vec<WindowCandidate> {
+    if let Some(win_list) = platform::list_platform_windows(screen) {
+        return win_list;
+    }
+
     let Ok(windows) = Window::all() else {
         return Vec::new();
     };
@@ -586,171 +638,6 @@ pub fn list_windows_on_screen(screen: &CapturedScreen) -> Vec<WindowCandidate> {
     entries.into_iter().map(|(_, c)| c).collect()
 }
 
-/// Copy an RGBA image to the system clipboard.
-pub fn copy_to_clipboard(img: &RgbaImage) -> Result<(), String> {
-    let mut clipboard = Clipboard::new().map_err(|e| format!("Clipboard error: {e}"))?;
-    let data = ImageData {
-        width: img.width() as usize,
-        height: img.height() as usize,
-        bytes: Cow::Borrowed(img.as_raw()),
-    };
-    clipboard
-        .set_image(data)
-        .map_err(|e| format!("Failed to copy image: {e}"))
-}
-
-/// Atomically create a unique PNG file (`<stem>.png`, `<stem>_1.png`, ...) in `dir`.
-pub fn reserve_unique_screenshot_file(dir: &Path, stem: &str) -> Result<(PathBuf, File), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("Failed to create folder {}: {e}", dir.display()))?;
-
-    for idx in 0..10_000u32 {
-        let filename = if idx == 0 {
-            format!("{stem}.png")
-        } else {
-            format!("{stem}_{idx}.png")
-        };
-        let path = dir.join(filename);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Failed to create {}: {e}", path.display())),
-        }
-    }
-
-    Err("Could not allocate a unique screenshot filename".to_string())
-}
-
-/// Encode an RGBA image to an open file handle using fast PNG compression.
-pub fn encode_png_fast(img: &RgbaImage, file: File) -> Result<(), String> {
-    let writer = BufWriter::new(file);
-    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
-    encoder
-        .write_image(
-            img.as_raw(),
-            img.width(),
-            img.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .map_err(|e| format!("Failed to encode PNG: {e}"))
-}
-
-/// Reserve a unique file synchronously (fail-fast) and encode PNG in a background thread.
-pub fn save_to_dir_async(img: RgbaImage, dir: &Path) -> Result<PathBuf, String> {
-    let stem = format!("ShotCraft_{}", Local::now().format("%Y-%m-%d_%H-%M-%S"));
-    let (path, file) = reserve_unique_screenshot_file(dir, &stem)?;
-    let path_for_thread = path.clone();
-
-    let handle = std::thread::spawn(move || {
-        if let Err(e) = encode_png_fast(&img, file) {
-            let _ = fs::remove_file(&path_for_thread);
-            diagnostics::notify_error("ShotCraft Save Failed", &e);
-        }
-    });
-
-    if let Ok(mut pending) = PENDING_SAVES.lock() {
-        pending.retain(|h| !h.is_finished());
-        pending.push(handle);
-    }
-
-    Ok(path)
-}
-
-/// Wait for any in-flight background PNG saves before exiting the process.
-pub fn wait_pending_saves() {
-    let handles = if let Ok(mut pending) = PENDING_SAVES.lock() {
-        std::mem::take(&mut *pending)
-    } else {
-        Vec::new()
-    };
-    for h in handles {
-        let _ = h.join();
-    }
-}
-
-/// Open the configured save folder in Finder (macOS), Explorer (Windows), or xdg-open (Linux).
-pub fn open_folder(dir: &Path) {
-    let _ = fs::create_dir_all(dir);
-    #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(dir).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = Command::new("explorer").arg(dir).spawn();
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = Command::new("xdg-open").arg(dir).spawn();
-}
-
-/// Native folder picker (osascript on macOS, PowerShell FolderBrowserDialog on Windows, zenity/kdialog on Linux).
-pub fn pick_folder_dialog() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let out = Command::new("osascript")
-            .arg("-e")
-            .arg("POSIX path of (choose folder with prompt \"Select ShotCraft Save Folder\")")
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path_str.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(path_str))
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let script = r#"
-Add-Type -AssemblyName System.Windows.Forms
-$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-$dlg.Description = 'Select ShotCraft Save Folder'
-if ($dlg.ShowDialog() -eq 'OK') { Write-Output $dlg.SelectedPath }
-"#;
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path_str.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(path_str))
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let out = Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--directory",
-                "--title=Select ShotCraft Save Folder",
-            ])
-            .output()
-            .or_else(|_| {
-                Command::new("kdialog")
-                    .args(["--getexistingdirectory", "."])
-                    .output()
-            })
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path_str.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(path_str))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,7 +657,6 @@ mod tests {
             }
         );
 
-        // 1.25x Retina on macOS must still be recognized as logical Monitor + physical Image
         let m125 = compute_screen_metrics(1920, 1080, 2400, 1350, 1.25, false);
         assert_eq!(
             m125,
@@ -790,7 +676,10 @@ mod tests {
         let m = compute_screen_metrics(1920, 1080, 1920, 1080, 1.25, true);
         assert!((m.logical_width - 1536.0).abs() < 0.01);
         assert!((m.logical_height - 864.0).abs() < 0.01);
-        assert_eq!((m.scale_factor, m.physical_width, m.physical_height, m.physical_coords), (1.25, 1920, 1080, true));
+        assert_eq!(
+            (m.scale_factor, m.physical_width, m.physical_height, m.physical_coords),
+            (1.25, 1920, 1080, true)
+        );
 
         let m2 = compute_screen_metrics(3840, 2160, 3840, 2160, 2.0, true);
         assert_eq!(
@@ -912,6 +801,41 @@ mod tests {
     }
 
     #[test]
+    fn lazy_crop_monitors_region_matches_cross_monitor_composite() {
+        let m0 = CapturedScreen {
+            image: RgbaImage::from_pixel(3840, 2160, image::Rgba([10, 20, 30, 255])),
+            x: 0,
+            y: 0,
+            logical_width: 1920.0,
+            logical_height: 1080.0,
+            scale_factor: 2.0,
+            physical_width: 3840,
+            physical_height: 2160,
+            physical_coords: true,
+        };
+        let m1 = CapturedScreen {
+            image: RgbaImage::from_pixel(1920, 1080, image::Rgba([200, 100, 50, 255])),
+            x: 3840,
+            y: 0,
+            logical_width: 1920.0,
+            logical_height: 1080.0,
+            scale_factor: 1.0,
+            physical_width: 1920,
+            physical_height: 1080,
+            physical_coords: true,
+        };
+        let screens = vec![m0, m1];
+        let virt = composite_monitors_metadata(&screens);
+        // Span boundary at physical x=3840 -> logical x=1920 (scale=2.0)
+        let sel = Rect::from_min_max(Pos2::new(1900.0, 20.0), Pos2::new(1940.0, 60.0));
+        let cropped = crop_monitors_region(&screens, &virt, sel);
+        assert_eq!(cropped.width(), 80);
+        assert_eq!(cropped.height(), 80);
+        assert_eq!(*cropped.get_pixel(10, 10), image::Rgba([10, 20, 30, 255]));
+        assert_eq!(*cropped.get_pixel(60, 10), image::Rgba([200, 100, 50, 255]));
+    }
+
+    #[test]
     fn pane_virtual_mapping_mixed_dpi() {
         let m1 = CapturedScreen {
             image: RgbaImage::new(1, 1),
@@ -939,29 +863,9 @@ mod tests {
         let scale = pane_virtual_scale(&m1, &virt);
         assert_eq!(off, Vec2::new(1920.0, 0.0));
         assert_eq!(scale, 0.5);
-        // Center of 1080p@100% pane (960, 540) -> virtual (2400, 270) -> physical (4800, 540)
         let gp = off + Vec2::new(960.0, 540.0) * scale;
         assert_eq!(gp.x * virt.scale_factor, 4800.0);
         assert_eq!(gp.y * virt.scale_factor, 540.0);
-    }
-
-    #[test]
-    fn unique_filename_never_overwrites() {
-        let dir = std::env::temp_dir().join(format!("shotcraft_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let (p0, f0) = reserve_unique_screenshot_file(&dir, "ShotCraft_2026").unwrap();
-        drop(f0);
-        let (p1, f1) = reserve_unique_screenshot_file(&dir, "ShotCraft_2026").unwrap();
-        drop(f1);
-        let (p2, f2) = reserve_unique_screenshot_file(&dir, "ShotCraft_2026").unwrap();
-        drop(f2);
-
-        assert!(p0.ends_with("ShotCraft_2026.png"));
-        assert!(p1.ends_with("ShotCraft_2026_1.png"));
-        assert!(p2.ends_with("ShotCraft_2026_2.png"));
-        assert_ne!(p0, p1);
-        assert_ne!(p1, p2);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

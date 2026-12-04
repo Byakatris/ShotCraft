@@ -1,5 +1,7 @@
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+#[cfg_attr(target_os = "windows", allow(unused_imports))]
 use muda::accelerator::{Accelerator, Code as MudaCode, Modifiers as MudaModifiers};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySlot {
@@ -9,7 +11,7 @@ pub enum HotkeySlot {
     LiveDraw,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeySpec {
     pub ctrl: bool,
     pub alt: bool,
@@ -20,7 +22,7 @@ pub struct HotkeySpec {
 
 macro_rules! define_hotkey_codes {
     ($(($variant:ident, $label:literal)),* $(,)?) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         pub enum HotkeyCode {
             $($variant,)*
         }
@@ -35,6 +37,7 @@ macro_rules! define_hotkey_codes {
                 }
             }
 
+            #[cfg_attr(target_os = "windows", allow(dead_code))]
             pub fn to_muda(self) -> MudaCode {
                 match self {
                     $(Self::$variant => MudaCode::$variant,)*
@@ -58,8 +61,91 @@ macro_rules! define_hotkey_codes {
             pub fn from_label(s: &str) -> Option<Self> {
                 match s.trim() {
                     $($label => Some(Self::$variant),)*
+                    "PrtSc" | "PrtScr" => Some(Self::PrintScreen),
                     _ => None,
                 }
+            }
+
+            pub fn allows_bare(self) -> bool {
+                matches!(
+                    self,
+                    Self::PrintScreen
+                        | Self::F1
+                        | Self::F2
+                        | Self::F3
+                        | Self::F4
+                        | Self::F5
+                        | Self::F6
+                        | Self::F7
+                        | Self::F8
+                        | Self::F9
+                        | Self::F10
+                        | Self::F11
+                        | Self::F12
+                )
+            }
+
+            #[cfg(test)]
+            pub fn from_egui_key(k: egui::Key) -> Option<Self> {
+                use egui::Key as K;
+                Some(match k {
+                    K::Num1 => Self::Digit1,
+                    K::Num2 => Self::Digit2,
+                    K::Num3 => Self::Digit3,
+                    K::Num4 => Self::Digit4,
+                    K::Num5 => Self::Digit5,
+                    K::Num6 => Self::Digit6,
+                    K::Num7 => Self::Digit7,
+                    K::Num8 => Self::Digit8,
+                    K::Num9 => Self::Digit9,
+                    K::Num0 => Self::Digit0,
+                    K::A => Self::KeyA,
+                    K::B => Self::KeyB,
+                    K::C => Self::KeyC,
+                    K::D => Self::KeyD,
+                    K::E => Self::KeyE,
+                    K::F => Self::KeyF,
+                    K::G => Self::KeyG,
+                    K::H => Self::KeyH,
+                    K::I => Self::KeyI,
+                    K::J => Self::KeyJ,
+                    K::K => Self::KeyK,
+                    K::L => Self::KeyL,
+                    K::M => Self::KeyM,
+                    K::N => Self::KeyN,
+                    K::O => Self::KeyO,
+                    K::P => Self::KeyP,
+                    K::Q => Self::KeyQ,
+                    K::R => Self::KeyR,
+                    K::S => Self::KeyS,
+                    K::T => Self::KeyT,
+                    K::U => Self::KeyU,
+                    K::V => Self::KeyV,
+                    K::W => Self::KeyW,
+                    K::X => Self::KeyX,
+                    K::Y => Self::KeyY,
+                    K::Z => Self::KeyZ,
+                    K::F1 => Self::F1,
+                    K::F2 => Self::F2,
+                    K::F3 => Self::F3,
+                    K::F4 => Self::F4,
+                    K::F5 => Self::F5,
+                    K::F6 => Self::F6,
+                    K::F7 => Self::F7,
+                    K::F8 => Self::F8,
+                    K::F9 => Self::F9,
+                    K::F10 => Self::F10,
+                    K::F11 => Self::F11,
+                    K::F12 => Self::F12,
+                    K::Insert => Self::Insert,
+                    K::Home => Self::Home,
+                    K::End => Self::End,
+                    K::PageUp => Self::PageUp,
+                    K::PageDown => Self::PageDown,
+                    K::Space => Self::Space,
+                    K::Tab => Self::Tab,
+                    _ => return None,
+                })
             }
         }
     };
@@ -102,6 +188,36 @@ define_hotkey_codes!(
     (KeyX, "X"),
     (KeyY, "Y"),
     (KeyZ, "Z"),
+    (PrintScreen, "PrintScreen"),
+    (F1, "F1"),
+    (F2, "F2"),
+    (F3, "F3"),
+    (F4, "F4"),
+    (F5, "F5"),
+    (F6, "F6"),
+    (F7, "F7"),
+    (F8, "F8"),
+    (F9, "F9"),
+    (F10, "F10"),
+    (F11, "F11"),
+    (F12, "F12"),
+    (Insert, "Insert"),
+    (Home, "Home"),
+    (End, "End"),
+    (PageUp, "PageUp"),
+    (PageDown, "PageDown"),
+    (Space, "Space"),
+    (Tab, "Tab"),
+    (Numpad0, "Num0"),
+    (Numpad1, "Num1"),
+    (Numpad2, "Num2"),
+    (Numpad3, "Num3"),
+    (Numpad4, "Num4"),
+    (Numpad5, "Num5"),
+    (Numpad6, "Num6"),
+    (Numpad7, "Num7"),
+    (Numpad8, "Num8"),
+    (Numpad9, "Num9"),
 );
 
 impl HotkeySpec {
@@ -117,6 +233,10 @@ impl HotkeySpec {
 
     pub fn has_modifier(self) -> bool {
         self.ctrl || self.alt || self.shift || self.super_key
+    }
+
+    pub fn is_valid_hotkey(self) -> bool {
+        self.has_modifier() || self.key.allows_bare()
     }
 
     fn map_mods<M: Default + std::ops::BitOrAssign>(
@@ -152,6 +272,7 @@ impl HotkeySpec {
         HotKey::new(any.then_some(mods), self.key.to_ghk())
     }
 
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub fn to_accelerator(self) -> Accelerator {
         let (mods, any) = self.map_mods(
             MudaModifiers::CONTROL,

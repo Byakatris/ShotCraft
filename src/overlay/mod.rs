@@ -15,25 +15,28 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{WindowAttributes, WindowId, WindowLevel};
 
+use crate::annotations::history::{AnnotationCommand, UndoHistory};
+#[cfg(test)]
+use crate::annotations::history::MAX_UNDO_STEPS;
 use crate::annotations::{
-    bake_blur_patch, paint_annotations, render_export, text_content_rect, Annotation,
-    TextPlacement, Tool, ROBOTO_FONT_BYTES,
+    bake_blur_patch, bake_text_blur_patch, paint_annotations, render_export, text_content_rect,
+    Annotation, TextPlacement, Tool,
 };
 use crate::capture::{
-    composite_monitors_metadata, copy_to_clipboard, pane_virtual_offset, pane_virtual_scale,
-    save_to_dir_async, take_composite_virtual_screen, CapturedScreen, WindowCandidate,
+    composite_monitors_metadata, crop_monitors_region, pane_virtual_offset, pane_virtual_scale,
+    take_composite_virtual_screen, CapturedScreen, WindowCandidate,
 };
 use crate::diagnostics;
-use crate::gl_window::{GlEguiWindow, WindowChrome};
+use crate::export::{copy_to_clipboard, save_to_dir_async, ExportFormat};
 use crate::material::{
-    color_from_slider, draw_m3_panel, draw_m3_selection_frame, make_strong_text_blur_image,
+    color_from_slider, draw_m3_panel, draw_m3_selection_frame, spring_animate, spring_reset,
     ThemeColors,
 };
+use crate::platform;
+use crate::render::{cached_base_font_definitions, GlEguiWindow, WindowChrome};
 use crate::settings::{Language, Strings, TextFont, ToolbarLayout};
 
 pub use flash::CaptureFlashWindow;
-
-const MAX_UNDO_STEPS: usize = 50;
 
 pub struct OverlayConfig {
     pub screens: Vec<CapturedScreen>,
@@ -41,6 +44,9 @@ pub struct OverlayConfig {
     pub window_select_mode: bool,
     pub live_draw: bool,
     pub save_dir: PathBuf,
+    pub export_format: ExportFormat,
+    pub jpeg_quality: u8,
+    pub filename_template: String,
     pub lang: Language,
     pub theme: ThemeColors,
     pub initial_color_pos: f32,
@@ -106,69 +112,7 @@ pub(super) struct ToolState {
     pub(super) active_color: Color32,
     pub(super) thickness: f32,
     pub(super) step_counter: u32,
-}
-
-pub(super) struct UndoHistory {
-    undo_stack: Vec<(Vec<Annotation>, u32)>,
-    redo_stack: Vec<(Vec<Annotation>, u32)>,
-    pub(super) slider_undo_pushed: bool,
-}
-
-impl UndoHistory {
-    pub(super) fn new() -> Self {
-        Self {
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            slider_undo_pushed: false,
-        }
-    }
-
-    pub(super) fn push(&mut self, annotations: Vec<Annotation>, step_counter: u32) {
-        self.undo_stack.push((annotations, step_counter));
-        if self.undo_stack.len() > MAX_UNDO_STEPS {
-            let overflow = self.undo_stack.len() - MAX_UNDO_STEPS;
-            self.undo_stack.drain(0..overflow);
-        }
-        self.redo_stack.clear();
-    }
-
-    pub(super) fn undo(
-        &mut self,
-        current_anns: &mut Vec<Annotation>,
-        current_step: u32,
-    ) -> Option<u32> {
-        let (prev_anns, prev_step) = self.undo_stack.pop()?;
-        self.redo_stack
-            .push((std::mem::take(current_anns), current_step));
-        *current_anns = prev_anns;
-        Some(prev_step)
-    }
-
-    pub(super) fn redo(
-        &mut self,
-        current_anns: &mut Vec<Annotation>,
-        current_step: u32,
-    ) -> Option<u32> {
-        let (next_anns, next_step) = self.redo_stack.pop()?;
-        self.undo_stack
-            .push((std::mem::take(current_anns), current_step));
-        *current_anns = next_anns;
-        Some(next_step)
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.undo_stack.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_redo_empty(&self) -> bool {
-        self.redo_stack.is_empty()
-    }
-
-    pub(super) fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
-    }
+    pub(super) slider_orig: Option<(usize, Annotation)>,
 }
 
 pub(super) struct BlurCache {
@@ -177,7 +121,6 @@ pub(super) struct BlurCache {
     pub(super) defer_blur_idx: Option<usize>,
     pub(super) pending_blur_rebake: Option<usize>,
     pub(super) need_live_blur_capture: bool,
-    pub(super) text_blur_img: Option<Arc<ColorImage>>,
 }
 
 impl BlurCache {
@@ -188,7 +131,6 @@ impl BlurCache {
             defer_blur_idx: None,
             pending_blur_rebake: None,
             need_live_blur_capture: false,
-            text_blur_img: None,
         }
     }
 
@@ -205,6 +147,9 @@ pub(super) struct InteractionState {
     pub(super) drag_start: Option<Pos2>,
     pub(super) drag_curr: Option<Pos2>,
     pub(super) drag_action: Option<DragAction>,
+    pub(super) drag_orig_ann: Option<(usize, Annotation)>,
+    pub(super) drag_orig_sel: Option<Rect>,
+    pub(super) shift_anchor_idx: Option<usize>,
     pub(super) selection: Option<Rect>,
     pub(super) toolbar_pos: Option<Pos2>,
     pub(super) in_progress: Option<Annotation>,
@@ -215,10 +160,14 @@ pub(super) struct InteractionState {
 
 pub(super) struct OverlayShared {
     pub(super) virtual_screen: CapturedScreen,
+    pub(super) export_screens: Vec<CapturedScreen>,
     pub(super) live_draw: bool,
     pub(super) windows: Vec<WindowCandidate>,
     pub(super) hovered_window_label: Option<String>,
     pub(super) save_dir: PathBuf,
+    pub(super) export_format: ExportFormat,
+    pub(super) jpeg_quality: u8,
+    pub(super) filename_template: String,
     pub(super) lang: Language,
     pub(super) theme: ThemeColors,
     pub(super) snap_angle_deg: u16,
@@ -233,16 +182,20 @@ pub(super) struct OverlayShared {
     pub(super) input: InteractionState,
 }
 
+type PendingTextBlurCache = ((i32, i32, i32, i32, u64), Rect, egui::TextureHandle);
+
 struct OverlayPane {
     gl_win: GlEguiWindow,
     live_draw: bool,
+    excluded_from_capture: bool,
     screen: CapturedScreen,
+    pane_idx: usize,
     use_shared_virtual_image: bool,
-    pending_sharp: Option<RgbaImage>,
     mon_offset: Vec2,
     mon_scale: f32,
     sharp_tex: Option<egui::TextureHandle>,
-    text_blur_tex: Option<egui::TextureHandle>,
+    pending_text_blur: Option<PendingTextBlurCache>,
+    win_sel_anim_active: bool,
     uploaded_blur_revs: HashMap<usize, u64>,
     blur_textures: HashMap<usize, egui::TextureHandle>,
     blur_tex_ids: HashMap<usize, egui::TextureId>,
@@ -256,17 +209,29 @@ pub struct OverlayWindow {
 impl OverlayWindow {
     pub fn open(event_loop: &ActiveEventLoop, config: OverlayConfig) -> Result<Self, String> {
         let single_screen = config.screens.len() == 1;
-        let (virtual_screen, screens) = if config.live_draw {
+        let (virtual_screen, mut screens) = if config.live_draw {
             (composite_monitors_metadata(&config.screens), config.screens)
         } else {
             take_composite_virtual_screen(config.screens)
         };
 
         let mut panes = Vec::with_capacity(screens.len());
-        for screen in screens {
+        for (pane_idx, screen) in screens.iter_mut().enumerate() {
+            let pane_meta = CapturedScreen {
+                image: RgbaImage::new(1, 1),
+                x: screen.x,
+                y: screen.y,
+                logical_width: screen.logical_width,
+                logical_height: screen.logical_height,
+                scale_factor: screen.scale_factor,
+                physical_width: screen.physical_width,
+                physical_height: screen.physical_height,
+                physical_coords: screen.physical_coords,
+            };
             let pane = OverlayPane::open(
                 event_loop,
-                screen,
+                pane_meta,
+                pane_idx,
                 &virtual_screen,
                 config.text_font,
                 config.live_draw,
@@ -274,6 +239,11 @@ impl OverlayWindow {
             )?;
             panes.push(pane);
         }
+        let export_screens = if config.live_draw || single_screen {
+            Vec::new()
+        } else {
+            screens
+        };
 
         let mode = if config.live_draw {
             Mode::Annotating
@@ -297,10 +267,14 @@ impl OverlayWindow {
 
         let mut shared = OverlayShared {
             virtual_screen,
+            export_screens,
             live_draw: config.live_draw,
             windows: config.windows,
             hovered_window_label: None,
             save_dir: config.save_dir,
+            export_format: config.export_format,
+            jpeg_quality: config.jpeg_quality.clamp(60, 100),
+            filename_template: config.filename_template,
             lang: config.lang,
             theme: config.theme,
             snap_angle_deg: config.snap_angle_deg.clamp(1, 90),
@@ -314,6 +288,7 @@ impl OverlayWindow {
                 active_color: color_from_slider(color_pos),
                 thickness,
                 step_counter: config.initial_step_counter.max(1),
+                slider_orig: None,
             },
             history: UndoHistory::new(),
             blur: BlurCache::new(),
@@ -324,6 +299,9 @@ impl OverlayWindow {
                 drag_start: None,
                 drag_curr: None,
                 drag_action: None,
+                drag_orig_ann: None,
+                drag_orig_sel: None,
+                shift_anchor_idx: None,
                 selection,
                 toolbar_pos: None,
                 in_progress: None,
@@ -347,8 +325,7 @@ impl OverlayWindow {
         };
         for (idx, pane) in panes.iter_mut().enumerate() {
             let _ = pane.draw_frame(&mut shared, idx == toolbar_pane);
-            pane.gl_win.window.set_visible(true);
-            pane.gl_win.enforce_overlay_bounds();
+            pane.gl_win.show_overlay();
             if pane.sync_metrics_from_window(&shared.virtual_screen) {
                 let _ = pane.draw_frame(&mut shared, idx == toolbar_pane);
             }
@@ -379,6 +356,10 @@ impl OverlayWindow {
 
     pub fn is_live_draw(&self) -> bool {
         self.shared.live_draw
+    }
+
+    pub fn all_excluded_from_capture(&self) -> bool {
+        !self.panes.is_empty() && self.panes.iter().all(|p| p.excluded_from_capture)
     }
 
     pub fn hide_all(&self) {
@@ -416,11 +397,12 @@ impl OverlayWindow {
     }
 
     pub fn set_live_background(&mut self, screens: Vec<CapturedScreen>) {
-        let (virt, _) = take_composite_virtual_screen(screens);
+        let single = screens.len() == 1;
+        let (virt, rest) = take_composite_virtual_screen(screens);
         self.shared.virtual_screen = virt;
-        self.shared.blur.text_blur_img = None;
+        self.shared.export_screens = if single { Vec::new() } else { rest };
         for p in &mut self.panes {
-            p.text_blur_tex = None;
+            p.pending_text_blur = None;
         }
         self.shared.rebake_blurs_from(0);
         self.request_all_redraws();
@@ -493,6 +475,8 @@ impl OverlayWindow {
                 PhysicalKey::Code(
                     KeyCode::ControlLeft
                         | KeyCode::ControlRight
+                        | KeyCode::ShiftLeft
+                        | KeyCode::ShiftRight
                         | KeyCode::SuperLeft
                         | KeyCode::SuperRight
                 )
@@ -502,7 +486,7 @@ impl OverlayWindow {
 
             let editing_text = self.shared.input.pending_text.is_some();
             let primary_mod = primary_mod_held(self.shared.input.modifiers, None);
-            let shift_held = self.shared.input.modifiers.shift_key();
+            let shift_held = shift_mod_held(self.shared.input.modifiers, None);
 
             if key_ev.state == ElementState::Pressed && primary_mod && !editing_text {
                 match key_ev.physical_key {
@@ -626,37 +610,103 @@ impl OverlayShared {
         self.status_error = Some((msg, Instant::now()));
     }
 
-    pub(super) fn push_undo_snapshot(&mut self) {
-        self.history
-            .push(self.annotations.clone(), self.tools.step_counter);
+    pub(super) fn push_undo_cmd(&mut self, cmd: AnnotationCommand) {
+        self.history.push_cmd(cmd);
+        self.blur.revision = self.blur.revision.wrapping_add(1);
+    }
+
+    pub(super) fn commit_slider_undo(&mut self) {
+        if let Some((idx, old)) = self.tools.slider_orig.take()
+            && let Some(new) = self.annotations.get(idx).cloned()
+            && old != new
+        {
+            self.push_undo_cmd(AnnotationCommand::Replace { idx, old, new });
+        }
+    }
+
+    fn cropped_region_and_shifted(
+        &self,
+        region: Rect,
+        prior: &[Annotation],
+    ) -> (RgbaImage, Rect, Vec<Annotation>) {
+        let vw = self.virtual_screen.physical_width.max(1) as i32;
+        let vh = self.virtual_screen.physical_height.max(1) as i32;
+        let sf = self.virtual_screen.scale_factor;
+        let x0 = ((region.min.x * sf).round() as i32).clamp(0, vw - 1);
+        let y0 = ((region.min.y * sf).round() as i32).clamp(0, vh - 1);
+        let origin = Vec2::new(x0 as f32 / sf, y0 as f32 / sf);
+        let local_rect = Rect::from_min_max(region.min - origin, region.max - origin);
+        let cropped = crop_monitors_region(&self.export_screens, &self.virtual_screen, region);
+        let mut shifted = prior.to_vec();
+        for ann in &mut shifted {
+            ann.translate(-origin);
+        }
+        (cropped, local_rect, shifted)
+    }
+
+    pub(super) fn bake_text_blur_for_rect(&self, text_box: Rect) -> Option<ColorImage> {
+        let bg = text_box.expand(6.0);
+        if self.virtual_screen.image.width() > 2 {
+            Some(bake_text_blur_patch(
+                &self.virtual_screen.image,
+                bg,
+                self.virtual_screen.scale_factor,
+                &self.annotations,
+            ))
+        } else if !self.export_screens.is_empty() {
+            let (cropped, local_bg, shifted) =
+                self.cropped_region_and_shifted(bg, &self.annotations);
+            Some(bake_text_blur_patch(
+                &cropped,
+                local_bg,
+                self.virtual_screen.scale_factor,
+                &shifted,
+            ))
+        } else {
+            None
+        }
     }
 
     pub(super) fn rebake_blurs_from(&mut self, from_idx: usize) {
         self.blur
             .baked_blurs
             .retain(|&idx, _| idx < from_idx && idx < self.annotations.len());
-        if self.live_draw && self.virtual_screen.image.width() <= 2 {
+        let has_image = self.virtual_screen.image.width() > 2 || !self.export_screens.is_empty();
+        if self.live_draw && !has_image {
             self.blur.revision = self.blur.revision.wrapping_add(1);
             return;
         }
 
         let mut any_rebuilt = false;
         let next_rev = self.blur.revision.wrapping_add(1);
-        for (idx, ann) in self.annotations.iter().enumerate().skip(from_idx) {
-            match ann {
+        for idx in from_idx..self.annotations.len() {
+            match &self.annotations[idx] {
                 Annotation::Blur {
                     rect,
                     radius,
                     pixelate,
                 } => {
-                    let img = bake_blur_patch(
-                        &self.virtual_screen.image,
-                        *rect,
-                        self.virtual_screen.scale_factor,
-                        *radius,
-                        *pixelate,
-                        &self.annotations[..idx],
-                    );
+                    let img = if self.virtual_screen.image.width() > 2 {
+                        bake_blur_patch(
+                            &self.virtual_screen.image,
+                            *rect,
+                            self.virtual_screen.scale_factor,
+                            *radius,
+                            *pixelate,
+                            &self.annotations[..idx],
+                        )
+                    } else {
+                        let (cropped, local_rect, shifted) =
+                            self.cropped_region_and_shifted(*rect, &self.annotations[..idx]);
+                        bake_blur_patch(
+                            &cropped,
+                            local_rect,
+                            self.virtual_screen.scale_factor,
+                            *radius,
+                            *pixelate,
+                            &shifted,
+                        )
+                    };
                     self.blur.baked_blurs.insert(idx, (next_rev, img));
                     any_rebuilt = true;
                 }
@@ -673,14 +723,27 @@ impl OverlayShared {
                     let text_r = text_content_rect(*pos, text, *size, *placement, *font, *box_size);
                     let bg = text_r.expand(6.0);
                     let radius = (*thickness * 1.1 + 10.0).clamp(12.0, 28.0);
-                    let img = bake_blur_patch(
-                        &self.virtual_screen.image,
-                        bg,
-                        self.virtual_screen.scale_factor,
-                        radius,
-                        false,
-                        &self.annotations[..idx],
-                    );
+                    let img = if self.virtual_screen.image.width() > 2 {
+                        bake_blur_patch(
+                            &self.virtual_screen.image,
+                            bg,
+                            self.virtual_screen.scale_factor,
+                            radius,
+                            false,
+                            &self.annotations[..idx],
+                        )
+                    } else {
+                        let (cropped, local_bg, shifted) =
+                            self.cropped_region_and_shifted(bg, &self.annotations[..idx]);
+                        bake_blur_patch(
+                            &cropped,
+                            local_bg,
+                            self.virtual_screen.scale_factor,
+                            radius,
+                            false,
+                            &shifted,
+                        )
+                    };
                     self.blur.baked_blurs.insert(idx, (next_rev, img));
                     any_rebuilt = true;
                 }
@@ -704,13 +767,12 @@ impl OverlayShared {
             self.cancel_pending_text();
             return;
         }
-        let Some(prev_step) = self
+        if !self
             .history
-            .undo(&mut self.annotations, self.tools.step_counter)
-        else {
+            .undo(&mut self.annotations, &mut self.tools.step_counter)
+        {
             return;
-        };
-        self.tools.step_counter = prev_step;
+        }
         self.input.selected_annotation = None;
         self.input.last_edited_idx = None;
         self.blur.clear_deferred();
@@ -724,13 +786,12 @@ impl OverlayShared {
         if self.input.pending_text.is_some() {
             self.cancel_pending_text();
         }
-        let Some(next_step) = self
+        if !self
             .history
-            .redo(&mut self.annotations, self.tools.step_counter)
-        else {
+            .redo(&mut self.annotations, &mut self.tools.step_counter)
+        {
             return;
-        };
-        self.tools.step_counter = next_step;
+        }
         self.input.selected_annotation = None;
         self.input.last_edited_idx = None;
         self.blur.clear_deferred();
@@ -744,9 +805,10 @@ impl OverlayShared {
                 Some((orig_idx, orig_ann)) => {
                     let insert_at = orig_idx.min(self.annotations.len());
                     if trimmed.is_empty() {
-                        let mut prev_state = self.annotations.clone();
-                        prev_state.insert(insert_at, orig_ann);
-                        self.history.push(prev_state, self.tools.step_counter);
+                        self.push_undo_cmd(AnnotationCommand::Remove {
+                            idx: insert_at,
+                            ann: orig_ann,
+                        });
                         self.rebake_blurs_from(insert_at);
                         return;
                     }
@@ -754,11 +816,6 @@ impl OverlayShared {
                         Annotation::Text { text, .. } => text != &trimmed,
                         _ => true,
                     };
-                    if changed {
-                        let mut prev_state = self.annotations.clone();
-                        prev_state.insert(insert_at, orig_ann.clone());
-                        self.history.push(prev_state, self.tools.step_counter);
-                    }
                     if let Annotation::Text {
                         color,
                         size,
@@ -766,31 +823,34 @@ impl OverlayShared {
                         font,
                         box_size,
                         ..
-                    } = orig_ann
+                    } = orig_ann.clone()
                     {
-                        self.annotations.insert(
-                            insert_at,
-                            Annotation::Text {
-                                pos: pending.pos,
-                                text: trimmed,
-                                color,
-                                size,
-                                arrow_to: pending.arrow_to,
-                                thickness,
-                                placement: pending.placement,
-                                font,
-                                box_size,
-                            },
-                        );
+                        let new_ann = Annotation::Text {
+                            pos: pending.pos,
+                            text: trimmed,
+                            color,
+                            size,
+                            arrow_to: pending.arrow_to,
+                            thickness,
+                            placement: pending.placement,
+                            font,
+                            box_size,
+                        };
+                        if changed {
+                            self.push_undo_cmd(AnnotationCommand::Replace {
+                                idx: insert_at,
+                                old: orig_ann,
+                                new: new_ann.clone(),
+                            });
+                        }
+                        self.annotations.insert(insert_at, new_ann);
                         self.input.last_edited_idx = Some(insert_at);
                         self.input.selected_annotation = None;
                         self.rebake_blurs_from(insert_at);
                     }
                 }
                 None if !trimmed.is_empty() => {
-                    self.push_undo_snapshot();
-                    let insert_at = self.annotations.len();
-                    self.annotations.push(Annotation::Text {
+                    let new_ann = Annotation::Text {
                         pos: pending.pos,
                         text: trimmed,
                         color: self.tools.active_color,
@@ -800,7 +860,15 @@ impl OverlayShared {
                         placement: pending.placement,
                         font: self.text_font,
                         box_size: None,
+                    };
+                    let step = self.tools.step_counter;
+                    self.push_undo_cmd(AnnotationCommand::Push {
+                        ann: new_ann.clone(),
+                        prev_step: step,
+                        next_step: step,
                     });
+                    let insert_at = self.annotations.len();
+                    self.annotations.push(new_ann);
                     self.input.last_edited_idx = Some(insert_at);
                     self.input.selected_annotation = None;
                     self.rebake_blurs_from(insert_at);
@@ -852,17 +920,31 @@ impl OverlayShared {
         }
     }
 
+    fn render_selected_export(&self, sel: Rect) -> RgbaImage {
+        if !self.export_screens.is_empty() && self.virtual_screen.image.width() <= 2 {
+            let (cropped, local_sel, shifted) = self.cropped_region_and_shifted(sel, &self.annotations);
+            render_export(
+                &cropped,
+                local_sel,
+                self.virtual_screen.scale_factor,
+                &shifted,
+            )
+        } else {
+            render_export(
+                &self.virtual_screen.image,
+                sel,
+                self.virtual_screen.scale_factor,
+                &self.annotations,
+            )
+        }
+    }
+
     pub(super) fn export_and_copy(&mut self) -> bool {
         self.commit_pending_text();
         let Some(sel) = self.input.selection else {
             return false;
         };
-        let img = render_export(
-            &self.virtual_screen.image,
-            sel,
-            self.virtual_screen.scale_factor,
-            &self.annotations,
-        );
+        let img = self.render_selected_export(sel);
         match copy_to_clipboard(&img) {
             Ok(()) => true,
             Err(e) => {
@@ -878,13 +960,14 @@ impl OverlayShared {
         let Some(sel) = self.input.selection else {
             return false;
         };
-        let img = render_export(
-            &self.virtual_screen.image,
-            sel,
-            self.virtual_screen.scale_factor,
-            &self.annotations,
-        );
-        match save_to_dir_async(img, &self.save_dir) {
+        let img = self.render_selected_export(sel);
+        match save_to_dir_async(
+            img,
+            &self.save_dir,
+            self.export_format,
+            self.jpeg_quality,
+            &self.filename_template,
+        ) {
             Ok(path) => {
                 println!("Saved screenshot: {}", path.display());
                 true
@@ -901,7 +984,8 @@ impl OverlayShared {
 impl OverlayPane {
     fn open(
         event_loop: &ActiveEventLoop,
-        mut screen: CapturedScreen,
+        screen: CapturedScreen,
+        pane_idx: usize,
         virtual_screen: &CapturedScreen,
         text_font: TextFont,
         live_draw: bool,
@@ -954,24 +1038,27 @@ impl OverlayPane {
             move |ctx| configure_m3_style(ctx, text_font),
         )?;
 
+        let excluded_from_capture = if live_draw {
+            gl_win.exclude_from_capture()
+        } else {
+            false
+        };
+
         let mon_offset = pane_virtual_offset(&screen, virtual_screen);
         let mon_scale = pane_virtual_scale(&screen, virtual_screen);
-        let pending_sharp = if live_draw || use_shared_virtual_image {
-            None
-        } else {
-            Some(std::mem::replace(&mut screen.image, RgbaImage::new(1, 1)))
-        };
 
         Ok(Self {
             gl_win,
             live_draw,
+            excluded_from_capture,
             screen,
+            pane_idx,
             use_shared_virtual_image,
-            pending_sharp,
             mon_offset,
             mon_scale,
             sharp_tex: None,
-            text_blur_tex: None,
+            pending_text_blur: None,
+            win_sel_anim_active: false,
             uploaded_blur_revs: HashMap::new(),
             blur_textures: HashMap::new(),
             blur_tex_ids: HashMap::new(),
@@ -1004,12 +1091,6 @@ impl OverlayPane {
         (self.mon_offset + local.to_vec2() * self.mon_scale).to_pos2()
     }
 
-    fn global_to_local(&self, global: Pos2) -> Pos2 {
-        let shifted = global - self.mon_offset;
-        let vs = self.view_scale();
-        Pos2::new(shifted.x * vs, shifted.y * vs)
-    }
-
     fn virtual_bounds(&self) -> Rect {
         Rect::from_min_size(
             self.mon_offset.to_pos2(),
@@ -1024,20 +1105,19 @@ impl OverlayPane {
         if let Some(sharp) = &self.sharp_tex {
             return sharp.id();
         }
-        let sharp_img = if self.use_shared_virtual_image {
-            let img = &shared.virtual_screen.image;
-            ColorImage::from_rgba_unmultiplied(
-                [img.width() as usize, img.height() as usize],
-                img.as_raw(),
-            )
-        } else if let Some(img) = self.pending_sharp.take() {
-            ColorImage::from_rgba_unmultiplied(
-                [img.width() as usize, img.height() as usize],
-                img.as_raw(),
-            )
+        let img = if self.use_shared_virtual_image {
+            &shared.virtual_screen.image
+        } else if let Some(s) = shared.export_screens.get(self.pane_idx)
+            && s.image.width() > 1
+        {
+            &s.image
         } else {
-            ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 255])
+            &shared.virtual_screen.image
         };
+        let sharp_img = ColorImage::from_rgba_unmultiplied(
+            [img.width() as usize, img.height() as usize],
+            img.as_raw(),
+        );
         let sharp = self
             .gl_win
             .egui_ctx
@@ -1047,24 +1127,37 @@ impl OverlayPane {
         id
     }
 
-    fn ensure_text_blur_texture(&mut self, shared: &mut OverlayShared) -> egui::TextureId {
-        if let Some(tex) = &self.text_blur_tex {
-            return tex.id();
+    fn sync_pending_text_blur(&mut self, shared: &OverlayShared) -> Option<(Rect, egui::TextureId)> {
+        let has_live_bg = !shared.live_draw || shared.virtual_screen.image.width() > 2;
+        if !has_live_bg {
+            self.pending_text_blur = None;
+            return None;
         }
-        let img = shared
-            .blur
-            .text_blur_img
-            .get_or_insert_with(|| Arc::new(make_strong_text_blur_image(&shared.virtual_screen.image)))
-            .as_ref()
-            .clone();
+        let Some(live_box) = toolbar::pending_text_live_box(&self.gl_win.egui_ctx, shared) else {
+            self.pending_text_blur = None;
+            return None;
+        };
+        let key = (
+            live_box.min.x.round() as i32,
+            live_box.min.y.round() as i32,
+            live_box.max.x.round() as i32,
+            live_box.max.y.round() as i32,
+            shared.blur.revision,
+        );
+        if let Some((cached_key, cached_rect, ref tex)) = self.pending_text_blur
+            && cached_key == key
+        {
+            return Some((cached_rect, tex.id()));
+        }
+        let img = shared.bake_text_blur_for_rect(live_box)?;
         let tex = self.gl_win.egui_ctx.load_texture(
-            "virtual_text_blur",
+            "pending_text_blur",
             img,
             egui::TextureOptions::LINEAR,
         );
         let id = tex.id();
-        self.text_blur_tex = Some(tex);
-        id
+        self.pending_text_blur = Some((key, live_box, tex));
+        Some((live_box, id))
     }
 
     fn sync_blur_textures(&mut self, shared: &OverlayShared) {
@@ -1097,19 +1190,7 @@ impl OverlayPane {
         } else {
             Some(self.ensure_sharp_texture(shared))
         };
-        let has_live_bg = !shared.live_draw || shared.virtual_screen.image.width() > 2;
-        let needs_text_blur = has_live_bg
-            && (shared.input.pending_text.is_some()
-                || shared
-                    .annotations
-                    .iter()
-                    .any(|a| matches!(a, Annotation::Text { .. } | Annotation::Blur { .. }))
-                || matches!(shared.input.in_progress, Some(Annotation::Blur { .. })));
-        let text_blur_tex = if needs_text_blur {
-            Some(self.ensure_text_blur_texture(shared))
-        } else {
-            None
-        };
+        let pending_blur_tex = self.sync_pending_text_blur(shared);
         self.sync_blur_textures(shared);
 
         let raw_input = self.gl_win.take_egui_input();
@@ -1134,6 +1215,11 @@ impl OverlayPane {
         }
 
         let blur_patch_ids = &self.blur_tex_ids;
+        let win_sel_anim_active = &mut self.win_sel_anim_active;
+        let global_to_local = |global: Pos2| -> Pos2 {
+            let shifted = global - mon_offset;
+            Pos2::new(shifted.x * view_scale, shifted.y * view_scale)
+        };
         let egui_ctx = self.gl_win.egui_ctx.clone();
         let window_ref = &self.gl_win.window;
 
@@ -1141,11 +1227,12 @@ impl OverlayPane {
             let editing_text = shared.input.pending_text.is_some();
             let (esc, del, enter_commit, shift_held, cmd_held) = ctx.input(|i| {
                 let cmd = primary_mod_held(shared.input.modifiers, Some(i.modifiers));
+                let shift = shift_mod_held(shared.input.modifiers, Some(i.modifiers));
                 (
                     i.key_pressed(Key::Escape),
                     !editing_text && (i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete)),
                     i.key_pressed(Key::Enter) && !i.modifiers.shift,
-                    i.modifiers.shift,
+                    shift,
                     cmd,
                 )
             });
@@ -1174,8 +1261,8 @@ impl OverlayPane {
                 && let Some(idx) = shared.input.selected_annotation.take()
                 && idx < shared.annotations.len()
             {
-                shared.push_undo_snapshot();
-                shared.annotations.remove(idx);
+                let ann = shared.annotations.remove(idx);
+                shared.push_undo_cmd(AnnotationCommand::Remove { idx, ann });
                 shared.input.last_edited_idx = None;
                 shared.rebake_blurs_from(idx);
             }
@@ -1202,10 +1289,40 @@ impl OverlayPane {
 
                     if !shared.live_draw {
                         if let Some(sel_global) = shared.input.selection {
-                            let sel_local = Rect::from_min_max(
-                                self.global_to_local(sel_global.min),
-                                self.global_to_local(sel_global.max),
+                            let target_local = Rect::from_min_max(
+                                global_to_local(sel_global.min),
+                                global_to_local(sel_global.max),
                             );
+                            let sel_local = if shared.input.mode == Mode::WindowSelect {
+                                let id_min_x = egui::Id::new("win_sel_min_x");
+                                let id_min_y = egui::Id::new("win_sel_min_y");
+                                let id_max_x = egui::Id::new("win_sel_max_x");
+                                let id_max_y = egui::Id::new("win_sel_max_y");
+                                let id_pop = egui::Id::new("win_sel_pop");
+                                if !*win_sel_anim_active {
+                                    spring_reset(ctx, id_min_x, target_local.min.x);
+                                    spring_reset(ctx, id_min_y, target_local.min.y);
+                                    spring_reset(ctx, id_max_x, target_local.max.x);
+                                    spring_reset(ctx, id_max_y, target_local.max.y);
+                                    spring_reset(ctx, id_pop, 0.0);
+                                    *win_sel_anim_active = true;
+                                }
+                                let min_x = spring_animate(ctx, id_min_x, target_local.min.x, 0.22, 0.88);
+                                let min_y = spring_animate(ctx, id_min_y, target_local.min.y, 0.22, 0.88);
+                                let max_x = spring_animate(ctx, id_max_x, target_local.max.x, 0.22, 0.88);
+                                let max_y = spring_animate(ctx, id_max_y, target_local.max.y, 0.22, 0.88);
+                                let pop_t = spring_animate(ctx, id_pop, 1.0, 0.24, 0.86).clamp(0.0, 1.04);
+                                let raw = Rect::from_min_max(
+                                    Pos2::new(min_x, min_y),
+                                    Pos2::new(max_x.max(min_x + 4.0), max_y.max(min_y + 4.0)),
+                                );
+                                let scale = 0.985 + 0.015 * pop_t;
+                                Rect::from_center_size(raw.center(), raw.size() * scale)
+                                    .intersect(local_rect)
+                            } else {
+                                *win_sel_anim_active = false;
+                                target_local
+                            };
                             if let Some(tex) = sharp_tex {
                                 draw_m3_selection_frame(
                                     painter,
@@ -1254,6 +1371,7 @@ impl OverlayPane {
                                 );
                             }
                         } else {
+                            *win_sel_anim_active = false;
                             if draw_toolbar_here {
                                 let hint_rect = Rect::from_center_size(
                                     local_rect.center(),
@@ -1278,7 +1396,7 @@ impl OverlayPane {
                             if shared.input.mode == Mode::Selecting
                                 && let Some(hover_global) = shared.input.hover_pos
                             {
-                                let hover = self.global_to_local(hover_global);
+                                let hover = global_to_local(hover_global);
                                 let dark = Color32::from_rgba_unmultiplied(0, 0, 0, 95);
                                 let light = Color32::from_rgba_unmultiplied(255, 255, 255, 130);
                                 painter.line_segment(
@@ -1325,9 +1443,10 @@ impl OverlayPane {
                         offset,
                         view_scale,
                         blur_patch_ids,
-                        text_blur_tex,
+                        None,
                         virtual_size,
                         shared.theme.accent,
+                        Some(&self.gl_win.marker_gl),
                     );
                     if let Some(ann) = &shared.input.in_progress {
                         let empty_blurs = HashMap::new();
@@ -1339,9 +1458,10 @@ impl OverlayPane {
                             offset,
                             view_scale,
                             &empty_blurs,
-                            text_blur_tex,
+                            None,
                             virtual_size,
                             shared.theme.accent,
+                            Some(&self.gl_win.marker_gl),
                         );
                     }
 
@@ -1351,8 +1471,7 @@ impl OverlayPane {
                         shared,
                         offset,
                         view_scale,
-                        text_blur_tex,
-                        virtual_size,
+                        pending_blur_tex,
                     );
 
                     input::handle_canvas_pointer(
@@ -1378,8 +1497,8 @@ impl OverlayPane {
                 && let Some(sel_global) = shared.input.selection
             {
                 let sel_local = Rect::from_min_max(
-                    self.global_to_local(sel_global.min),
-                    self.global_to_local(sel_global.max),
+                    global_to_local(sel_global.min),
+                    global_to_local(sel_global.max),
                 );
                 if let Some(action) =
                     toolbar::draw_floating_toolbar(ctx, shared, sel_local, local_rect, cmd_held)
@@ -1396,7 +1515,7 @@ impl OverlayPane {
 
         let clear_alpha = if !self.live_draw {
             1.0
-        } else if cfg!(target_os = "windows") {
+        } else if cfg!(target_os = "windows") && !self.gl_win.is_dcomp() {
             // 1/255 alpha (0.39%, visually transparent) makes the entire WS_EX_LAYERED surface hit-testable for drawing clicks.
             1.0 / 255.0
         } else {
@@ -1420,16 +1539,7 @@ impl OverlayPane {
 }
 
 fn configure_m3_style(ctx: &egui::Context, active_text_font: TextFont) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "roboto_m3".to_owned(),
-        Arc::new(egui::FontData::from_static(ROBOTO_FONT_BYTES)),
-    );
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "roboto_m3".to_owned());
+    let mut fonts = cached_base_font_definitions();
 
     let fam = egui::FontFamily::Name(active_text_font.egui_family().into());
     match active_text_font {
@@ -1464,15 +1574,13 @@ fn configure_m3_style(ctx: &egui::Context, active_text_font: TextFont) {
     ctx.set_style(style);
 }
 
-#[cfg(target_os = "windows")]
-fn win_ctrl_down() -> bool {
-    // SAFETY: `GetAsyncKeyState` is a stateless Win32 user32 import taking a virtual-key code (`VK_CONTROL`) and returning a bitmask with no pointer arguments.
-    unsafe extern "system" {
-        fn GetAsyncKeyState(vkey: i32) -> i16;
-    }
-    const VK_CONTROL: i32 = 0x11;
-    // SAFETY: Calling `GetAsyncKeyState` with `VK_CONTROL` has no preconditions or aliasing constraints.
-    (unsafe { GetAsyncKeyState(VK_CONTROL) } as u16 & 0x8000) != 0
+pub(super) fn shift_mod_held(
+    winit_mods: ModifiersState,
+    egui_mods: Option<egui::Modifiers>,
+) -> bool {
+    winit_mods.shift_key()
+        || egui_mods.is_some_and(|m| m.shift)
+        || platform::is_shift_key_down()
 }
 
 pub(super) fn primary_mod_held(
@@ -1483,15 +1591,11 @@ pub(super) fn primary_mod_held(
     {
         winit_mods.super_key() || egui_mods.is_some_and(|m| m.mac_cmd || m.command)
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     {
         winit_mods.control_key()
             || egui_mods.is_some_and(|m| m.ctrl)
-            || win_ctrl_down()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        winit_mods.control_key() || egui_mods.is_some_and(|m| m.ctrl)
+            || platform::is_ctrl_key_down()
     }
 }
 
@@ -1513,9 +1617,13 @@ mod tests {
                 physical_coords: false,
             },
             live_draw: false,
+            export_screens: Vec::new(),
             windows: Vec::new(),
             hovered_window_label: None,
             save_dir: PathBuf::from("."),
+            export_format: ExportFormat::Png,
+            jpeg_quality: 90,
+            filename_template: "ShotCraft_{timestamp}".to_string(),
             lang: Language::En,
             theme: ThemeColors::from_positions(0.28, 0.56),
             snap_angle_deg: 90,
@@ -1529,6 +1637,7 @@ mod tests {
                 active_color: Color32::WHITE,
                 thickness: 5.0,
                 step_counter: 1,
+                slider_orig: None,
             },
             history: UndoHistory::new(),
             blur: BlurCache::new(),
@@ -1539,6 +1648,9 @@ mod tests {
                 drag_start: None,
                 drag_curr: None,
                 drag_action: None,
+                drag_orig_ann: None,
+                drag_orig_sel: None,
+                shift_anchor_idx: None,
                 selection: None,
                 toolbar_pos: None,
                 in_progress: None,
@@ -1553,22 +1665,32 @@ mod tests {
     fn undo_redo_restores_annotations_and_step_counter() {
         let mut s = test_shared();
 
-        s.push_undo_snapshot();
-        s.annotations.push(Annotation::Step {
+        let step = Annotation::Step {
             pos: Pos2::new(10.0, 10.0),
             number: 1,
             color: Color32::WHITE,
             radius: 14.0,
-        });
+        };
+        s.annotations.push(step.clone());
         s.tools.step_counter = 2;
+        s.push_undo_cmd(AnnotationCommand::Push {
+            ann: step,
+            prev_step: 1,
+            next_step: 2,
+        });
 
-        s.push_undo_snapshot();
-        s.annotations.push(Annotation::Line {
+        let line = Annotation::Line {
             start: Pos2::ZERO,
             end: Pos2::new(50.0, 50.0),
             color: Color32::RED,
             thickness: 3.0,
             dashed: false,
+        };
+        s.annotations.push(line.clone());
+        s.push_undo_cmd(AnnotationCommand::Push {
+            ann: line.clone(),
+            prev_step: 2,
+            next_step: 2,
         });
 
         assert_eq!(s.annotations.len(), 2);
@@ -1585,7 +1707,12 @@ mod tests {
         assert_eq!(s.tools.step_counter, 2);
 
         // New mutation clears redo stack
-        s.push_undo_snapshot();
+        s.annotations.push(line.clone());
+        s.push_undo_cmd(AnnotationCommand::Push {
+            ann: line,
+            prev_step: 2,
+            next_step: 2,
+        });
         assert!(s.history.is_redo_empty());
     }
 
@@ -1598,8 +1725,18 @@ mod tests {
         assert!(s.annotations.is_empty());
 
         for i in 1..=(MAX_UNDO_STEPS + 10) {
-            s.push_undo_snapshot();
+            let step = Annotation::Step {
+                pos: Pos2::ZERO,
+                number: i as u32,
+                color: Color32::WHITE,
+                radius: 12.0,
+            };
             s.tools.step_counter = i as u32 + 1;
+            s.push_undo_cmd(AnnotationCommand::Push {
+                ann: step,
+                prev_step: i as u32,
+                next_step: i as u32 + 1,
+            });
         }
         assert_eq!(s.history.len(), MAX_UNDO_STEPS);
     }
@@ -1625,7 +1762,7 @@ mod tests {
             _ => panic!("expected Text"),
         }
 
-        // Edit and clear -> deletes annotation and records undo snapshot
+        // Edit and clear -> deletes annotation and records undo command
         s.open_text_for_edit(0);
         if let Some(p) = &mut s.input.pending_text {
             p.buf.clear();
@@ -1642,15 +1779,20 @@ mod tests {
     #[test]
     fn undo_and_redo_preserve_text_and_cancel_open_editor() {
         let mut s = test_shared();
-        s.push_undo_snapshot();
-        s.annotations.push(Annotation::Step {
+        let step = Annotation::Step {
             pos: Pos2::new(20.0, 20.0),
             number: 1,
             color: Color32::WHITE,
             radius: 14.0,
+        };
+        s.annotations.push(step.clone());
+        s.tools.step_counter = 2;
+        s.push_undo_cmd(AnnotationCommand::Push {
+            ann: step,
+            prev_step: 1,
+            next_step: 2,
         });
-        s.push_undo_snapshot();
-        s.annotations.push(Annotation::Text {
+        let text = Annotation::Text {
             pos: Pos2::new(40.0, 40.0),
             text: "Orig".into(),
             color: Color32::WHITE,
@@ -1660,6 +1802,12 @@ mod tests {
             placement: TextPlacement::LeftTop,
             font: TextFont::Roboto,
             box_size: None,
+        };
+        s.annotations.push(text.clone());
+        s.push_undo_cmd(AnnotationCommand::Push {
+            ann: text,
+            prev_step: 2,
+            next_step: 2,
         });
 
         // 1) Re-editing an existing text annotation and hitting toolbar Undo restores Orig safely

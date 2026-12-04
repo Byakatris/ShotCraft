@@ -1,4 +1,5 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Language {
     En,
     Uk,
@@ -130,6 +131,10 @@ pub struct Strings {
     pub update_failed: &'static str,
     pub settings_open_log: &'static str,
     pub wayland_hotkeys_note: &'static str,
+    pub settings_export_format: &'static str,
+    pub settings_launch_at_startup: &'static str,
+    pub hotkey_register_failed: &'static str,
+    pub update_downloading_pct: &'static str,
 }
 
 impl Strings {
@@ -194,15 +199,15 @@ const STRINGS_UK: Strings = Strings {
     hotkey_need_modifier: "Додайте модифікатор ({MOD}/Alt/Shift)",
     hotkey_unsupported_key: "Використайте літеру або цифру (A–Z, 0–9)",
     tool_move: "Переміщення / Розмір [1]",
-    tool_pen: "Олівець [2] ({MOD} — пунктир)",
-    tool_marker: "Маркер [3] ({MOD} — пунктир)",
+    tool_pen: "Олівець [2] ({MOD} — пунктир, Shift — крок кута)",
+    tool_marker: "Маркер [3] ({MOD} — пунктир, Shift — крок кута)",
     tool_line: "Лінія [4] ({MOD} — пунктир, Shift — крок кута)",
     tool_arrow: "Стрілка [5] ({MOD} — пунктир, Shift — крок кута)",
-    tool_text: "Текст / Виноска [6]",
-    tool_ellipse: "Еліпс [7] ({MOD} — заливка, Shift — коло)",
+    tool_text: "Текст / Виноска [6] (Shift — крок кута)",
+    tool_ellipse: "Еліпс [7] ({MOD} — заливка, Shift — коло з центру)",
     tool_rect: "Прямокутник [8] ({MOD} — заливка, Shift — квадрат)",
     tool_step: "Нумерація кроків [9]",
-    tool_blur: "Розмиття [0] ({MOD} — пікселізація)",
+    tool_blur: "Розмиття [0] ({MOD} — пікселізація, Shift — квадрат)",
     act_undo: "Скасувати ({MOD}+Z)",
     act_redo: "Повернути ({MOD}+Shift+Z)",
     act_copy: "Копіювати ({MOD}+C / Enter)",
@@ -227,6 +232,10 @@ const STRINGS_UK: Strings = Strings {
     update_failed: "Помилка перевірки",
     settings_open_log: "Лог",
     wayland_hotkeys_note: "Wayland: користуйтесь меню в треї, якщо гарячі клавіші заблоковані",
+    settings_export_format: "Формат експорту",
+    settings_launch_at_startup: "Запускати разом із системою",
+    hotkey_register_failed: "Клавіша зайнята іншою програмою",
+    update_downloading_pct: "Завантаження",
 };
 
 const STRINGS_ES: Strings = Strings {
@@ -295,6 +304,10 @@ const STRINGS_ES: Strings = Strings {
     update_failed: "Error al buscar",
     settings_open_log: "Registro",
     wayland_hotkeys_note: "Wayland: usa el menú de la bandeja si los atajos globales fallan",
+    settings_export_format: "Formato de exportación",
+    settings_launch_at_startup: "Iniciar al encender el equipo",
+    hotkey_register_failed: "Atajo en uso por otra aplicación",
+    update_downloading_pct: "Descargando",
 };
 
 const STRINGS_FR: Strings = Strings {
@@ -363,6 +376,10 @@ const STRINGS_FR: Strings = Strings {
     update_failed: "Échec",
     settings_open_log: "Journal",
     wayland_hotkeys_note: "Wayland : utilisez le menu de la barre si les raccourcis sont bloqués",
+    settings_export_format: "Format d'exportation",
+    settings_launch_at_startup: "Lancer au démarrage",
+    hotkey_register_failed: "Raccourci déjà utilisé",
+    update_downloading_pct: "Téléchargement",
 };
 
 const STRINGS_DE: Strings = Strings {
@@ -431,6 +448,10 @@ const STRINGS_DE: Strings = Strings {
     update_failed: "Prüfung fehlgeschlagen",
     settings_open_log: "Log",
     wayland_hotkeys_note: "Wayland: Nutzen Sie das Tray-Menü, falls globale Kürzel blockiert sind",
+    settings_export_format: "Exportformat",
+    settings_launch_at_startup: "Beim Systemstart öffnen",
+    hotkey_register_failed: "Tastenkürzel bereits belegt",
+    update_downloading_pct: "Herunterladen",
 };
 
 const STRINGS_PL: Strings = Strings {
@@ -499,6 +520,10 @@ const STRINGS_PL: Strings = Strings {
     update_failed: "Błąd sprawdzania",
     settings_open_log: "Logi",
     wayland_hotkeys_note: "Wayland: użyj menu w zasobniku, jeśli skróty globalne nie działają",
+    settings_export_format: "Format eksportu",
+    settings_launch_at_startup: "Uruchamiaj przy starcie",
+    hotkey_register_failed: "Skrót zajęty przez inną aplikację",
+    update_downloading_pct: "Pobieranie",
 };
 
 const STRINGS_IT: Strings = Strings {
@@ -567,6 +592,10 @@ const STRINGS_IT: Strings = Strings {
     update_failed: "Errore verifica",
     settings_open_log: "Log",
     wayland_hotkeys_note: "Wayland: usa il menu nella tray se le scorciatoie sono bloccate",
+    settings_export_format: "Formato di esportazione",
+    settings_launch_at_startup: "Avvia all'accesso",
+    hotkey_register_failed: "Scorciatoia già occupata",
+    update_downloading_pct: "Download",
 };
 
 const STRINGS_PT: Strings = Strings {
@@ -635,6 +664,10 @@ const STRINGS_PT: Strings = Strings {
     update_failed: "Falha ao verificar",
     settings_open_log: "Log",
     wayland_hotkeys_note: "Wayland: use o menu da bandeja se os atalhos globais falharem",
+    settings_export_format: "Formato de exportação",
+    settings_launch_at_startup: "Iniciar com o sistema",
+    hotkey_register_failed: "Atalho em uso por outro app",
+    update_downloading_pct: "Baixando",
 };
 
 const STRINGS_TR: Strings = Strings {
@@ -703,6 +736,10 @@ const STRINGS_TR: Strings = Strings {
     update_failed: "Denetim hatası",
     settings_open_log: "Günlük",
     wayland_hotkeys_note: "Wayland: genel kısayollar engellenirse tepsi menüsünü kullanın",
+    settings_export_format: "Dışa aktarma biçimi",
+    settings_launch_at_startup: "Sistem açılışında başlat",
+    hotkey_register_failed: "Kısayol başka bir uygulama tarafından kullanılıyor",
+    update_downloading_pct: "İndiriliyor",
 };
 
 const STRINGS_NL: Strings = Strings {
@@ -771,6 +808,10 @@ const STRINGS_NL: Strings = Strings {
     update_failed: "Controle mislukt",
     settings_open_log: "Logboek",
     wayland_hotkeys_note: "Wayland: gebruik het systeemvakmenu als sneltoetsen zijn geblokkeerd",
+    settings_export_format: "Exportformaat",
+    settings_launch_at_startup: "Starten bij opstarten",
+    hotkey_register_failed: "Sneltoets bezet door andere app",
+    update_downloading_pct: "Downloaden",
 };
 
 const STRINGS_EN: Strings = Strings {
@@ -806,15 +847,15 @@ const STRINGS_EN: Strings = Strings {
     hotkey_need_modifier: "Include a modifier ({MOD}/Alt/Shift)",
     hotkey_unsupported_key: "Press a letter or number key (A–Z, 0–9)",
     tool_move: "Move / Resize [1]",
-    tool_pen: "Pen [2] ({MOD} — dashed)",
-    tool_marker: "Marker [3] ({MOD} — dashed)",
+    tool_pen: "Pen [2] ({MOD} — dashed, Shift — snap angle)",
+    tool_marker: "Marker [3] ({MOD} — dashed, Shift — snap angle)",
     tool_line: "Line [4] ({MOD} — dashed, Shift — snap angle)",
     tool_arrow: "Arrow [5] ({MOD} — dashed, Shift — snap angle)",
-    tool_text: "Text / Callout [6]",
-    tool_ellipse: "Ellipse [7] ({MOD} — filled, Shift — circle)",
+    tool_text: "Text / Callout [6] (Shift — snap angle)",
+    tool_ellipse: "Ellipse [7] ({MOD} — filled, Shift — circle from center)",
     tool_rect: "Rectangle [8] ({MOD} — filled, Shift — square)",
     tool_step: "Numbering [9]",
-    tool_blur: "Blur [0] ({MOD} — pixelate)",
+    tool_blur: "Blur [0] ({MOD} — pixelate, Shift — square)",
     act_undo: "Undo ({MOD}+Z)",
     act_redo: "Redo ({MOD}+Shift+Z)",
     act_copy: "Copy ({MOD}+C / Enter)",
@@ -839,4 +880,8 @@ const STRINGS_EN: Strings = Strings {
     update_failed: "Check failed",
     settings_open_log: "Log",
     wayland_hotkeys_note: "Wayland: use the tray menu if global hotkeys are blocked",
+    settings_export_format: "Export format",
+    settings_launch_at_startup: "Launch at startup",
+    hotkey_register_failed: "Hotkey already in use",
+    update_downloading_pct: "Downloading",
 };

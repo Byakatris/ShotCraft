@@ -1,17 +1,18 @@
 use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, Pos2, Rect, Stroke, Vec2};
+use image::RgbaImage;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{WindowAttributes, WindowId, WindowLevel};
 
 use crate::capture::CapturedScreen;
-use crate::gl_window::{GlEguiWindow, WindowChrome};
 use crate::material::draw_rounded_texture_uv;
+use crate::render::{GlEguiWindow, WindowChrome};
 
-const FLASH_DURATION_SECS: f32 = 0.48;
-const FLASH_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const FLASH_DURATION_SECS: f32 = 0.68;
+const MIN_FLASH_FRAME_INTERVAL: Duration = Duration::from_micros(1500);
 
 #[derive(Debug, Clone, Copy)]
 pub struct FlashFrame {
@@ -31,31 +32,30 @@ pub fn compute_flash_frame(elapsed_secs: f32, logical_size: Vec2) -> Option<Flas
     let local_rect = Rect::from_min_size(Pos2::ZERO, logical_size);
     let center_mid = local_rect.center();
 
-    if t < 0.35 {
-        let p1 = (t / 0.35).clamp(0.0, 1.0);
-        let e1 = 1.0 - (1.0 - p1).powi(3);
+    if t < 0.38 {
+        let p1 = (t / 0.38).clamp(0.0, 1.0);
+        let e1 = 1.0 - (1.0 - p1).powi(4);
         let scale = 1.0 - 0.30 * e1;
-        let dim_alpha = (96.0 - 36.0 * e1).round().clamp(0.0, 255.0) as u8;
         Some(FlashFrame {
             scale,
             center: center_mid,
             alpha: 255,
-            dim_alpha,
-            radius: 14.0 * e1,
+            dim_alpha: 96,
+            radius: 16.0 * e1,
         })
     } else {
-        let p2 = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
-        let e2 = p2 * p2 * (3.0 - 2.0 * p2);
+        let p2 = ((t - 0.38) / 0.62).clamp(0.0, 1.0);
+        let e2 = p2 * p2 * p2 * (p2 * (p2 * 6.0 - 15.0) + 10.0);
         let scale = (0.70 * (1.0 - e2)).max(0.002);
         let cy = center_mid.y + (local_rect.bottom() - center_mid.y) * e2;
         let alpha = ((1.0 - p2.powi(2)) * 255.0).round().clamp(0.0, 255.0) as u8;
-        let dim_alpha = ((1.0 - e2) * 60.0).round().clamp(0.0, 60.0) as u8;
+        let dim_alpha = ((1.0 - e2) * 96.0).round().clamp(0.0, 96.0) as u8;
         Some(FlashFrame {
             scale,
             center: Pos2::new(center_mid.x, cy),
             alpha,
             dim_alpha,
-            radius: 14.0 + 10.0 * e2,
+            radius: 16.0 + 10.0 * e2,
         })
     }
 }
@@ -63,6 +63,7 @@ pub fn compute_flash_frame(elapsed_secs: f32, logical_size: Vec2) -> Option<Flas
 pub struct CaptureFlashWindow {
     gl_win: GlEguiWindow,
     tex: egui::TextureHandle,
+    bg_tex: Option<egui::TextureHandle>,
     logical_size: Vec2,
     accent: Color32,
     started_at: Option<Instant>,
@@ -73,13 +74,14 @@ impl CaptureFlashWindow {
     pub fn open(
         event_loop: &ActiveEventLoop,
         screen: CapturedScreen,
+        bg_image: Option<RgbaImage>,
         accent: Color32,
     ) -> Result<Self, String> {
         #[allow(unused_mut)]
         let mut win_attrs = WindowAttributes::default()
             .with_title("ShotCraft Flash")
             .with_decorations(false)
-            .with_transparent(true)
+            .with_transparent(false)
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop);
 
@@ -115,7 +117,7 @@ impl CaptureFlashWindow {
             event_loop,
             win_attrs,
             WindowChrome::Overlay {
-                transparent: true,
+                transparent: false,
                 physical_bounds,
             },
             false,
@@ -123,19 +125,29 @@ impl CaptureFlashWindow {
         )?;
         let _ = gl_win.window.set_cursor_hittest(false);
 
-        let color_img = if screen.image.width() == 0 || screen.image.height() == 0 {
-            ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0])
-        } else {
-            let img_size = [screen.image.width() as usize, screen.image.height() as usize];
-            ColorImage::from_rgba_unmultiplied(img_size, screen.image.as_raw())
+        let to_color_img = |img: &RgbaImage| -> ColorImage {
+            if img.width() == 0 || img.height() == 0 {
+                ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 255])
+            } else {
+                let img_size = [img.width() as usize, img.height() as usize];
+                ColorImage::from_rgba_unmultiplied(img_size, img.as_raw())
+            }
         };
-        let tex = gl_win
-            .egui_ctx
-            .load_texture("flash_shot", color_img, egui::TextureOptions::LINEAR);
+        let tex = gl_win.egui_ctx.load_texture(
+            "flash_shot",
+            to_color_img(&screen.image),
+            egui::TextureOptions::LINEAR,
+        );
+        let bg_tex = bg_image.map(|bg| {
+            gl_win
+                .egui_ctx
+                .load_texture("flash_bg", to_color_img(&bg), egui::TextureOptions::LINEAR)
+        });
 
         let mut flash = Self {
             gl_win,
             tex,
+            bg_tex,
             logical_size: Vec2::new(screen.logical_width.max(1.0), screen.logical_height.max(1.0)),
             accent,
             started_at: None,
@@ -144,8 +156,7 @@ impl CaptureFlashWindow {
         if let Some(initial) = compute_flash_frame(0.0, flash.logical_size) {
             flash.paint_flash_frame(initial);
         }
-        flash.gl_win.window.set_visible(true);
-        flash.gl_win.enforce_overlay_bounds();
+        flash.gl_win.show_overlay();
         flash.sync_logical_size();
         flash.gl_win.window.request_redraw();
 
@@ -185,9 +196,16 @@ impl CaptureFlashWindow {
             frame.alpha,
         );
 
-        let tex_id = self.tex.id();
+        let card_tex_id = self.tex.id();
+        let bg_tex_id = self.bg_tex.as_ref().map_or(card_tex_id, |t| t.id());
         let full_output = self.gl_win.egui_ctx.run(raw_input, |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
+            painter.image(
+                bg_tex_id,
+                local_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
             painter.rect_filled(
                 local_rect,
                 0.0,
@@ -195,7 +213,7 @@ impl CaptureFlashWindow {
             );
             draw_rounded_texture_uv(
                 &painter,
-                tex_id,
+                card_tex_id,
                 frame_rect.size(),
                 Rect::from_min_size(Pos2::ZERO, frame_rect.size()),
                 frame_rect,
@@ -211,7 +229,7 @@ impl CaptureFlashWindow {
         });
 
         self.gl_win
-            .paint_frame([0.0, 0.0, 0.0, 0.0], full_output);
+            .paint_frame([0.0, 0.0, 0.0, 1.0], full_output);
     }
 
     /// Returns `true` when the shrink & fade-out animation is finished or closed.
@@ -237,7 +255,7 @@ impl CaptureFlashWindow {
         };
 
         self.paint_flash_frame(frame);
-        self.next_frame_at = Instant::now() + FLASH_FRAME_INTERVAL;
+        self.next_frame_at = Instant::now() + MIN_FLASH_FRAME_INTERVAL;
         false
     }
 }
@@ -253,18 +271,21 @@ mod tests {
         let f0 = compute_flash_frame(0.0, size).unwrap();
         assert!((f0.scale - 1.0).abs() < 1e-4);
         assert_eq!(f0.alpha, 255);
+        assert_eq!(f0.dim_alpha, 96);
         assert_eq!(f0.center, Pos2::new(500.0, 400.0));
 
-        let f_before = compute_flash_frame(FLASH_DURATION_SECS * 0.3499, size).unwrap();
-        let f_after = compute_flash_frame(FLASH_DURATION_SECS * 0.3501, size).unwrap();
+        let f_before = compute_flash_frame(FLASH_DURATION_SECS * 0.3799, size).unwrap();
+        let f_after = compute_flash_frame(FLASH_DURATION_SECS * 0.3801, size).unwrap();
         assert!((f_before.scale - f_after.scale).abs() < 0.01);
         assert!((f_before.radius - f_after.radius).abs() < 0.1);
         assert!(f_before.alpha == 255 && f_after.alpha == 255);
+        assert_eq!(f_before.dim_alpha, 96);
 
         let f_late = compute_flash_frame(FLASH_DURATION_SECS * 0.85, size).unwrap();
         assert!(f_late.scale < 0.70 && f_late.scale >= 0.002);
         assert!(f_late.center.y > 400.0 && f_late.center.y <= 800.0);
         assert!(f_late.alpha < 255);
+        assert!(f_late.dim_alpha < 96);
 
         assert!(compute_flash_frame(FLASH_DURATION_SECS, size).is_none());
         assert!(compute_flash_frame(FLASH_DURATION_SECS + 1.0, size).is_none());
