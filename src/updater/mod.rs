@@ -19,8 +19,6 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(target_os = "windows")]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 /// Typed errors emitted by the ShotCraft auto-updater pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -802,93 +800,20 @@ rm -f "$dmg" 2>/dev/null || true
     Ok(InstallAction::ExitToComplete(version.to_string()))
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn escape_cmd_percent(s: &str) -> String {
-    s.replace('%', "%%")
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn validate_windows_cmd_path(path: &str) -> Result<(), String> {
-    if path.is_empty() || path.chars().any(|c| matches!(c, '\r' | '\n' | '"' | '\0')) {
-        return Err("Unsafe characters in Windows installer path".to_string());
-    }
-    Ok(())
-}
-
-/// Build the UTF-8 (`chcp 65001`) Windows update `.cmd` script with disabled delayed expansion
-/// so non-ASCII user profile paths and special shell characters stay literal inside quotes.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn build_windows_update_cmd(
-    pid: u32,
-    installer_path: &str,
-    fallback_exe: &str,
-    current_exe: &str,
-) -> Result<String, String> {
-    validate_windows_cmd_path(installer_path)?;
-    validate_windows_cmd_path(fallback_exe)?;
-    validate_windows_cmd_path(current_exe)?;
-
-    let inst_esc = escape_cmd_percent(installer_path);
-    let fallback_esc = escape_cmd_percent(fallback_exe);
-    let cur_esc = escape_cmd_percent(current_exe);
-
-    Ok(format!(
-        "@echo off\r\n\
-         chcp 65001 >nul\r\n\
-         setlocal DisableDelayedExpansion\r\n\
-         set /a _tries=0\r\n\
-         :wait_exit\r\n\
-         tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n\
-         if not errorlevel 1 (\r\n\
-           set /a _tries+=1\r\n\
-           if %_tries% LSS 40 (\r\n\
-             ping -n 2 127.0.0.1 >nul\r\n\
-             goto wait_exit\r\n\
-           )\r\n\
-         )\r\n\
-         \"{inst_esc}\" /S\r\n\
-         if exist \"{fallback_esc}\" (\r\n\
-           start \"\" \"{fallback_esc}\"\r\n\
-         ) else if exist \"{cur_esc}\" (\r\n\
-           start \"\" \"{cur_esc}\"\r\n\
-         )\r\n\
-         del \"{inst_esc}\" >nul 2>&1\r\n\
-         del \"%~f0\" >nul 2>&1\r\n"
-    ))
-}
-
 #[cfg(target_os = "windows")]
 fn install_windows_exe(
     installer_path: &Path,
-    update_dir: &Path,
+    _update_dir: &Path,
     version: &str,
 ) -> Result<InstallAction, String> {
-    let exe_fallback = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("ShotCraft")
-        .join("ShotCraft.exe");
-    let current_exe = std::env::current_exe().unwrap_or_else(|_| exe_fallback.clone());
-    let pid = std::process::id();
-
-    let cmd_path = update_dir.join(format!("apply_update_{pid}.cmd"));
-    let script = build_windows_update_cmd(
-        pid,
-        &installer_path.display().to_string(),
-        &exe_fallback.display().to_string(),
-        &current_exe.display().to_string(),
-    )?;
-    fs::write(&cmd_path, script)
-        .map_err(|e| format!("Failed to write Windows update script: {e}"))?;
-
-    Command::new("cmd.exe")
-        .args(["/C"])
-        .arg(&cmd_path)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+    Command::new(installer_path)
+        .arg("/S")
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Failed to spawn Windows updater: {e}"))?;
+        .map_err(|e| format!("Failed to spawn Windows installer: {e}"))?;
 
     Ok(InstallAction::ExitToComplete(version.to_string()))
 }
@@ -1151,24 +1076,6 @@ mod tests {
         assert!(!is_trusted_release_page_url(
             "https://objects.githubusercontent.com/some-blob"
         ));
-    }
-
-    #[test]
-    fn windows_update_cmd_utf8_escaping_and_injection_guard() {
-        let cmd = build_windows_update_cmd(
-            4242,
-            r"C:\Users\Дмитро & Ко\AppData\Local\ShotCraft\update\100%real!Setup.exe",
-            r"C:\Users\Дмитро & Ко\AppData\Local\ShotCraft\ShotCraft.exe",
-            r"C:\Tools^Dev\ShotCraft.exe",
-        )
-        .unwrap();
-        assert!(cmd.contains("chcp 65001 >nul\r\n"));
-        assert!(cmd.contains("setlocal DisableDelayedExpansion\r\n"));
-        assert!(cmd.contains("100%%real!Setup.exe"));
-        assert!(cmd.contains("PID eq 4242"));
-
-        assert!(build_windows_update_cmd(1, "bad\"path.exe", "b", "c").is_err());
-        assert!(build_windows_update_cmd(1, "a", "bad\npath.exe", "c").is_err());
     }
 
     #[test]

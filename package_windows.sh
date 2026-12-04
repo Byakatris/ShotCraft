@@ -162,6 +162,9 @@ Section "\${APP_NAME} (required)" SecMain
   WriteRegStr HKCU "\${UNINST_KEY}" "UninstallString" '"\$INSTDIR\\Uninstall.exe"'
   WriteRegDWORD HKCU "\${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "\${UNINST_KEY}" "NoRepair" 1
+
+  IfSilent 0 +2
+    Exec '"\$INSTDIR\\\${APP_EXE}"'
 SectionEnd
 
 Section "Desktop Shortcut" SecDesktop
