@@ -111,6 +111,7 @@ pub(super) fn is_shift_key_down() -> bool {
     false
 }
 
+#[allow(dead_code)]
 pub(super) fn is_ctrl_key_down() -> bool {
     false
 }

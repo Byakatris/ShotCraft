@@ -216,6 +216,7 @@ fn build_menu(settings: &AppSettings, available_version: Option<&str>) -> Result
     Ok(menu)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);

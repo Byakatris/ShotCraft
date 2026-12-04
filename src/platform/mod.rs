@@ -50,6 +50,7 @@ pub fn is_shift_key_down() -> bool {
     imp::is_shift_key_down()
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn is_ctrl_key_down() -> bool {
     imp::is_ctrl_key_down()
 }
