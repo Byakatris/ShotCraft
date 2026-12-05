@@ -1,23 +1,37 @@
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, TextureId, Vec2};
 
-use crate::annotations::{callout_anchor, draw_egui_arrow, Annotation, TextPlacement, Tool};
+use crate::annotations::{
+    callout_anchor, draw_egui_arrow, text_font_size_for_thickness, Annotation, TextPlacement, Tool,
+};
 use crate::icons;
 use crate::material::{
     draw_m3_panel, draw_rounded_texture_uv, m3_action_button, m3_color_slider,
     m3_color_slider_vertical, m3_size_slider, m3_size_slider_vertical, m3_tool_button,
-    spring_animate, spring_init_if_missing, ThemeColors,
+    spring_animate, spring_init_if_missing, with_alpha, ThemeColors,
 };
 use crate::settings::{Strings, TextFont, ToolbarLayout};
 
-use super::{DragAction, OverlayOutcome, OverlayShared, PendingText};
+use super::{DragAction, OverlayOutcome, OverlayShared};
 
-type ToolIconFn = fn(&egui::Painter, Rect, Color32);
-type ToolEntry<'a> = (Tool, &'a str, &'a str, ToolIconFn);
+pub(super) struct PendingEditorMetrics {
+    pub(super) box_w: f32,
+    pub(super) box_h: f32,
+    pub(super) font_size: f32,
+    pub(super) edit_font: TextFont,
+    pub(super) orig_wrap: Option<f32>,
+}
+
+#[derive(Clone, Copy)]
+enum ToolIconKind {
+    Static(fn(&egui::Painter, Rect, Color32)),
+    Mod(fn(&egui::Painter, Rect, Color32, bool)),
+}
+type ToolEntry<'a> = (Tool, &'a str, &'a str, ToolIconKind);
 
 pub(super) fn draw_text_callout_preview(
-    ctx: &egui::Context,
     painter: &egui::Painter,
     shared: &OverlayShared,
+    metrics: Option<&PendingEditorMetrics>,
     offset: Vec2,
     view_scale: f32,
     pending_blur_tex: Option<(Rect, TextureId)>,
@@ -54,11 +68,9 @@ pub(super) fn draw_text_callout_preview(
                 view_scale,
             );
         }
-    } else if let Some(pending) = &shared.input.pending_text {
-        let (inner_w, inner_h, _, _, _) =
-            pending_editor_metrics(ctx, pending, shared.tools.thickness, shared.text_font);
-        let frame_w = inner_w + 12.0;
-        let frame_h = inner_h + 8.0;
+    } else if let (Some(pending), Some(m)) = (&shared.input.pending_text, metrics) {
+        let frame_w = m.box_w + 12.0;
+        let frame_h = m.box_h + 8.0;
         let live_box = pending.placement.box_rect(pending.pos, frame_w, frame_h);
         let bg_local = map_rect(live_box);
         if let Some((patch_rect, tex)) = pending_blur_tex {
@@ -80,7 +92,7 @@ pub(super) fn draw_text_callout_preview(
             painter.rect_stroke(
                 bg_local,
                 8.0 * view_scale,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(38)),
                 egui::StrokeKind::Middle,
             );
         }
@@ -104,13 +116,15 @@ pub(super) fn draw_text_callout_preview(
 pub(super) fn draw_inline_text_editor(
     ctx: &egui::Context,
     shared: &mut OverlayShared,
+    metrics: Option<&PendingEditorMetrics>,
     local_rect: Rect,
     offset: Vec2,
     view_scale: f32,
 ) {
+    let Some(m) = metrics else {
+        return;
+    };
     let active_color = shared.tools.active_color;
-    let default_thick = shared.tools.thickness;
-    let default_font = shared.text_font;
     let Some(pending) = &mut shared.input.pending_text else {
         return;
     };
@@ -119,8 +133,11 @@ pub(super) fn draw_inline_text_editor(
     if !local_rect.expand(40.0).contains(local_pt) {
         return;
     }
-    let (box_w, box_h, font_size, edit_font, orig_wrap) =
-        pending_editor_metrics(ctx, pending, default_thick, default_font);
+    let box_w = m.box_w;
+    let box_h = m.box_h;
+    let font_size = m.font_size;
+    let edit_font = m.edit_font;
+    let orig_wrap = m.orig_wrap;
     let scaled_w = box_w * view_scale;
     let scaled_h = box_h * view_scale;
     let frame_w = scaled_w + 12.0;
@@ -303,79 +320,16 @@ pub(super) fn draw_floating_toolbar(
             let tip_blur = Strings::with_mod(t.tool_blur);
 
             let tools: [ToolEntry<'_>; 10] = [
-                (Tool::Move, "t_move", t.tool_move, icons::draw_move_icon),
-                (
-                    Tool::Pen,
-                    "t_pen",
-                    &tip_pen,
-                    if cmd_held {
-                        |p, r, c| icons::draw_pen_icon(p, r, c, true)
-                    } else {
-                        |p, r, c| icons::draw_pen_icon(p, r, c, false)
-                    },
-                ),
-                (
-                    Tool::Marker,
-                    "t_marker",
-                    &tip_marker,
-                    if cmd_held {
-                        |p, r, c| icons::draw_marker_icon(p, r, c, true)
-                    } else {
-                        |p, r, c| icons::draw_marker_icon(p, r, c, false)
-                    },
-                ),
-                (
-                    Tool::Line,
-                    "t_line",
-                    &tip_line,
-                    if cmd_held {
-                        |p, r, c| icons::draw_line_icon(p, r, c, true)
-                    } else {
-                        |p, r, c| icons::draw_line_icon(p, r, c, false)
-                    },
-                ),
-                (
-                    Tool::Arrow,
-                    "t_arrow",
-                    &tip_arrow,
-                    if cmd_held {
-                        |p, r, c| icons::draw_arrow_icon(p, r, c, true)
-                    } else {
-                        |p, r, c| icons::draw_arrow_icon(p, r, c, false)
-                    },
-                ),
-                (Tool::Text, "t_text", t.tool_text, icons::draw_text_icon),
-                (
-                    Tool::Ellipse,
-                    "t_ellipse",
-                    &tip_ellipse,
-                    if cmd_held {
-                        |p, r, c| icons::draw_ellipse_icon(p, r, c, true)
-                    } else {
-                        |p, r, c| icons::draw_ellipse_icon(p, r, c, false)
-                    },
-                ),
-                (
-                    Tool::Rect,
-                    "t_rect",
-                    &tip_rect,
-                    if cmd_held {
-                        |p, r, c| icons::draw_rect_icon(p, r, c, true)
-                    } else {
-                        |p, r, c| icons::draw_rect_icon(p, r, c, false)
-                    },
-                ),
-                (Tool::Step, "t_step", t.tool_step, icons::draw_step_icon),
-                (
-                    Tool::Blur,
-                    "t_blur",
-                    &tip_blur,
-                    if cmd_held {
-                        |p, r, c| icons::draw_blur_icon(p, r, c, true)
-                    } else {
-                        |p, r, c| icons::draw_blur_icon(p, r, c, false)
-                    },
-                ),
+                (Tool::Move, "t_move", t.tool_move, ToolIconKind::Static(icons::draw_move_icon)),
+                (Tool::Pen, "t_pen", &tip_pen, ToolIconKind::Mod(icons::draw_pen_icon)),
+                (Tool::Marker, "t_marker", &tip_marker, ToolIconKind::Mod(icons::draw_marker_icon)),
+                (Tool::Line, "t_line", &tip_line, ToolIconKind::Mod(icons::draw_line_icon)),
+                (Tool::Arrow, "t_arrow", &tip_arrow, ToolIconKind::Mod(icons::draw_arrow_icon)),
+                (Tool::Text, "t_text", t.tool_text, ToolIconKind::Static(icons::draw_text_icon)),
+                (Tool::Ellipse, "t_ellipse", &tip_ellipse, ToolIconKind::Mod(icons::draw_ellipse_icon)),
+                (Tool::Rect, "t_rect", &tip_rect, ToolIconKind::Mod(icons::draw_rect_icon)),
+                (Tool::Step, "t_step", t.tool_step, ToolIconKind::Static(icons::draw_step_icon)),
+                (Tool::Blur, "t_blur", &tip_blur, ToolIconKind::Mod(icons::draw_blur_icon)),
             ];
 
             let prev_color_pos = shared.tools.color_pos;
@@ -400,6 +354,7 @@ pub(super) fn draw_floating_toolbar(
                                     ui,
                                     btn_sz,
                                     true,
+                                    cmd_held,
                                     &tools,
                                     t,
                                     shared,
@@ -409,12 +364,13 @@ pub(super) fn draw_floating_toolbar(
                         );
 
                         let sep_x = bar_rect.left() + 51.0;
+                        let sep_col = with_alpha(shared.theme.accent, 120);
                         ui.painter().line_segment(
                             [
                                 Pos2::new(sep_x, bar_rect.top() + grip_pad + 10.0),
                                 Pos2::new(sep_x, bar_rect.bottom() - 10.0),
                             ],
-                            Stroke::new(1.0_f32, shared.theme.outline),
+                            Stroke::new(1.0_f32, sep_col),
                         );
 
                         ui.add_space(6.0);
@@ -465,6 +421,7 @@ pub(super) fn draw_floating_toolbar(
                                     ui,
                                     btn_sz,
                                     false,
+                                    cmd_held,
                                     &tools,
                                     t,
                                     shared,
@@ -474,12 +431,13 @@ pub(super) fn draw_floating_toolbar(
 
                             ui.add_space(4.0);
                             let sep_y = ui.cursor().top();
+                            let sep_col = with_alpha(shared.theme.accent, 120);
                             ui.painter().line_segment(
                                 [
                                     Pos2::new(bar_rect.left() + grip_pad + pad_x, sep_y),
                                     Pos2::new(bar_rect.right() - pad_x, sep_y),
                                 ],
-                                Stroke::new(1.0_f32, shared.theme.outline),
+                                Stroke::new(1.0_f32, sep_col),
                             );
                             ui.add_space(5.0);
 
@@ -556,27 +514,39 @@ pub(super) fn draw_floating_toolbar(
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tool_and_action_buttons(
     ui: &mut egui::Ui,
     btn_sz: Vec2,
     vertical_bar: bool,
+    cmd_held: bool,
     tools: &[ToolEntry<'_>],
     t: &Strings,
     shared: &mut OverlayShared,
     outcome: &mut Option<OverlayOutcome>,
 ) {
-    for &(tool, id_salt, tip, draw_fn) in tools {
-        if m3_tool_button(
-            ui,
-            id_salt,
-            btn_sz,
-            shared.tools.active_tool == tool,
-            tip,
-            &shared.theme,
-            draw_fn,
-        )
-        .clicked()
-        {
+    for &(tool, id_salt, tip, icon_kind) in tools {
+        let resp = match icon_kind {
+            ToolIconKind::Static(draw_fn) => m3_tool_button(
+                ui,
+                id_salt,
+                btn_sz,
+                shared.tools.active_tool == tool,
+                tip,
+                &shared.theme,
+                draw_fn,
+            ),
+            ToolIconKind::Mod(draw_fn) => m3_tool_button(
+                ui,
+                id_salt,
+                btn_sz,
+                shared.tools.active_tool == tool,
+                tip,
+                &shared.theme,
+                |p, r, c| draw_fn(p, r, c, cmd_held),
+            ),
+        };
+        if resp.clicked() {
             shared.commit_pending_text();
             shared.tools.active_tool = tool;
         }
@@ -663,6 +633,12 @@ pub(super) fn draw_error_banner(
 }
 
 fn m3_divider(ui: &mut egui::Ui, theme: &ThemeColors, vertical_bar: bool) {
+    let div_col = egui::Color32::from_rgba_unmultiplied(
+        theme.accent.r(),
+        theme.accent.g(),
+        theme.accent.b(),
+        120,
+    );
     if vertical_bar {
         let (div_rect, _) = ui.allocate_exact_size(Vec2::new(24.0, 6.0), egui::Sense::hover());
         ui.painter().line_segment(
@@ -670,7 +646,7 @@ fn m3_divider(ui: &mut egui::Ui, theme: &ThemeColors, vertical_bar: bool) {
                 Pos2::new(div_rect.left(), div_rect.center().y),
                 Pos2::new(div_rect.right(), div_rect.center().y),
             ],
-            Stroke::new(1.0_f32, theme.outline),
+            Stroke::new(1.0_f32, div_col),
         );
     } else {
         let (div_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 22.0), egui::Sense::hover());
@@ -679,24 +655,23 @@ fn m3_divider(ui: &mut egui::Ui, theme: &ThemeColors, vertical_bar: bool) {
                 Pos2::new(div_rect.center().x, div_rect.top()),
                 Pos2::new(div_rect.center().x, div_rect.bottom()),
             ],
-            Stroke::new(1.0_f32, theme.outline),
+            Stroke::new(1.0_f32, div_col),
         );
     }
 }
 
-fn pending_editor_metrics(
+pub(super) fn compute_pending_editor_metrics(
     ctx: &egui::Context,
-    pending: &PendingText,
-    thickness: f32,
-    text_font: TextFont,
-) -> (f32, f32, f32, TextFont, Option<f32>) {
+    shared: &OverlayShared,
+) -> Option<(PendingEditorMetrics, Rect)> {
+    let pending = shared.input.pending_text.as_ref()?;
     let (font_size, edit_font, orig_wrap) = match &pending.original {
         Some((_, Annotation::Text { size, font, box_size, .. })) => {
             (*size, *font, box_size.map(|s| s.x))
         }
         _ => (
-            (13.0 + thickness * 2.2).clamp(16.0, 57.0),
-            text_font,
+            text_font_size_for_thickness(shared.tools.thickness),
+            shared.text_font,
             None,
         ),
     };
@@ -718,17 +693,17 @@ fn pending_editor_metrics(
         (galley_sz.x + 14.0).clamp(10.0, 640.0)
     };
     let box_h = galley_sz.y.max(font_size * 1.25);
-    (box_w, box_h, font_size, edit_font, orig_wrap)
-}
-
-/// Compute the live frosted backdrop box for an open inline text editor.
-pub(super) fn pending_text_live_box(ctx: &egui::Context, shared: &OverlayShared) -> Option<Rect> {
-    let pending = shared.input.pending_text.as_ref()?;
-    let (inner_w, inner_h, _, _, _) =
-        pending_editor_metrics(ctx, pending, shared.tools.thickness, shared.text_font);
-    Some(
-        pending
-            .placement
-            .box_rect(pending.pos, inner_w + 12.0, inner_h + 8.0),
-    )
+    let live_box = pending
+        .placement
+        .box_rect(pending.pos, box_w + 12.0, box_h + 8.0);
+    Some((
+        PendingEditorMetrics {
+            box_w,
+            box_h,
+            font_size,
+            edit_font,
+            orig_wrap,
+        },
+        live_box,
+    ))
 }

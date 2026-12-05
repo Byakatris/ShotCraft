@@ -43,7 +43,7 @@ impl ThemeColors {
         let surface_container_high = lighten(surface, 24);
         let outline = lighten(surface, 48);
         let accent = sample_stops(&COLOR_STOPS, accent_pos);
-        let lum = 0.299 * accent.r() as f32 + 0.587 * accent.g() as f32 + 0.114 * accent.b() as f32;
+        let lum = luminance(accent);
         let accent_hover = if lum > 235.0 {
             darken(accent, 22)
         } else {
@@ -65,6 +65,14 @@ impl ThemeColors {
             on_surface: Color32::from_rgb(232, 239, 250),
         }
     }
+}
+
+pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
+
+pub fn luminance(c: Color32) -> f32 {
+    0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
 }
 
 pub(crate) fn safe_clamp01(v: f32) -> f32 {

@@ -1,8 +1,8 @@
-use std::fs::{self, File, OpenOptions};
-use std::os::unix::io::AsRawFd;
+use std::fs;
 use std::path::PathBuf;
 
 use image::RgbaImage;
+use objc2::encode::{Encode, Encoding};
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
 use raw_window_handle::RawWindowHandle;
@@ -11,34 +11,22 @@ use crate::capture::{CapturedScreen, WindowCandidate};
 
 const NS_SCREEN_SAVER_WINDOW_LEVEL: isize = 1000;
 const NS_OPENGL_CP_SURFACE_OPACITY: isize = 236;
-const NS_WINDOW_SHARING_NONE: isize = 0;
+const NS_WINDOW_SHARING_NONE: usize = 0;
+const NS_TITLEBAR_SEPARATOR_STYLE_NONE: isize = 1;
+const NS_WINDOW_TOOLBAR_STYLE_UNIFIED_COMPACT: isize = 4;
+const NS_VIEW_LAYER_CONTENTS_PLACEMENT_TOP_LEFT: isize = 11;
 
-pub(super) struct SingleInstanceInner {
-    _file: File,
-}
-
-impl SingleInstanceInner {
-    pub(super) fn acquire(name: &str) -> Option<Self> {
-        const LOCK_EX: i32 = 2;
-        const LOCK_NB: i32 = 4;
-        // SAFETY: Standard BSD/POSIX `flock` C FFI import taking a valid open file descriptor and lock mode flags.
-        unsafe extern "C" {
-            fn flock(fd: i32, operation: i32) -> i32;
+/// SAFETY: Caller must be on the main AppKit thread with a live `RawWindowHandle`.
+unsafe fn ns_window_from_raw(raw_handle: RawWindowHandle) -> Option<(*mut AnyObject, *mut AnyObject)> {
+    if let RawWindowHandle::AppKit(appkit) = raw_handle {
+        let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+        // SAFETY: `ns_view` is a live `NSView` owned by the caller's window on the main thread.
+        let ns_win: *mut AnyObject = unsafe { msg_send![ns_view, window] };
+        if !ns_win.is_null() {
+            return Some((ns_view, ns_win));
         }
-        let lock_path = std::env::temp_dir().join(format!("{name}.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .ok()?;
-        // SAFETY: `file` is a valid open `File` descriptor; `LOCK_EX | LOCK_NB` performs non-blocking exclusive advisory locking.
-        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-        if rc != 0 {
-            return None;
-        }
-        Some(Self { _file: file })
     }
+    None
 }
 
 fn launch_agent_path() -> Option<PathBuf> {
@@ -121,18 +109,23 @@ pub(super) fn monitor_work_area_and_scale(_anchor_px: (i32, i32)) -> ((i32, i32,
 }
 
 pub(super) fn exclude_window_from_capture(raw_handle: RawWindowHandle) -> bool {
-    if let RawWindowHandle::AppKit(appkit) = raw_handle {
-        // SAFETY: Called on main AppKit thread for a live `ns_view`; `ns_win` is null-checked before `setSharingType:`.
-        unsafe {
-            let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
-            let ns_win: *mut AnyObject = msg_send![ns_view, window];
-            if !ns_win.is_null() {
-                let _: () = msg_send![ns_win, setSharingType: NS_WINDOW_SHARING_NONE];
-                return true;
-            }
+    // SAFETY: Called on main AppKit thread; `ns_window_from_raw` validates non-null `ns_win`.
+    unsafe {
+        if let Some((_, ns_win)) = ns_window_from_raw(raw_handle) {
+            let _: () = msg_send![ns_win, setSharingType: NS_WINDOW_SHARING_NONE];
+            return true;
         }
     }
     false
+}
+
+pub(super) fn hide_window_immediately(raw_handle: RawWindowHandle) {
+    // SAFETY: Called on main AppKit thread; `ns_window_from_raw` validates non-null `ns_win`.
+    unsafe {
+        if let Some((_, ns_win)) = ns_window_from_raw(raw_handle) {
+            let _: () = msg_send![ns_win, orderOut: std::ptr::null_mut::<AnyObject>()];
+        }
+    }
 }
 
 pub(super) fn configure_overlay_window(
@@ -141,44 +134,158 @@ pub(super) fn configure_overlay_window(
     transparent: bool,
     _use_layered: bool,
 ) {
-    if let RawWindowHandle::AppKit(appkit) = raw_handle {
-        // SAFETY: Called on main AppKit thread right after window creation; pointers are null-checked before ObjC messaging.
-        unsafe {
-            let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
-            let ns_win: *mut AnyObject = msg_send![ns_view, window];
-            if !ns_win.is_null() {
-                let _: () = msg_send![ns_win, setLevel: NS_SCREEN_SAVER_WINDOW_LEVEL];
-                if transparent {
-                    let _: () = msg_send![ns_win, setHasShadow: false];
-                    let _: () = msg_send![ns_win, setOpaque: false];
-                    if let Some(ns_color_cls) = objc2::runtime::AnyClass::get(c"NSColor") {
-                        let clear: *mut AnyObject = msg_send![ns_color_cls, clearColor];
-                        let _: () = msg_send![ns_win, setBackgroundColor: clear];
-                    }
-                    let layer: *mut AnyObject = msg_send![ns_view, layer];
-                    if !layer.is_null() {
-                        let _: () = msg_send![layer, setOpaque: false];
-                    }
+    // SAFETY: Called on main AppKit thread right after window creation; pointers are null-checked before ObjC messaging.
+    unsafe {
+        if let Some((ns_view, ns_win)) = ns_window_from_raw(raw_handle) {
+            let _: () = msg_send![ns_win, setLevel: NS_SCREEN_SAVER_WINDOW_LEVEL];
+            if transparent {
+                let _: () = msg_send![ns_win, setHasShadow: false];
+                let _: () = msg_send![ns_win, setOpaque: false];
+                if let Some(ns_color_cls) = objc2::runtime::AnyClass::get(c"NSColor") {
+                    let clear: *mut AnyObject = msg_send![ns_color_cls, clearColor];
+                    let _: () = msg_send![ns_win, setBackgroundColor: clear];
+                }
+                let layer: *mut AnyObject = msg_send![ns_view, layer];
+                if !layer.is_null() {
+                    let _: () = msg_send![layer, setOpaque: false];
                 }
             }
         }
     }
 }
 
-#[allow(dead_code)]
-pub(super) fn apply_overlay_pos(
-    _raw_handle: RawWindowHandle,
-    _x: i32,
-    _y: i32,
-    _w: u32,
-    _h: u32,
-) {
+pub(super) fn configure_settings_window(raw_handle: RawWindowHandle, titlebar_rgb: (u8, u8, u8)) {
+    // SAFETY: Called on main AppKit thread right after window creation; pointers & macOS 11+ selectors are checked before ObjC messaging.
+    unsafe {
+        if let Some((ns_view, ns_win)) = ns_window_from_raw(raw_handle) {
+            let _: () = msg_send![ns_view, setLayerContentsPlacement: NS_VIEW_LAYER_CONTENTS_PLACEMENT_TOP_LEFT];
+            let _: () = msg_send![ns_win, setTitlebarAppearsTransparent: true];
+            let has_sep_style: bool =
+                msg_send![ns_win, respondsToSelector: objc2::sel!(setTitlebarSeparatorStyle:)];
+            if has_sep_style {
+                let _: () =
+                    msg_send![ns_win, setTitlebarSeparatorStyle: NS_TITLEBAR_SEPARATOR_STYLE_NONE];
+            }
+            if let (Some(ns_toolbar_cls), Some(ns_string_cls)) = (
+                objc2::runtime::AnyClass::get(c"NSToolbar"),
+                objc2::runtime::AnyClass::get(c"NSString"),
+            ) {
+                let ident: *mut AnyObject = msg_send![
+                    ns_string_cls,
+                    stringWithUTF8String: c"ShotCraftSettingsToolbar".as_ptr()
+                ];
+                if !ident.is_null() {
+                    let alloc: *mut AnyObject = msg_send![ns_toolbar_cls, alloc];
+                    if !alloc.is_null() {
+                        let toolbar: *mut AnyObject = msg_send![alloc, initWithIdentifier: ident];
+                        if !toolbar.is_null() {
+                            let _: () = msg_send![toolbar, setShowsBaselineSeparator: false];
+                            let _: () = msg_send![ns_win, setToolbar: toolbar];
+                            let has_tb_style: bool =
+                                msg_send![ns_win, respondsToSelector: objc2::sel!(setToolbarStyle:)];
+                            if has_tb_style {
+                                let _: () = msg_send![
+                                    ns_win,
+                                    setToolbarStyle: NS_WINDOW_TOOLBAR_STYLE_UNIFIED_COMPACT
+                                ];
+                            }
+                            let _: () = msg_send![toolbar, release];
+                        }
+                    }
+                }
+            }
+            if let Some(ns_color_cls) = objc2::runtime::AnyClass::get(c"NSColor") {
+                let (r, g, b) = titlebar_rgb;
+                let col: *mut AnyObject = msg_send![
+                    ns_color_cls,
+                    colorWithSRGBRed: (r as f64 / 255.0),
+                    green: (g as f64 / 255.0),
+                    blue: (b as f64 / 255.0),
+                    alpha: 1.0_f64
+                ];
+                if !col.is_null() {
+                    let _: () = msg_send![ns_win, setBackgroundColor: col];
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn resize_window_anchored_top(
+    raw_handle: RawWindowHandle,
+    logical_w: f64,
+    logical_h: f64,
+) -> bool {
+    if !logical_w.is_finite() || !logical_h.is_finite() || logical_w <= 0.0 || logical_h <= 0.0 {
+        return false;
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsRect {
+        origin: NsPoint,
+        size: NsSize,
+    }
+    // SAFETY: 64-bit Apple AppKit `CGPoint`/`CGSize`/`CGRect` layout and ObjC encodings match `NSPoint`/`NSSize`/`NSRect`.
+    unsafe impl Encode for NsPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+    // SAFETY: Matches 64-bit Apple `CGSize` / `NSSize`.
+    unsafe impl Encode for NsSize {
+        const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+    // SAFETY: Matches 64-bit Apple `CGRect` / `NSRect`.
+    unsafe impl Encode for NsRect {
+        const ENCODING: Encoding =
+            Encoding::Struct("CGRect", &[NsPoint::ENCODING, NsSize::ENCODING]);
+    }
+
+    // SAFETY: Called on main AppKit thread; `ns_window_from_raw` validates non-null `ns_win`.
+    unsafe {
+        if let Some((_, ns_win)) = ns_window_from_raw(raw_handle) {
+            let old_frame: NsRect = msg_send![ns_win, frame];
+            let old_content: NsRect = msg_send![ns_win, contentRectForFrameRect: old_frame];
+            if old_content.size.width > 0.0 && old_content.size.height > 0.0 {
+                let delta_w = logical_w - old_content.size.width;
+                let delta_h = logical_h - old_content.size.height;
+                let new_frame = NsRect {
+                    origin: NsPoint {
+                        x: old_frame.origin.x,
+                        y: old_frame.origin.y - delta_h,
+                    },
+                    size: NsSize {
+                        width: old_frame.size.width + delta_w,
+                        height: old_frame.size.height + delta_h,
+                    },
+                };
+                if let Some(cat_cls) = objc2::runtime::AnyClass::get(c"CATransaction") {
+                    let _: () = msg_send![cat_cls, begin];
+                    let _: () = msg_send![cat_cls, setDisableActions: true];
+                    let _: () = msg_send![ns_win, setFrame: new_frame, display: false];
+                    let _: () = msg_send![cat_cls, commit];
+                    let _: () = msg_send![cat_cls, flush];
+                } else {
+                    let _: () = msg_send![ns_win, setFrame: new_frame, display: false];
+                }
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn set_window_foreground(_raw_handle: RawWindowHandle) {}
-
-#[allow(dead_code)]
-pub(super) fn ensure_layered_style(_raw_handle: RawWindowHandle) {}
 
 pub(super) fn configure_transparent_gl_context() {
     // SAFETY: Current OpenGL context is active on this thread; `ctx` is null-checked before `setValues:forParameter:`.

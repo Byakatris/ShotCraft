@@ -85,68 +85,6 @@ macro_rules! define_hotkey_codes {
                 )
             }
 
-            #[cfg(test)]
-            pub fn from_egui_key(k: egui::Key) -> Option<Self> {
-                use egui::Key as K;
-                Some(match k {
-                    K::Num1 => Self::Digit1,
-                    K::Num2 => Self::Digit2,
-                    K::Num3 => Self::Digit3,
-                    K::Num4 => Self::Digit4,
-                    K::Num5 => Self::Digit5,
-                    K::Num6 => Self::Digit6,
-                    K::Num7 => Self::Digit7,
-                    K::Num8 => Self::Digit8,
-                    K::Num9 => Self::Digit9,
-                    K::Num0 => Self::Digit0,
-                    K::A => Self::KeyA,
-                    K::B => Self::KeyB,
-                    K::C => Self::KeyC,
-                    K::D => Self::KeyD,
-                    K::E => Self::KeyE,
-                    K::F => Self::KeyF,
-                    K::G => Self::KeyG,
-                    K::H => Self::KeyH,
-                    K::I => Self::KeyI,
-                    K::J => Self::KeyJ,
-                    K::K => Self::KeyK,
-                    K::L => Self::KeyL,
-                    K::M => Self::KeyM,
-                    K::N => Self::KeyN,
-                    K::O => Self::KeyO,
-                    K::P => Self::KeyP,
-                    K::Q => Self::KeyQ,
-                    K::R => Self::KeyR,
-                    K::S => Self::KeyS,
-                    K::T => Self::KeyT,
-                    K::U => Self::KeyU,
-                    K::V => Self::KeyV,
-                    K::W => Self::KeyW,
-                    K::X => Self::KeyX,
-                    K::Y => Self::KeyY,
-                    K::Z => Self::KeyZ,
-                    K::F1 => Self::F1,
-                    K::F2 => Self::F2,
-                    K::F3 => Self::F3,
-                    K::F4 => Self::F4,
-                    K::F5 => Self::F5,
-                    K::F6 => Self::F6,
-                    K::F7 => Self::F7,
-                    K::F8 => Self::F8,
-                    K::F9 => Self::F9,
-                    K::F10 => Self::F10,
-                    K::F11 => Self::F11,
-                    K::F12 => Self::F12,
-                    K::Insert => Self::Insert,
-                    K::Home => Self::Home,
-                    K::End => Self::End,
-                    K::PageUp => Self::PageUp,
-                    K::PageDown => Self::PageDown,
-                    K::Space => Self::Space,
-                    K::Tab => Self::Tab,
-                    _ => return None,
-                })
-            }
         }
     };
 }
@@ -283,9 +221,9 @@ impl HotkeySpec {
         Accelerator::new(any.then_some(mods), self.key.to_muda())
     }
 
-    /// Clean ASCII-safe display so Roboto renders zero missing-glyph boxes.
-    pub fn display(self) -> String {
-        let mut parts: Vec<&str> = Vec::with_capacity(5);
+    /// Ordered platform-aware key labels for rendering `<kbd>` keycap badges.
+    pub fn display_parts(self) -> Vec<&'static str> {
+        let mut parts: Vec<&'static str> = Vec::with_capacity(5);
         if self.ctrl {
             parts.push("Ctrl");
         }
@@ -307,7 +245,12 @@ impl HotkeySpec {
             parts.push("Super");
         }
         parts.push(self.key.label());
-        parts.join(" + ")
+        parts
+    }
+
+    /// Clean ASCII-safe display so Roboto renders zero missing-glyph boxes.
+    pub fn display(self) -> String {
+        self.display_parts().join(" + ")
     }
 
     pub fn serialize(self) -> String {
@@ -338,5 +281,28 @@ impl HotkeySpec {
             super_key: parse_flag(parts[3])?,
             key: HotkeyCode::from_label(parts[4])?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_parts_matches_display_for_combo_and_bare_key() {
+        let combo = HotkeySpec::opt_shift(HotkeyCode::Digit1);
+        let parts = combo.display_parts();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.join(" + "), combo.display());
+
+        let bare = HotkeySpec {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            super_key: false,
+            key: HotkeyCode::PrintScreen,
+        };
+        assert_eq!(bare.display_parts(), vec!["PrintScreen"]);
+        assert_eq!(bare.display(), "PrintScreen");
     }
 }

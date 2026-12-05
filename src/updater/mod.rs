@@ -214,7 +214,7 @@ fn has_unsafe_url_chars(url: &str) -> bool {
 }
 
 /// Allow downloads strictly over HTTPS from this repository's official GitHub Releases downloads path.
-/// (`curl --proto =https --proto-redir =https` follows GitHub's signed CDN redirect over HTTPS.)
+/// (`ureq` is configured with HTTPS-only redirects when following GitHub's signed CDN redirect.)
 pub fn is_trusted_download_url(url: &str) -> bool {
     let trimmed = url.trim();
     !has_unsafe_url_chars(trimmed)
@@ -594,7 +594,7 @@ fn http_download_file<F: FnMut(u64, Option<u64>)>(
     Ok(())
 }
 
-/// Remove stale installer / partial download files left over from prior self-updates.
+/// Remove stale installer, partial download, and leftover mount/extract directories from prior self-updates.
 pub fn cleanup_old_updates() {
     let Ok(dir) = private_update_dir() else {
         return;
@@ -606,6 +606,13 @@ pub fn cleanup_old_updates() {
         let path = entry.path();
         if path.is_file() {
             let _ = fs::remove_file(path);
+        } else if path.is_dir()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("mnt_") || name.starts_with("extract_"))
+        {
+            let _ = fs::remove_dir_all(path);
         }
     }
 }
@@ -834,7 +841,7 @@ if [ "$exited" -eq 1 ]; then
   if mv "$dst_app" "$bak"; then
     if ditto "$src_app" "$dst_app"; then
       rm -rf "$bak"
-      # curl downloads do not attach com.apple.quarantine; preserve Gatekeeper / signature attributes intact.
+      # ureq downloads do not attach com.apple.quarantine; preserve Gatekeeper / signature attributes intact.
       open "$dst_app"
     else
       mv "$bak" "$dst_app" 2>/dev/null || true

@@ -559,28 +559,30 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                                 {
                                     let row_bytes = (w as usize) * 4;
                                     let pitch = mapped.RowPitch as usize;
-                                    let mut out = vec![0u8; row_bytes * (h as usize)];
-                                    for row in 0..(h as usize) {
-                                        let src_row = std::slice::from_raw_parts(
-                                            (mapped.pData as *const u8).add(row * pitch),
-                                            row_bytes,
-                                        );
-                                        let dst_row =
-                                            &mut out[row * row_bytes..(row + 1) * row_bytes];
-                                        for (s, d) in src_row
-                                            .as_chunks::<4>()
-                                            .0
-                                            .iter()
-                                            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-                                        {
-                                            d[0] = s[2];
-                                            d[1] = s[1];
-                                            d[2] = s[0];
-                                            d[3] = 255;
+                                    if !mapped.pData.is_null() && pitch >= row_bytes {
+                                        let mut out = vec![0u8; row_bytes * (h as usize)];
+                                        for row in 0..(h as usize) {
+                                            let src_row = std::slice::from_raw_parts(
+                                                (mapped.pData as *const u8).add(row * pitch),
+                                                row_bytes,
+                                            );
+                                            let dst_row =
+                                                &mut out[row * row_bytes..(row + 1) * row_bytes];
+                                            for (s, d) in src_row
+                                                .as_chunks::<4>()
+                                                .0
+                                                .iter()
+                                                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                                            {
+                                                d[0] = s[2];
+                                                d[1] = s[1];
+                                                d[2] = s[0];
+                                                d[3] = 255;
+                                            }
                                         }
+                                        captured = RgbaImage::from_raw(w, h, out);
                                     }
                                     context.Unmap(&staging, 0);
-                                    captured = RgbaImage::from_raw(w, h, out);
                                 }
                             }
                         }
@@ -611,6 +613,18 @@ unsafe fn alloc_global_bytes(data: &[u8]) -> Result<HGLOBAL, String> {
         let _ = GlobalUnlock(hmem);
         Ok(hmem)
     }
+}
+
+pub(super) fn hide_window_immediately(_raw_handle: RawWindowHandle) {}
+
+pub(super) fn configure_settings_window(_raw_handle: RawWindowHandle, _titlebar_rgb: (u8, u8, u8)) {}
+
+pub(super) fn resize_window_anchored_top(
+    _raw_handle: RawWindowHandle,
+    _logical_w: f64,
+    _logical_h: f64,
+) -> bool {
+    false
 }
 
 pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Option<Result<(), String>> {

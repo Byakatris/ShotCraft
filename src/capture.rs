@@ -376,18 +376,38 @@ pub fn pane_virtual_scale(screen: &CapturedScreen, virtual_screen: &CapturedScre
 
 /// Compute unified virtual-desktop bounds without allocating a full-resolution composite image.
 pub fn composite_monitors_metadata(caps: &[CapturedScreen]) -> CapturedScreen {
-    let bounds = compute_virtual_bounds(caps);
+    compute_virtual_bounds(caps).into_metadata_screen()
+}
 
-    CapturedScreen {
-        image: RgbaImage::new(1, 1),
-        x: bounds.min_x,
-        y: bounds.min_y,
-        logical_width: bounds.logical_width,
-        logical_height: bounds.logical_height,
-        scale_factor: bounds.scale_factor,
-        physical_width: bounds.physical_width,
-        physical_height: bounds.physical_height,
-        physical_coords: bounds.physical_coords,
+impl VirtualBounds {
+    fn into_metadata_screen(self) -> CapturedScreen {
+        CapturedScreen {
+            image: RgbaImage::new(1, 1),
+            x: self.min_x,
+            y: self.min_y,
+            logical_width: self.logical_width,
+            logical_height: self.logical_height,
+            scale_factor: self.scale_factor,
+            physical_width: self.physical_width,
+            physical_height: self.physical_height,
+            physical_coords: self.physical_coords,
+        }
+    }
+}
+
+impl CapturedScreen {
+    pub fn metadata_only(&self) -> Self {
+        Self {
+            image: RgbaImage::new(1, 1),
+            x: self.x,
+            y: self.y,
+            logical_width: self.logical_width,
+            logical_height: self.logical_height,
+            scale_factor: self.scale_factor,
+            physical_width: self.physical_width,
+            physical_height: self.physical_height,
+            physical_coords: self.physical_coords,
+        }
     }
 }
 
@@ -500,17 +520,7 @@ pub fn composite_monitors(caps: &[CapturedScreen]) -> CapturedScreen {
         image::Rgba([0, 0, 0, 255]),
     );
 
-    let virt_meta = CapturedScreen {
-        image: RgbaImage::new(1, 1),
-        x: bounds.min_x,
-        y: bounds.min_y,
-        logical_width: bounds.logical_width,
-        logical_height: bounds.logical_height,
-        scale_factor: bounds.scale_factor,
-        physical_width: bounds.physical_width,
-        physical_height: bounds.physical_height,
-        physical_coords: bounds.physical_coords,
-    };
+    let virt_meta = bounds.into_metadata_screen();
 
     for c in caps {
         let (target_w, target_h, dx, dy) = pane_placement_in_virtual(c, &virt_meta);
@@ -548,17 +558,8 @@ pub fn take_composite_virtual_screen(
     if screens.len() == 1 {
         let mut single = screens.remove(0);
         let full_img = std::mem::replace(&mut single.image, RgbaImage::new(1, 1));
-        let virtual_screen = CapturedScreen {
-            image: full_img,
-            x: single.x,
-            y: single.y,
-            logical_width: single.logical_width,
-            logical_height: single.logical_height,
-            scale_factor: single.scale_factor,
-            physical_width: single.physical_width,
-            physical_height: single.physical_height,
-            physical_coords: single.physical_coords,
-        };
+        let mut virtual_screen = single.metadata_only();
+        virtual_screen.image = full_img;
         (virtual_screen, vec![single])
     } else {
         let virt_meta = composite_monitors_metadata(&screens);

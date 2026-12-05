@@ -44,6 +44,19 @@ impl TrayState {
         Ok(())
     }
 
+    pub fn suspend_hotkeys(&mut self) {
+        if let Some(mgr) = &self.hotkey_manager
+            && !self.registered_hotkeys.is_empty()
+        {
+            let _ = mgr.unregister_all(&self.registered_hotkeys);
+            self.registered_hotkeys.clear();
+        }
+        self.hk_full_id = None;
+        self.hk_area_id = None;
+        self.hk_window_id = None;
+        self.hk_live_draw_id = None;
+    }
+
     pub fn update_hotkeys(&mut self, settings: &AppSettings) {
         if let Some(mgr) = &self.hotkey_manager {
             if !self.registered_hotkeys.is_empty() {

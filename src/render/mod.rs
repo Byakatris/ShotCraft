@@ -31,23 +31,31 @@ pub use marker_gl::MarkerGlState;
 #[cfg(target_os = "windows")]
 static DCOMP_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
-static CACHED_BASE_FONT_DATA: OnceLock<Arc<egui::FontData>> = OnceLock::new();
+static CACHED_BASE_FONTS: OnceLock<egui::FontDefinitions> = OnceLock::new();
 
-/// Shared base `FontDefinitions` backed by a process-wide cached Roboto `Arc<FontData>`.
+/// Shared base `FontDefinitions` backed by a process-wide cached Roboto `FontDefinitions`.
 pub fn cached_base_font_definitions() -> egui::FontDefinitions {
-    let font_data = CACHED_BASE_FONT_DATA
-        .get_or_init(|| Arc::new(egui::FontData::from_static(ROBOTO_FONT_BYTES)))
-        .clone();
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("roboto_m3".to_owned(), font_data);
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "roboto_m3".to_owned());
-    fonts
+    CACHED_BASE_FONTS
+        .get_or_init(|| {
+            let font_data = Arc::new(egui::FontData::from_static(ROBOTO_FONT_BYTES));
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("roboto_m3".to_owned(), font_data);
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "roboto_m3".to_owned());
+            fonts
+        })
+        .clone()
 }
 
+pub fn configure_egui_dark_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(cached_base_font_definitions());
+    let mut style = (*ctx.style()).clone();
+    style.visuals.dark_mode = true;
+    ctx.set_style(style);
+}
 #[derive(Clone, Copy)]
 pub enum WindowChrome {
     Standard,
@@ -90,8 +98,8 @@ fn gl_config_score(
 }
 
 /// Shared OpenGL + egui window wrapper handling context creation, resizing, painting, and cleanup.
+/// `window` is declared last so GL/presenter resources drop before the OS window handle is destroyed.
 pub struct GlEguiWindow {
-    pub window: Window,
     gl_context: PossiblyCurrentContext,
     gl_surface: Surface<WindowSurface>,
     gl: Arc<glow::Context>,
@@ -103,7 +111,9 @@ pub struct GlEguiWindow {
     overlay_physical_bounds: Option<(i32, i32, u32, u32)>,
     #[cfg(target_os = "windows")]
     win_presenter: Option<win_present::WindowsTransparentPresenter>,
+    last_surface_size: (u32, u32),
     gl_error_logged: bool,
+    pub window: Window,
 }
 
 impl GlEguiWindow {
@@ -290,10 +300,14 @@ impl GlEguiWindow {
             .make_current(&gl_surface)
             .map_err(|e| format!("Make current error: {e}"))?;
 
-        if disable_vsync {
-            let _ = gl_surface.set_swap_interval(&gl_context, SwapInterval::DontWait);
-        }
+        let swap_interval = if disable_vsync {
+            SwapInterval::DontWait
+        } else {
+            SwapInterval::Wait(NonZeroU32::MIN)
+        };
+        let _ = gl_surface.set_swap_interval(&gl_context, swap_interval);
 
+        #[cfg(target_os = "macos")]
         if transparent {
             platform::configure_transparent_gl_context();
         }
@@ -357,12 +371,19 @@ impl GlEguiWindow {
             None,
             None,
         );
-        let egui_painter = egui_glow::Painter::new(gl.clone(), "", None, false)
-            .map_err(|e| format!("egui_glow error: {e}"))?;
+        let egui_painter = match egui_glow::Painter::new(gl.clone(), "", None, false) {
+            Ok(p) => p,
+            Err(e) => {
+                #[cfg(target_os = "windows")]
+                if let Some(mut presenter) = win_presenter {
+                    presenter.destroy(&gl);
+                }
+                return Err(format!("egui_glow error: {e}"));
+            }
+        };
         let marker_gl = Arc::new(Mutex::new(MarkerGlState::new()));
 
         Ok(Self {
-            window,
             gl_context,
             gl_surface,
             gl,
@@ -374,7 +395,9 @@ impl GlEguiWindow {
             overlay_physical_bounds,
             #[cfg(target_os = "windows")]
             win_presenter,
+            last_surface_size: (w_nz.get(), h_nz.get()),
             gl_error_logged: false,
+            window,
         })
     }
 
@@ -407,15 +430,32 @@ impl GlEguiWindow {
     }
 
     pub fn handle_resize(&mut self, width: u32, height: u32) {
-        if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
-            self.make_current();
-            self.gl_surface.resize(&self.gl_context, w, h);
-        }
+        self.resize_surface_inner(width, height, true);
     }
 
     pub fn sync_surface_size(&mut self) {
         let size = self.window.inner_size();
-        self.handle_resize(size.width, size.height);
+        self.resize_surface_inner(size.width, size.height, true);
+    }
+
+    /// Resize the GL surface when the GL context is already current on this thread.
+    pub fn sync_surface_size_current(&mut self) {
+        let size = self.window.inner_size();
+        self.resize_surface_inner(size.width, size.height, false);
+    }
+
+    fn resize_surface_inner(&mut self, width: u32, height: u32, ensure_current: bool) {
+        if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
+            let next = (w.get(), h.get());
+            if next == self.last_surface_size {
+                return;
+            }
+            self.last_surface_size = next;
+            if ensure_current {
+                self.make_current();
+            }
+            self.gl_surface.resize(&self.gl_context, w, h);
+        }
     }
 
     pub fn enforce_overlay_bounds(&mut self) {
@@ -585,6 +625,7 @@ impl Drop for GlEguiWindow {
             presenter.destroy(&self.gl);
         }
         self.egui_painter.destroy();
+        let _ = self.gl_context.make_not_current_in_place();
     }
 }
 

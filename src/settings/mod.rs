@@ -109,6 +109,15 @@ fn sanitize_path_for_line(path: &std::path::Path) -> String {
 }
 
 impl AppSettings {
+    pub fn hotkey_mut(&mut self, slot: HotkeySlot) -> &mut HotkeySpec {
+        match slot {
+            HotkeySlot::Fullscreen => &mut self.hk_fullscreen,
+            HotkeySlot::Area => &mut self.hk_area,
+            HotkeySlot::Window => &mut self.hk_window,
+            HotkeySlot::LiveDraw => &mut self.hk_live_draw,
+        }
+    }
+
     pub fn hotkey_conflict(&self, slot: HotkeySlot, spec: HotkeySpec) -> Option<HotkeySlot> {
         let pairs = [
             (HotkeySlot::Fullscreen, self.hk_fullscreen),
@@ -532,10 +541,6 @@ mod tests {
         assert_eq!(
             HotkeyCode::from_winit(winit::keyboard::KeyCode::PrintScreen),
             Some(HotkeyCode::PrintScreen)
-        );
-        assert_eq!(
-            HotkeyCode::from_egui_key(egui::Key::F12),
-            Some(HotkeyCode::F12)
         );
     }
 

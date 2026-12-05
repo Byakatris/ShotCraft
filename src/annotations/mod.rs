@@ -14,7 +14,9 @@ use image::Rgba;
 use crate::settings::TextFont;
 
 pub use paint::{draw_egui_arrow, paint_annotations};
-pub use raster::{bake_blur_patch, bake_text_blur_patch, render_export};
+#[cfg(test)]
+pub use raster::bake_text_blur_patch;
+pub use raster::{bake_blur_patch, render_export};
 
 pub const ROBOTO_FONT_BYTES: &[u8] = include_bytes!("../../assets/Roboto-Medium.ttf");
 
@@ -505,14 +507,15 @@ impl Annotation {
                 }
             }
             Self::Rect { rect, .. } | Self::Ellipse { rect, .. } | Self::Blur { rect, .. } => {
-                let anchor = match handle_idx {
-                    0 => rect.right_bottom(),
-                    1 => rect.left_bottom(),
-                    2 => rect.left_top(),
-                    3 => rect.right_top(),
+                let (anchor, min_x, max_x, min_y, max_y) = match handle_idx {
+                    0 => (rect.right_bottom(), f32::NEG_INFINITY, rect.right() - 6.0, f32::NEG_INFINITY, rect.bottom() - 6.0),
+                    1 => (rect.left_bottom(), rect.left() + 6.0, f32::INFINITY, f32::NEG_INFINITY, rect.bottom() - 6.0),
+                    2 => (rect.left_top(), rect.left() + 6.0, f32::INFINITY, rect.top() + 6.0, f32::INFINITY),
+                    3 => (rect.right_top(), f32::NEG_INFINITY, rect.right() - 6.0, rect.top() + 6.0, f32::INFINITY),
                     _ => return,
                 };
-                let r = Rect::from_two_pos(anchor, new_pos);
+                let clamped = Pos2::new(new_pos.x.clamp(min_x, max_x), new_pos.y.clamp(min_y, max_y));
+                let r = Rect::from_two_pos(anchor, clamped);
                 if r.width() >= 6.0 && r.height() >= 6.0 {
                     *rect = r;
                 }
@@ -544,28 +547,30 @@ impl Annotation {
                     text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size)
                         .box_rect
                         .expand(4.0);
-                let corner = |r: Rect, idx: usize| -> Option<Pos2> {
-                    match idx {
-                        0 => Some(r.right_bottom()),
-                        1 => Some(r.left_bottom()),
-                        2 => Some(r.left_top()),
-                        3 => Some(r.right_top()),
-                        _ => None,
-                    }
+                let (anchor, min_x, max_x, min_y, max_y) = match handle_idx {
+                    0 => (old_box.right_bottom(), f32::NEG_INFINITY, old_box.right() - 44.0, f32::NEG_INFINITY, old_box.bottom() - (*size * 1.25 + 8.0)),
+                    1 => (old_box.left_bottom(), old_box.left() + 44.0, f32::INFINITY, f32::NEG_INFINITY, old_box.bottom() - (*size * 1.25 + 8.0)),
+                    2 => (old_box.left_top(), old_box.left() + 44.0, f32::INFINITY, old_box.top() + (*size * 1.25 + 8.0), f32::INFINITY),
+                    3 => (old_box.right_top(), f32::NEG_INFINITY, old_box.right() - 44.0, old_box.top() + (*size * 1.25 + 8.0), f32::INFINITY),
+                    _ => return,
                 };
-                let Some(anchor) = corner(old_box, handle_idx) else {
-                    return;
-                };
-                let new_w = ((new_pos.x - anchor.x).abs() - 8.0).max(36.0);
-                let new_h = ((new_pos.y - anchor.y).abs() - 8.0).max(*size * 1.25);
+                let clamped_x = new_pos.x.clamp(min_x, max_x);
+                let clamped_y = new_pos.y.clamp(min_y, max_y);
+                let new_w = ((clamped_x - anchor.x).abs() - 8.0).max(36.0);
+                let new_h = ((clamped_y - anchor.y).abs() - 8.0).max(*size * 1.25);
                 *box_size = Some(Vec2::new(new_w, new_h));
                 let new_box =
                     text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size)
                         .box_rect
                         .expand(4.0);
-                if let Some(new_anchor) = corner(new_box, handle_idx) {
-                    *pos += anchor - new_anchor;
-                }
+                let new_anchor = match handle_idx {
+                    0 => new_box.right_bottom(),
+                    1 => new_box.left_bottom(),
+                    2 => new_box.left_top(),
+                    3 => new_box.right_top(),
+                    _ => return,
+                };
+                *pos += anchor - new_anchor;
             }
             _ => {}
         }
@@ -597,16 +602,32 @@ impl Annotation {
                 size, thickness, ..
             } => {
                 *thickness = new_t;
-                *size = (13.0 + new_t * 2.2).clamp(16.0, 57.0);
+                *size = text_font_size_for_thickness(new_t);
             }
             Self::Step { radius, .. } => {
-                *radius = (9.5 + new_t * 0.95).clamp(11.0, 28.5);
+                *radius = step_radius_for_thickness(new_t);
             }
             Self::Blur { radius, .. } => {
-                *radius = (2.5 + new_t * 0.55).clamp(3.0, 14.0);
+                *radius = blur_radius_for_thickness(new_t);
             }
         }
     }
+}
+
+pub fn text_font_size_for_thickness(thickness: f32) -> f32 {
+    (13.0 + thickness * 2.2).clamp(16.0, 57.0)
+}
+
+pub fn step_radius_for_thickness(thickness: f32) -> f32 {
+    (9.5 + thickness * 0.95).clamp(11.0, 28.5)
+}
+
+pub fn blur_radius_for_thickness(thickness: f32) -> f32 {
+    (2.5 + thickness * 0.55).clamp(3.0, 14.0)
+}
+
+pub fn text_blur_radius_for_thickness(thickness: f32) -> f32 {
+    (thickness * 1.1 + 10.0).clamp(12.0, 28.0)
 }
 
 /// 2-pass Chaikin corner-cutting to turn mouse polyline points into smooth curves.
@@ -665,6 +686,26 @@ pub(super) fn measure_line_width(line: &str, size: f32, tf: TextFont) -> f32 {
     line.chars().count() as f32 * size * 0.72
 }
 
+fn push_wrapped_chunk(
+    s: &str,
+    size: f32,
+    tf: TextFont,
+    limit: f32,
+    out_lines: &mut Vec<String>,
+) -> String {
+    let mut chunk = String::new();
+    for ch in s.chars() {
+        let prev_len = chunk.len();
+        chunk.push(ch);
+        if prev_len > 0 && measure_line_width(&chunk, size, tf) > limit {
+            chunk.truncate(prev_len);
+            out_lines.push(std::mem::take(&mut chunk));
+            chunk.push(ch);
+        }
+    }
+    chunk
+}
+
 pub fn wrap_text_lines(
     text: &str,
     size: f32,
@@ -692,38 +733,21 @@ pub fn wrap_text_lines(
         }
         let mut cur = String::new();
         for word in raw_line.split_inclusive(' ') {
-            let candidate = format!("{cur}{word}");
-            if cur.is_empty() || measure_line_width(candidate.trim_end(), size, tf) <= limit {
-                if measure_line_width(word.trim_end(), size, tf) > limit && cur.is_empty() {
-                    let mut chunk = String::new();
-                    for ch in word.chars() {
-                        let next = format!("{chunk}{ch}");
-                        if !chunk.is_empty() && measure_line_width(&next, size, tf) > limit {
-                            out_lines.push(chunk);
-                            chunk = ch.to_string();
-                        } else {
-                            chunk = next;
-                        }
-                    }
-                    cur = chunk;
-                } else {
-                    cur = candidate;
+            let prev_len = cur.len();
+            cur.push_str(word);
+            if prev_len == 0 || measure_line_width(cur.trim_end(), size, tf) <= limit {
+                if prev_len == 0 && measure_line_width(word.trim_end(), size, tf) > limit {
+                    cur.clear();
+                    cur = push_wrapped_chunk(word, size, tf, limit, &mut out_lines);
                 }
             } else {
+                cur.truncate(prev_len);
                 out_lines.push(cur.trim_end().to_string());
-                cur = word.to_string();
-                if measure_line_width(cur.trim_end(), size, tf) > limit {
-                    let mut chunk = String::new();
-                    for ch in cur.chars() {
-                        let next = format!("{chunk}{ch}");
-                        if !chunk.is_empty() && measure_line_width(&next, size, tf) > limit {
-                            out_lines.push(chunk);
-                            chunk = ch.to_string();
-                        } else {
-                            chunk = next;
-                        }
-                    }
-                    cur = chunk;
+                cur.clear();
+                if measure_line_width(word.trim_end(), size, tf) > limit {
+                    cur = push_wrapped_chunk(word, size, tf, limit, &mut out_lines);
+                } else {
+                    cur.push_str(word);
                 }
             }
         }
@@ -763,11 +787,15 @@ pub fn text_box_and_content_rects(
     let final_h = box_size.map_or(measured_sz.y, |s| s.y.max(measured_sz.y));
     let box_r = placement.box_rect(pos, final_w, final_h);
 
-    let content_w = lines
-        .iter()
-        .map(|l| measure_line_width(l, size, tf))
-        .fold(0.0_f32, f32::max)
-        .max(20.0);
+    let content_w = if box_size.is_some() {
+        lines
+            .iter()
+            .map(|l| measure_line_width(l, size, tf))
+            .fold(0.0_f32, f32::max)
+            .max(20.0)
+    } else {
+        measured_sz.x.max(20.0)
+    };
     let content_h = measured_sz.y.max(size * 1.25);
     let left = box_r.left() + (box_r.width() - content_w).max(0.0) * placement.h_align_frac();
     let top = box_r.top() + (box_r.height() - content_h).max(0.0) * placement.v_align_frac();
@@ -923,8 +951,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 pub(super) fn contrasting_fg(c: Color32) -> Color32 {
-    let lum = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
-    if lum > 55.0 {
+    if crate::material::luminance(c) > 55.0 {
         Color32::BLACK
     } else {
         Color32::WHITE

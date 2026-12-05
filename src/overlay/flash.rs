@@ -9,7 +9,7 @@ use winit::window::{WindowAttributes, WindowId, WindowLevel};
 
 use crate::capture::CapturedScreen;
 use crate::material::draw_rounded_texture_uv;
-use crate::render::{GlEguiWindow, WindowChrome};
+use crate::render::{cached_base_font_definitions, GlEguiWindow, WindowChrome};
 
 const FLASH_DURATION_SECS: f32 = 0.68;
 const MIN_FLASH_FRAME_INTERVAL: Duration = Duration::from_micros(1500);
@@ -66,6 +66,7 @@ pub struct CaptureFlashWindow {
     bg_tex: Option<egui::TextureHandle>,
     logical_size: Vec2,
     accent: Color32,
+    badge: Option<String>,
     started_at: Option<Instant>,
     next_frame_at: Instant,
 }
@@ -76,6 +77,7 @@ impl CaptureFlashWindow {
         screen: CapturedScreen,
         bg_image: Option<RgbaImage>,
         accent: Color32,
+        badge: Option<String>,
     ) -> Result<Self, String> {
         #[allow(unused_mut)]
         let mut win_attrs = WindowAttributes::default()
@@ -121,7 +123,7 @@ impl CaptureFlashWindow {
                 physical_bounds,
             },
             false,
-            |_| {},
+            |ctx| ctx.set_fonts(cached_base_font_definitions()),
         )?;
         let _ = gl_win.window.set_cursor_hittest(false);
 
@@ -150,6 +152,7 @@ impl CaptureFlashWindow {
             bg_tex,
             logical_size: Vec2::new(screen.logical_width.max(1.0), screen.logical_height.max(1.0)),
             accent,
+            badge,
             started_at: None,
             next_frame_at: Instant::now(),
         };
@@ -226,6 +229,41 @@ impl CaptureFlashWindow {
                 Stroke::new(2.8_f32, border_col),
                 egui::StrokeKind::Outside,
             );
+            if let Some(badge_text) = self.badge.as_deref()
+                && frame.alpha > 8
+            {
+                let font = egui::FontId::proportional(13.0);
+                let text_col = Color32::from_rgba_unmultiplied(245, 247, 250, frame.alpha);
+                let galley = painter.layout_no_wrap(badge_text.to_string(), font.clone(), text_col);
+                let pill_w = (galley.size().x + 38.0).max(96.0);
+                let pill_h = 32.0;
+                let pill_center = Pos2::new(local_rect.center().x, local_rect.bottom() - 54.0);
+                let pill_rect = Rect::from_center_size(pill_center, Vec2::new(pill_w, pill_h));
+                let bg_alpha = ((frame.alpha as f32) * 0.88).round().clamp(0.0, 255.0) as u8;
+                painter.rect_filled(
+                    pill_rect,
+                    pill_h * 0.5,
+                    Color32::from_rgba_unmultiplied(18, 22, 30, bg_alpha),
+                );
+                painter.rect_stroke(
+                    pill_rect,
+                    pill_h * 0.5,
+                    Stroke::new(1.0_f32, border_col),
+                    egui::StrokeKind::Inside,
+                );
+                painter.circle_filled(
+                    Pos2::new(pill_rect.left() + 14.0, pill_rect.center().y),
+                    4.0,
+                    border_col,
+                );
+                painter.text(
+                    Pos2::new(pill_rect.left() + 24.0, pill_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    badge_text,
+                    font,
+                    text_col,
+                );
+            }
         });
 
         self.gl_win

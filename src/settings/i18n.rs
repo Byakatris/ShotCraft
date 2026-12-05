@@ -119,7 +119,6 @@ pub struct Strings {
     pub err_capture_failed: &'static str,
     pub menu_check_updates: &'static str,
     pub menu_update_available: &'static str,
-    pub settings_updates: &'static str,
     pub update_check: &'static str,
     pub update_checking: &'static str,
     pub update_up_to_date: &'static str,
@@ -135,6 +134,13 @@ pub struct Strings {
     pub settings_launch_at_startup: &'static str,
     pub hotkey_register_failed: &'static str,
     pub update_downloading_pct: &'static str,
+    pub settings_section_appearance: &'static str,
+    pub settings_section_behavior: &'static str,
+    pub settings_section_export: &'static str,
+    pub settings_jpeg_quality: &'static str,
+    pub flash_copied: &'static str,
+    pub flash_saved: &'static str,
+    pub flash_copied_saved: &'static str,
 }
 
 impl Strings {
@@ -178,7 +184,7 @@ const STRINGS_UK: Strings = Strings {
     hint_window: "Наведіть на вікно та клікніть  •  Esc — скасувати",
     settings_title: "Налаштування ShotCraft",
     settings_lang: "Мова",
-    settings_text_font: "Шрифт (інструмент Текст)",
+    settings_text_font: "Шрифт тексту",
     settings_toolbar_layout: "Панель інструментів",
     layout_horizontal: "Горизонт.",
     layout_vertical: "Вертик.",
@@ -186,8 +192,8 @@ const STRINGS_UK: Strings = Strings {
     settings_accent_color: "Колір акценту",
     settings_shift_angle: "Кут Shift (1–90°)",
     settings_angle_hint: "Клікніть щоб ввести (1–90) або потягніть вліво/вправо",
-    settings_folder: "Тека збереження скріншотів",
-    settings_choose: "Обрати теку...",
+    settings_folder: "Тека збереження",
+    settings_choose: "Обрати...",
     settings_desktop: "Робочий стіл",
     settings_hotkeys: "Гарячі клавіші",
     hk_full: "Весь екран",
@@ -220,7 +226,6 @@ const STRINGS_UK: Strings = Strings {
     err_capture_failed: "Помилка захоплення екрана",
     menu_check_updates: "Перевірити оновлення...",
     menu_update_available: "Встановити оновлення",
-    settings_updates: "Оновлення",
     update_check: "Перевірити",
     update_checking: "Перевірка...",
     update_up_to_date: "Актуальна версія",
@@ -233,9 +238,16 @@ const STRINGS_UK: Strings = Strings {
     settings_open_log: "Лог",
     wayland_hotkeys_note: "Wayland: користуйтесь меню в треї, якщо гарячі клавіші заблоковані",
     settings_export_format: "Формат експорту",
-    settings_launch_at_startup: "Запускати разом із системою",
+    settings_launch_at_startup: "Автозапуск",
     hotkey_register_failed: "Клавіша зайнята іншою програмою",
     update_downloading_pct: "Завантаження",
+    settings_section_appearance: "Інтерфейс і вигляд",
+    settings_section_behavior: "Поведінка",
+    settings_section_export: "Експорт",
+    settings_jpeg_quality: "Якість JPEG",
+    flash_copied: "Скопійовано",
+    flash_saved: "Збережено",
+    flash_copied_saved: "Скопійовано і збережено",
 };
 
 const STRINGS_ES: Strings = Strings {
@@ -292,7 +304,6 @@ const STRINGS_ES: Strings = Strings {
     err_capture_failed: "Error al capturar la pantalla",
     menu_check_updates: "Buscar actualizaciones...",
     menu_update_available: "Instalar actualización",
-    settings_updates: "Actualizaciones",
     update_check: "Buscar",
     update_checking: "Buscando...",
     update_up_to_date: "Actualizado",
@@ -308,6 +319,13 @@ const STRINGS_ES: Strings = Strings {
     settings_launch_at_startup: "Iniciar al encender el equipo",
     hotkey_register_failed: "Atajo en uso por otra aplicación",
     update_downloading_pct: "Descargando",
+    settings_section_appearance: "Apariencia e interfaz",
+    settings_section_behavior: "Comportamiento",
+    settings_section_export: "Exportación",
+    settings_jpeg_quality: "Calidad JPEG",
+    flash_copied: "Copiado",
+    flash_saved: "Guardado",
+    flash_copied_saved: "Copiado y guardado",
 };
 
 const STRINGS_FR: Strings = Strings {
@@ -364,7 +382,6 @@ const STRINGS_FR: Strings = Strings {
     err_capture_failed: "Échec de la capture",
     menu_check_updates: "Vérifier les mises à jour...",
     menu_update_available: "Installer la mise à jour",
-    settings_updates: "Mises à jour",
     update_check: "Vérifier",
     update_checking: "Recherche...",
     update_up_to_date: "À jour",
@@ -380,6 +397,13 @@ const STRINGS_FR: Strings = Strings {
     settings_launch_at_startup: "Lancer au démarrage",
     hotkey_register_failed: "Raccourci déjà utilisé",
     update_downloading_pct: "Téléchargement",
+    settings_section_appearance: "Apparence et interface",
+    settings_section_behavior: "Comportement",
+    settings_section_export: "Exportation",
+    settings_jpeg_quality: "Qualité JPEG",
+    flash_copied: "Copié",
+    flash_saved: "Enregistré",
+    flash_copied_saved: "Copié et enregistré",
 };
 
 const STRINGS_DE: Strings = Strings {
@@ -436,7 +460,6 @@ const STRINGS_DE: Strings = Strings {
     err_capture_failed: "Bildschirmaufnahme fehlgeschlagen",
     menu_check_updates: "Nach Updates suchen...",
     menu_update_available: "Update installieren",
-    settings_updates: "Updates",
     update_check: "Prüfen",
     update_checking: "Prüfe...",
     update_up_to_date: "Aktuell",
@@ -452,6 +475,13 @@ const STRINGS_DE: Strings = Strings {
     settings_launch_at_startup: "Beim Systemstart öffnen",
     hotkey_register_failed: "Tastenkürzel bereits belegt",
     update_downloading_pct: "Herunterladen",
+    settings_section_appearance: "Design & Oberfläche",
+    settings_section_behavior: "Verhalten",
+    settings_section_export: "Export",
+    settings_jpeg_quality: "JPEG-Qualität",
+    flash_copied: "Kopiert",
+    flash_saved: "Gespeichert",
+    flash_copied_saved: "Kopiert & gespeichert",
 };
 
 const STRINGS_PL: Strings = Strings {
@@ -508,7 +538,6 @@ const STRINGS_PL: Strings = Strings {
     err_capture_failed: "Błąd przechwytywania ekranu",
     menu_check_updates: "Sprawdź aktualizacje...",
     menu_update_available: "Zainstaluj aktualizację",
-    settings_updates: "Aktualizacje",
     update_check: "Sprawdź",
     update_checking: "Sprawdzanie...",
     update_up_to_date: "Aktualna wersja",
@@ -524,6 +553,13 @@ const STRINGS_PL: Strings = Strings {
     settings_launch_at_startup: "Uruchamiaj przy starcie",
     hotkey_register_failed: "Skrót zajęty przez inną aplikację",
     update_downloading_pct: "Pobieranie",
+    settings_section_appearance: "Wygląd i interfejs",
+    settings_section_behavior: "Zachowanie",
+    settings_section_export: "Eksport",
+    settings_jpeg_quality: "Jakość JPEG",
+    flash_copied: "Skopiowano",
+    flash_saved: "Zapisano",
+    flash_copied_saved: "Skopiowano i zapisano",
 };
 
 const STRINGS_IT: Strings = Strings {
@@ -580,7 +616,6 @@ const STRINGS_IT: Strings = Strings {
     err_capture_failed: "Cattura schermo non riuscita",
     menu_check_updates: "Verifica aggiornamenti...",
     menu_update_available: "Installa aggiornamento",
-    settings_updates: "Aggiornamenti",
     update_check: "Verifica",
     update_checking: "Verifica...",
     update_up_to_date: "Aggiornato",
@@ -596,6 +631,13 @@ const STRINGS_IT: Strings = Strings {
     settings_launch_at_startup: "Avvia all'accesso",
     hotkey_register_failed: "Scorciatoia già occupata",
     update_downloading_pct: "Download",
+    settings_section_appearance: "Aspetto e interfaccia",
+    settings_section_behavior: "Comportamento",
+    settings_section_export: "Esportazione",
+    settings_jpeg_quality: "Qualità JPEG",
+    flash_copied: "Copiato",
+    flash_saved: "Salvato",
+    flash_copied_saved: "Copiato e salvato",
 };
 
 const STRINGS_PT: Strings = Strings {
@@ -652,7 +694,6 @@ const STRINGS_PT: Strings = Strings {
     err_capture_failed: "Falha ao capturar a tela",
     menu_check_updates: "Verificar atualizações...",
     menu_update_available: "Instalar atualização",
-    settings_updates: "Atualizações",
     update_check: "Verificar",
     update_checking: "Verificando...",
     update_up_to_date: "Atualizado",
@@ -668,6 +709,13 @@ const STRINGS_PT: Strings = Strings {
     settings_launch_at_startup: "Iniciar com o sistema",
     hotkey_register_failed: "Atalho em uso por outro app",
     update_downloading_pct: "Baixando",
+    settings_section_appearance: "Aparência e interface",
+    settings_section_behavior: "Comportamento",
+    settings_section_export: "Exportação",
+    settings_jpeg_quality: "Qualidade JPEG",
+    flash_copied: "Copiado",
+    flash_saved: "Salvo",
+    flash_copied_saved: "Copiado e salvo",
 };
 
 const STRINGS_TR: Strings = Strings {
@@ -724,7 +772,6 @@ const STRINGS_TR: Strings = Strings {
     err_capture_failed: "Ekran yakalama başarısız",
     menu_check_updates: "Güncellemeleri Denetle...",
     menu_update_available: "Güncellemeyi Yükle",
-    settings_updates: "Güncellemeler",
     update_check: "Denetle",
     update_checking: "Denetleniyor...",
     update_up_to_date: "Güncel",
@@ -740,6 +787,13 @@ const STRINGS_TR: Strings = Strings {
     settings_launch_at_startup: "Sistem açılışında başlat",
     hotkey_register_failed: "Kısayol başka bir uygulama tarafından kullanılıyor",
     update_downloading_pct: "İndiriliyor",
+    settings_section_appearance: "Görünüm ve arayüz",
+    settings_section_behavior: "Davranış",
+    settings_section_export: "Dışa aktarma",
+    settings_jpeg_quality: "JPEG kalitesi",
+    flash_copied: "Kopyalandı",
+    flash_saved: "Kaydedildi",
+    flash_copied_saved: "Kopyalandı ve kaydedildi",
 };
 
 const STRINGS_NL: Strings = Strings {
@@ -796,7 +850,6 @@ const STRINGS_NL: Strings = Strings {
     err_capture_failed: "Scherm vastleggen mislukt",
     menu_check_updates: "Controleren op updates...",
     menu_update_available: "Update installeren",
-    settings_updates: "Updates",
     update_check: "Controleren",
     update_checking: "Controleren...",
     update_up_to_date: "Up-to-date",
@@ -812,6 +865,13 @@ const STRINGS_NL: Strings = Strings {
     settings_launch_at_startup: "Starten bij opstarten",
     hotkey_register_failed: "Sneltoets bezet door andere app",
     update_downloading_pct: "Downloaden",
+    settings_section_appearance: "Weergave & interface",
+    settings_section_behavior: "Gedrag",
+    settings_section_export: "Exporteren",
+    settings_jpeg_quality: "JPEG-kwaliteit",
+    flash_copied: "Gekopieerd",
+    flash_saved: "Opgeslagen",
+    flash_copied_saved: "Gekopieerd en opgeslagen",
 };
 
 const STRINGS_EN: Strings = Strings {
@@ -868,7 +928,6 @@ const STRINGS_EN: Strings = Strings {
     err_capture_failed: "Screen capture failed",
     menu_check_updates: "Check for Updates...",
     menu_update_available: "Install Update",
-    settings_updates: "Updates",
     update_check: "Check",
     update_checking: "Checking...",
     update_up_to_date: "Up to date",
@@ -884,4 +943,11 @@ const STRINGS_EN: Strings = Strings {
     settings_launch_at_startup: "Launch at startup",
     hotkey_register_failed: "Hotkey already in use",
     update_downloading_pct: "Downloading",
+    settings_section_appearance: "Appearance & Interface",
+    settings_section_behavior: "Behavior",
+    settings_section_export: "Export",
+    settings_jpeg_quality: "JPEG quality",
+    flash_copied: "Copied",
+    flash_saved: "Saved",
+    flash_copied_saved: "Copied & Saved",
 };

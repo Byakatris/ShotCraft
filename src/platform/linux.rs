@@ -1,39 +1,10 @@
-use std::fs::{self, File, OpenOptions};
-use std::os::unix::io::AsRawFd;
+use std::fs;
 use std::path::PathBuf;
 
 use image::RgbaImage;
 use raw_window_handle::RawWindowHandle;
 
 use crate::capture::{CapturedScreen, WindowCandidate};
-
-pub(super) struct SingleInstanceInner {
-    _file: File,
-}
-
-impl SingleInstanceInner {
-    pub(super) fn acquire(name: &str) -> Option<Self> {
-        const LOCK_EX: i32 = 2;
-        const LOCK_NB: i32 = 4;
-        // SAFETY: Standard BSD/POSIX `flock` C FFI import taking a valid open file descriptor and lock mode flags.
-        unsafe extern "C" {
-            fn flock(fd: i32, operation: i32) -> i32;
-        }
-        let lock_path = std::env::temp_dir().join(format!("{name}.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .ok()?;
-        // SAFETY: `file` is a valid open `File` descriptor; `LOCK_EX | LOCK_NB` performs non-blocking exclusive advisory locking.
-        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-        if rc != 0 {
-            return None;
-        }
-        Some(Self { _file: file })
-    }
-}
 
 fn desktop_autostart_path() -> Option<PathBuf> {
     dirs::config_dir().map(|c| c.join("autostart").join("shotcraft.desktop"))
@@ -53,9 +24,12 @@ pub(super) fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        let escaped_exec = exe
+            .to_string_lossy()
+            .replace('"', "\\\"")
+            .replace('%', "%%");
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=ShotCraft\nExec={}\nX-GNOME-Autostart-enabled=true\n",
-            exe.display()
+            "[Desktop Entry]\nType=Application\nName=ShotCraft\nExec=\"{escaped_exec}\"\nX-GNOME-Autostart-enabled=true\n"
         );
         fs::write(&path, content).map_err(|e| e.to_string())
     } else {
@@ -65,7 +39,7 @@ pub(super) fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
 }
 
 pub(super) fn cursor_position() -> Option<(i32, i32)> {
-    if std::env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland") {
+    if super::is_wayland_session() {
         return None;
     }
     use gtk::gdk::prelude::{DeviceExt, SeatExt};
@@ -100,22 +74,19 @@ pub(super) fn configure_overlay_window(
 ) {
 }
 
-#[allow(dead_code)]
-pub(super) fn apply_overlay_pos(
+pub(super) fn hide_window_immediately(_raw_handle: RawWindowHandle) {}
+
+pub(super) fn configure_settings_window(_raw_handle: RawWindowHandle, _titlebar_rgb: (u8, u8, u8)) {}
+
+pub(super) fn resize_window_anchored_top(
     _raw_handle: RawWindowHandle,
-    _x: i32,
-    _y: i32,
-    _w: u32,
-    _h: u32,
-) {
+    _logical_w: f64,
+    _logical_h: f64,
+) -> bool {
+    false
 }
 
 pub(super) fn set_window_foreground(_raw_handle: RawWindowHandle) {}
-
-#[allow(dead_code)]
-pub(super) fn ensure_layered_style(_raw_handle: RawWindowHandle) {}
-
-pub(super) fn configure_transparent_gl_context() {}
 
 pub(super) fn list_platform_windows(_screen: &CapturedScreen) -> Option<Vec<WindowCandidate>> {
     None

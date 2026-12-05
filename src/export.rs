@@ -13,7 +13,7 @@ use chrono::{DateTime, Local};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPEncoder;
-use image::{DynamicImage, ImageEncoder, RgbaImage};
+use image::{ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use crate::{diagnostics, platform};
@@ -32,8 +32,6 @@ pub enum ExportFormat {
 }
 
 impl ExportFormat {
-    pub const ALL: [Self; 3] = [Self::Png, Self::Jpeg, Self::Webp];
-
     pub fn extension(self) -> &'static str {
         match self {
             Self::Png => "png",
@@ -82,29 +80,6 @@ pub fn format_filename_stem(template: &str, now: DateTime<Local>) -> String {
     } else {
         trimmed.to_string()
     }
-}
-
-/// Atomically create a unique PNG file (`<stem>.png`, `<stem>_1.png`, ...) in `dir`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn reserve_unique_screenshot_file(dir: &Path, stem: &str) -> Result<(PathBuf, File), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("Failed to create folder {}: {e}", dir.display()))?;
-
-    for idx in 0..10_000u32 {
-        let filename = if idx == 0 {
-            format!("{stem}.png")
-        } else {
-            format!("{stem}_{idx}.png")
-        };
-        let path = dir.join(filename);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Failed to create {}: {e}", path.display())),
-        }
-    }
-
-    Err("Could not allocate a unique screenshot filename".to_string())
 }
 
 fn reserve_staged_screenshot_paths(
@@ -177,13 +152,16 @@ pub fn encode_image(
                 .map_err(|e| format!("Failed to encode PNG: {e}"))?;
         }
         ExportFormat::Jpeg => {
-            let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+            let mut rgb = Vec::with_capacity((img.width() as usize) * (img.height() as usize) * 3);
+            for px in img.pixels() {
+                rgb.extend_from_slice(&px.0[..3]);
+            }
             let encoder = JpegEncoder::new_with_quality(&mut writer, jpeg_quality.clamp(50, 100));
             encoder
                 .write_image(
-                    rgb.as_raw(),
-                    rgb.width(),
-                    rgb.height(),
+                    &rgb,
+                    img.width(),
+                    img.height(),
                     image::ExtendedColorType::Rgb8,
                 )
                 .map_err(|e| format!("Failed to encode JPEG: {e}"))?;
@@ -284,25 +262,6 @@ pub fn copy_to_clipboard(img: &RgbaImage) -> Result<(), String> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-
-    #[test]
-    fn unique_filename_never_overwrites() {
-        let dir = std::env::temp_dir().join(format!("shotcraft_exp_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let (p0, f0) = reserve_unique_screenshot_file(&dir, "ShotCraft_2026").unwrap();
-        drop(f0);
-        let (p1, f1) = reserve_unique_screenshot_file(&dir, "ShotCraft_2026").unwrap();
-        drop(f1);
-        let (p2, f2) = reserve_unique_screenshot_file(&dir, "ShotCraft_2026").unwrap();
-        drop(f2);
-
-        assert!(p0.ends_with("ShotCraft_2026.png"));
-        assert!(p1.ends_with("ShotCraft_2026_1.png"));
-        assert!(p2.ends_with("ShotCraft_2026_2.png"));
-        assert_ne!(p0, p1);
-        assert_ne!(p1, p2);
-        let _ = fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn filename_template_expands_tokens_and_sanitizes_unsafe_chars() {

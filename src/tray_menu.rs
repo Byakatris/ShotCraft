@@ -8,9 +8,11 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{WindowAttributes, WindowId, WindowLevel};
 
 use crate::icons;
-use crate::material::{draw_m3_panel, lerp_color, spring_animate, spring_init_if_missing, ThemeColors};
+use crate::material::{
+    draw_m3_panel, lerp_color, spring_animate, spring_init_if_missing, with_alpha, ThemeColors,
+};
 use crate::platform::monitor_work_area_and_scale;
-use crate::render::{cached_base_font_definitions, GlEguiWindow, WindowChrome};
+use crate::render::{configure_egui_dark_fonts, GlEguiWindow, WindowChrome};
 use crate::settings::{AppSettings, Language, Strings};
 use crate::tray::format_update_menu_label;
 
@@ -80,15 +82,7 @@ pub(crate) fn compute_tray_menu_origin(
     (x, y)
 }
 
-fn configure_menu_fonts(ctx: &egui::Context) {
-    ctx.set_fonts(cached_base_font_definitions());
-
-    let mut style = (*ctx.style()).clone();
-    style.visuals.dark_mode = true;
-    ctx.set_style(style);
-}
-
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub struct TrayMenuWindow {
     gl_win: GlEguiWindow,
     excluded_from_capture: bool,
@@ -100,10 +94,9 @@ pub struct TrayMenuWindow {
     opened_at: Instant,
     has_received_focus: bool,
     selected_idx: Option<usize>,
-    logical_size: Vec2,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl TrayMenuWindow {
     pub fn open(
         event_loop: &ActiveEventLoop,
@@ -142,7 +135,7 @@ impl TrayMenuWindow {
                 physical_bounds: Some((ox, oy, phys_w, phys_h)),
             },
             false,
-            configure_menu_fonts,
+            configure_egui_dark_fonts,
         )?;
 
         let excluded_from_capture = gl_win.exclude_from_capture();
@@ -164,12 +157,10 @@ impl TrayMenuWindow {
             opened_at: Instant::now(),
             has_received_focus: false,
             selected_idx: None,
-            logical_size: Vec2::new(WIN_LOGICAL_W, WIN_LOGICAL_H),
         };
 
         let _ = menu.draw_frame();
         menu.gl_win.show_overlay();
-        menu.sync_logical_size();
         menu.gl_win.set_foreground();
         menu.gl_win.window.request_redraw();
 
@@ -184,14 +175,6 @@ impl TrayMenuWindow {
         self.excluded_from_capture
     }
 
-    fn sync_logical_size(&mut self) {
-        let size = self.gl_win.window.inner_size();
-        if size.width > 0 && size.height > 0 {
-            let sf = (self.gl_win.window.scale_factor() as f32).max(1.0);
-            self.logical_size = Vec2::new(size.width as f32 / sf, size.height as f32 / sf);
-        }
-    }
-
     pub fn handle_window_event(&mut self, event: &WindowEvent) -> TrayMenuOutcome {
         match event {
             WindowEvent::CloseRequested => return TrayMenuOutcome::Close,
@@ -203,9 +186,6 @@ impl TrayMenuWindow {
                 {
                     return TrayMenuOutcome::Close;
                 }
-            }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                self.sync_logical_size();
             }
             WindowEvent::KeyboardInput { event: key_ev, .. }
                 if key_ev.state == ElementState::Pressed =>
@@ -407,28 +387,13 @@ impl TrayMenuWindow {
                                     (48.0 * hover_t).round() as u8,
                                 )
                             } else {
-                                Color32::from_rgba_unmultiplied(
-                                    theme.accent.r(),
-                                    theme.accent.g(),
-                                    theme.accent.b(),
-                                    (36.0 * hover_t).round() as u8,
-                                )
+                                with_alpha(theme.accent, (36.0 * hover_t).round() as u8)
                             };
                             ui.painter().rect_filled(row_rect, 8.0, pill_col);
                             let stroke_col = if is_quit {
-                                Color32::from_rgba_unmultiplied(
-                                    248,
-                                    113,
-                                    113,
-                                    (120.0 * hover_t).round() as u8,
-                                )
+                                with_alpha(danger_col, (120.0 * hover_t).round() as u8)
                             } else {
-                                Color32::from_rgba_unmultiplied(
-                                    theme.accent.r(),
-                                    theme.accent.g(),
-                                    theme.accent.b(),
-                                    (110.0 * hover_t).round() as u8,
-                                )
+                                with_alpha(theme.accent, (110.0 * hover_t).round() as u8)
                             };
                             ui.painter().rect_stroke(
                                 row_rect,
@@ -472,12 +437,7 @@ impl TrayMenuWindow {
                         }
 
                         if !shortcut.is_empty() {
-                            let muted = Color32::from_rgba_unmultiplied(
-                                theme.on_surface.r(),
-                                theme.on_surface.g(),
-                                theme.on_surface.b(),
-                                150,
-                            );
+                            let muted = with_alpha(theme.on_surface, 150);
                             let sc_col = lerp_color(muted, theme.accent, hover_t);
                             ui.painter().text(
                                 Pos2::new(row_rect.right() - 10.0, row_rect.center().y),

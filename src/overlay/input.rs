@@ -7,6 +7,44 @@ use crate::annotations::{text_box_and_content_rects, Annotation, TextPlacement, 
 use super::{DragAction, Mode, OverlayShared, PendingText, ResizeHandle};
 
 #[allow(clippy::too_many_arguments)]
+fn place_step_annotation(shared: &mut OverlayShared, pos: Pos2) {
+    let prev_step = shared.tools.step_counter;
+    let ann = Annotation::Step {
+        pos,
+        number: prev_step,
+        color: shared.tools.active_color,
+        radius: shared.step_radius(),
+    };
+    shared.annotations.push(ann.clone());
+    shared.tools.step_counter = prev_step + 1;
+    shared.push_undo_cmd(AnnotationCommand::Push {
+        ann,
+        prev_step,
+        next_step: shared.tools.step_counter,
+    });
+    shared.input.last_edited_idx = Some(shared.annotations.len() - 1);
+    shared.input.selected_annotation = None;
+}
+
+fn hit_selected_control_point(
+    shared: &OverlayShared,
+    pos: Pos2,
+    mon_scale: f32,
+    blur_only: bool,
+) -> Option<(usize, usize)> {
+    let idx = shared.input.selected_annotation?;
+    let ann = shared.annotations.get(idx)?;
+    if blur_only && !matches!(ann, Annotation::Blur { .. }) {
+        return None;
+    }
+    ann.control_points()
+        .into_iter()
+        .enumerate()
+        .find(|(_, cp)| cp.distance(pos) <= 12.0 * mon_scale)
+        .map(|(h, _)| (idx, h))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_canvas_pointer(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
@@ -126,28 +164,14 @@ pub(super) fn handle_canvas_pointer(
         && resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos().map(to_global)
     {
-        let prev_step = shared.tools.step_counter;
-        let ann = Annotation::Step {
-            pos,
-            number: prev_step,
-            color: shared.tools.active_color,
-            radius: shared.step_radius(),
-        };
-        shared.annotations.push(ann.clone());
-        shared.tools.step_counter = prev_step + 1;
-        shared.push_undo_cmd(AnnotationCommand::Push {
-            ann,
-            prev_step,
-            next_step: shared.tools.step_counter,
-        });
-        shared.input.last_edited_idx = Some(shared.annotations.len() - 1);
-        shared.input.selected_annotation = None;
+        place_step_annotation(shared, pos);
     }
 
     if shared.tools.active_tool == Tool::Move
         && resp.double_clicked()
         && let Some(pos) = resp.interact_pointer_pos().map(to_global)
     {
+        shared.commit_pending_text();
         if let Some(idx) = shared
             .annotations
             .iter()
@@ -191,16 +215,9 @@ pub(super) fn handle_canvas_pointer(
 
             match shared.tools.active_tool {
                 Tool::Move => {
-                    let hit_ctrl = shared.input.selected_annotation.and_then(|idx| {
-                        shared.annotations.get(idx).and_then(|ann| {
-                            ann.control_points()
-                                .into_iter()
-                                .enumerate()
-                                .find(|(_, cp)| cp.distance(pos) <= 12.0 * mon_scale)
-                                .map(|(h, _)| (idx, h))
-                        })
-                    });
-                    if let Some((idx, handle_idx)) = hit_ctrl {
+                    if let Some((idx, handle_idx)) =
+                        hit_selected_control_point(shared, pos, mon_scale, false)
+                    {
                         shared.input.drag_orig_ann =
                             shared.annotations.get(idx).cloned().map(|a| (idx, a));
                         shared.input.last_edited_idx = Some(idx);
@@ -258,39 +275,13 @@ pub(super) fn handle_canvas_pointer(
                     shared.input.drag_action = Some(DragAction::TextCallout);
                 }
                 Tool::Step => {
-                    let prev_step = shared.tools.step_counter;
-                    let ann = Annotation::Step {
-                        pos,
-                        number: prev_step,
-                        color: shared.tools.active_color,
-                        radius: shared.step_radius(),
-                    };
-                    shared.annotations.push(ann.clone());
-                    shared.tools.step_counter = prev_step + 1;
-                    shared.push_undo_cmd(AnnotationCommand::Push {
-                        ann,
-                        prev_step,
-                        next_step: shared.tools.step_counter,
-                    });
-                    shared.input.last_edited_idx = Some(shared.annotations.len() - 1);
-                    shared.input.selected_annotation = None;
+                    place_step_annotation(shared, pos);
                     shared.input.drag_start = None;
                 }
                 Tool::Blur => {
-                    let hit_ctrl = shared.input.selected_annotation.and_then(|idx| {
-                        shared.annotations.get(idx).and_then(|ann| {
-                            if matches!(ann, Annotation::Blur { .. }) {
-                                ann.control_points()
-                                    .into_iter()
-                                    .enumerate()
-                                    .find(|(_, cp)| cp.distance(pos) <= 12.0 * mon_scale)
-                                    .map(|(h, _)| (idx, h))
-                            } else {
-                                None
-                            }
-                        })
-                    });
-                    if let Some((idx, handle_idx)) = hit_ctrl {
+                    if let Some((idx, handle_idx)) =
+                        hit_selected_control_point(shared, pos, mon_scale, true)
+                    {
                         shared.input.drag_orig_ann =
                             shared.annotations.get(idx).cloned().map(|a| (idx, a));
                         shared.input.last_edited_idx = Some(idx);
@@ -403,33 +394,15 @@ pub(super) fn handle_canvas_pointer(
                 if let Some(start) = shared.input.drag_start {
                     let snap_deg = shared.snap_angle_deg as f32;
                     match shared.tools.active_tool {
-                        Tool::Pen => {
-                            if let Some(Annotation::Pen { points, dashed, .. }) =
-                                &mut shared.input.in_progress
-                            {
-                                *dashed = cmd_held;
-                                if shift_held {
-                                    let anchor_idx = *shared
-                                        .input
-                                        .shift_anchor_idx
-                                        .get_or_insert(points.len().saturating_sub(1));
-                                    if let Some(&anchor) = points.get(anchor_idx) {
-                                        let snapped = snap_angle(anchor, curr, snap_deg);
-                                        points.truncate(anchor_idx + 1);
-                                        points.push(snapped);
-                                    }
-                                } else {
-                                    shared.input.shift_anchor_idx = None;
-                                    if points.last().is_none_or(|p| p.distance(curr) > 3.5) {
-                                        points.push(curr);
-                                    }
+                        Tool::Pen | Tool::Marker => {
+                            let freehand = match &mut shared.input.in_progress {
+                                Some(Annotation::Pen { points, dashed, .. })
+                                | Some(Annotation::Marker { points, dashed, .. }) => {
+                                    Some((points, dashed))
                                 }
-                            }
-                        }
-                        Tool::Marker => {
-                            if let Some(Annotation::Marker { points, dashed, .. }) =
-                                &mut shared.input.in_progress
-                            {
+                                _ => None,
+                            };
+                            if let Some((points, dashed)) = freehand {
                                 *dashed = cmd_held;
                                 if shift_held {
                                     let anchor_idx = *shared
@@ -553,7 +526,7 @@ pub(super) fn handle_canvas_pointer(
             shared.annotations.push(ann);
             shared.input.last_edited_idx = Some(new_idx);
             shared.input.selected_annotation = if is_blur { Some(new_idx) } else { None };
-            if is_blur && shared.live_draw && shared.virtual_screen.image.width() <= 2 {
+            if is_blur && shared.live_draw && !shared.has_live_background() {
                 shared.blur.need_live_blur_capture = true;
             } else {
                 shared.rebake_blurs_from(new_idx);

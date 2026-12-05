@@ -23,8 +23,6 @@ pub enum AnnotationCommand {
     TranslateAll {
         delta: Vec2,
     },
-    #[allow(dead_code)]
-    Batch(Vec<AnnotationCommand>),
 }
 
 impl AnnotationCommand {
@@ -49,11 +47,6 @@ impl AnnotationCommand {
                     ann.translate(*delta);
                 }
             }
-            Self::Batch(cmds) => {
-                for cmd in cmds {
-                    cmd.apply(annotations, step_counter);
-                }
-            }
         }
     }
 
@@ -75,11 +68,6 @@ impl AnnotationCommand {
             Self::TranslateAll { delta } => {
                 for ann in annotations {
                     ann.translate(-*delta);
-                }
-            }
-            Self::Batch(cmds) => {
-                for cmd in cmds.iter().rev() {
-                    cmd.revert(annotations, step_counter);
                 }
             }
         }
@@ -124,11 +112,6 @@ impl UndoHistory {
         cmd.apply(annotations, step_counter);
         self.undo_stack.push(cmd);
         true
-    }
-
-    #[allow(dead_code)]
-    pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
@@ -229,25 +212,6 @@ mod tests {
         assert!(h.redo(&mut anns, &mut step));
         assert!(h.redo(&mut anns, &mut step));
         assert_eq!(anns.len(), 1);
-
-        // Batch undo/redo
-        let batch = AnnotationCommand::Batch(vec![
-            AnnotationCommand::TranslateAll {
-                delta: Vec2::new(5.0, 0.0),
-            },
-            AnnotationCommand::Push {
-                ann: sample_line(80.0),
-                prev_step: step,
-                next_step: step + 1,
-            },
-        ]);
-        batch.apply(&mut anns, &mut step);
-        h.push_cmd(batch);
-        assert_eq!(anns.len(), 2);
-        assert_eq!(step, 3);
-        assert!(h.undo(&mut anns, &mut step));
-        assert_eq!(anns.len(), 1);
-        assert_eq!(step, 2);
     }
 
     #[test]

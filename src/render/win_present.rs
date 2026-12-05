@@ -327,7 +327,7 @@ impl WindowsDCompPresenter {
     fn ensure_size(&mut self, gl: &glow::Context, width: u32, height: u32) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        if self.width == w && self.height == h {
+        if self.width == w && self.height == h && !self.dx_obj_handle.is_invalid() {
             return Ok(());
         }
 
@@ -505,7 +505,7 @@ impl WindowsLayeredPresenter {
         let old_bmp = unsafe { SelectObject(mem_dc, dib_bmp) };
 
         // SAFETY: Current GL context is active; allocating RGBA8 renderbuffer attached to `fbo`.
-        let gl_res = unsafe {
+        let gl_res: Result<(glow::Framebuffer, glow::Renderbuffer), String> = (|| unsafe {
             let fbo = gl.create_framebuffer()?;
             let color_rb = match gl.create_renderbuffer() {
                 Ok(rb) => rb,
@@ -533,7 +533,7 @@ impl WindowsLayeredPresenter {
             } else {
                 Ok((fbo, color_rb))
             }
-        };
+        })();
 
         let (fbo, color_rb) = match gl_res {
             Ok(pair) => pair,
@@ -569,7 +569,7 @@ impl WindowsLayeredPresenter {
     fn ensure_size(&mut self, gl: &glow::Context, width: u32, height: u32) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        if self.width == w && self.height == h {
+        if self.width == w && self.height == h && !self.dx_obj_handle.is_invalid() {
             return Ok(());
         }
         let (new_bmp, new_bits) = create_dib_section(self.mem_dc, w, h)?;

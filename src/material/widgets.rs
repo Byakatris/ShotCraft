@@ -6,6 +6,7 @@ use egui::{Color32, Pos2, Rect, Response, Sense, Stroke, TextureId, Ui, Vec2};
 use super::spring::{morph_radius, spring_animate, spring_reset, spring_scale};
 use super::theme::{
     BG_STOPS, COLOR_STOPS, ThemeColors, lerp_color, lighten, safe_clamp01, sample_stops,
+    with_alpha,
 };
 
 const COLOR_PRESETS: [f32; 10] = [0.00, 0.11, 0.22, 0.34, 0.46, 0.56, 0.70, 0.81, 0.91, 1.00];
@@ -119,13 +120,13 @@ pub fn draw_m3_panel(painter: &egui::Painter, rect: Rect, radius: f32, theme: &T
         offset: [0, 5],
         blur: 18,
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(0, 0, 0, 105),
+        color: Color32::from_black_alpha(105),
     };
     let contact = egui::Shadow {
         offset: [0, 1],
         blur: 6,
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(0, 0, 0, 80),
+        color: Color32::from_black_alpha(80),
     };
     painter.add(ambient.as_shape(rect, cr));
     painter.add(contact.as_shape(rect, cr));
@@ -133,13 +134,13 @@ pub fn draw_m3_panel(painter: &egui::Painter, rect: Rect, radius: f32, theme: &T
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(1.1_f32, theme.outline),
+        Stroke::new(1.1_f32, with_alpha(theme.accent, 145)),
         egui::StrokeKind::Inside,
     );
     painter.rect_stroke(
         rect.shrink(1.0),
         (radius - 1.0).max(0.0),
-        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+        Stroke::new(0.8_f32, Color32::from_white_alpha(18)),
         egui::StrokeKind::Inside,
     );
 }
@@ -225,15 +226,7 @@ pub fn m3_tool_button(
         painter.rect_stroke(
             draw_rect,
             radius,
-            Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(
-                    theme.accent.r(),
-                    theme.accent.g(),
-                    theme.accent.b(),
-                    140,
-                ),
-            ),
+            Stroke::new(1.0_f32, with_alpha(theme.accent, 140)),
             egui::StrokeKind::Inside,
         );
     }
@@ -325,10 +318,8 @@ fn draw_teardrop(
     pts.push(tip - perp);
     pts.push(tip + perp);
 
-    let mut halo_pts = Vec::with_capacity(pts.len());
-    halo_pts.extend_from_slice(&pts);
     painter.add(egui::epaint::PathShape::convex_polygon(
-        halo_pts,
+        pts.clone(),
         halo,
         Stroke::new(2.8_f32, halo),
     ));
@@ -449,22 +440,27 @@ pub fn m3_color_slider_vertical(
     color_slider_impl(ui, height.max(120.0), color_pos, tooltip, theme, true)
 }
 
-fn color_slider_impl(
+fn slider_visual_pos(ctx: &egui::Context, id: egui::Id, value: f32, active: bool) -> f32 {
+    if active {
+        spring_reset(ctx, id, value);
+        value
+    } else {
+        safe_clamp01(spring_animate(ctx, id, value, 0.34, 0.78))
+    }
+}
+
+fn preset_slider_layout(
     ui: &mut Ui,
     extent: f32,
-    color_pos: &mut f32,
-    tooltip: &str,
-    theme: &ThemeColors,
+    track_thick: f32,
     vertical: bool,
-) -> (Color32, bool) {
-    *color_pos = safe_clamp01(*color_pos);
+) -> (Rect, Rect, Rect) {
     let total_size = if vertical {
         Vec2::new(32.0, extent)
     } else {
         Vec2::new(extent, 28.0)
     };
     let (rect, _) = ui.allocate_exact_size(total_size, Sense::hover());
-    let track_thick = 9.0;
     let track_rect = if vertical {
         Rect::from_center_size(
             Pos2::new(rect.right() - 8.5, rect.center().y),
@@ -476,6 +472,69 @@ fn color_slider_impl(
             Vec2::new((total_size.x - 14.0).max(40.0), track_thick),
         )
     };
+    let slider_hit = if vertical {
+        Rect::from_min_max(Pos2::new(rect.left() + 12.0, rect.top()), rect.max)
+    } else {
+        Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 11.0), rect.max)
+    };
+    (rect, track_rect, slider_hit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_slider_droplet(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    track_thick: f32,
+    pop_t: f32,
+    base_r: f32,
+    pop_r: f32,
+    pop_dist: f32,
+    vertical: bool,
+    screen_rect: Rect,
+    fill: Color32,
+    halo: Color32,
+) -> Pos2 {
+    let drop_r = base_r + pop_r * pop_t;
+    let (drop_center, tip, bar_size) = if vertical {
+        let dir = if anchor.x + 34.0 <= screen_rect.max.x {
+            1.0
+        } else {
+            -1.0
+        };
+        let dc = Pos2::new(anchor.x + pop_dist * pop_t * dir, anchor.y);
+        let tip = Pos2::new(anchor.x + 1.0 * dir, anchor.y);
+        let half_w = (track_thick * 0.5 + 2.5) * pop_t;
+        (dc, tip, Vec2::new(half_w * 2.0, 2.4))
+    } else {
+        let dir = if anchor.y + 34.0 <= screen_rect.max.y {
+            1.0
+        } else {
+            -1.0
+        };
+        let dc = Pos2::new(anchor.x, anchor.y + pop_dist * pop_t * dir);
+        let tip = Pos2::new(anchor.x, anchor.y + 1.0 * dir);
+        let half_h = (track_thick * 0.5 + 2.5) * pop_t;
+        (dc, tip, Vec2::new(2.4, half_h * 2.0))
+    };
+    draw_teardrop(painter, drop_center, drop_r, tip, fill, halo);
+    if pop_t > 0.05 {
+        let bar = Rect::from_center_size(anchor, bar_size);
+        painter.rect_filled(bar, 1.2, Color32::WHITE);
+    }
+    drop_center
+}
+
+fn color_slider_impl(
+    ui: &mut Ui,
+    extent: f32,
+    color_pos: &mut f32,
+    tooltip: &str,
+    theme: &ThemeColors,
+    vertical: bool,
+) -> (Color32, bool) {
+    *color_pos = safe_clamp01(*color_pos);
+    let track_thick = 9.0;
+    let (rect, track_rect, slider_hit) = preset_slider_layout(ui, extent, track_thick, vertical);
     let r_cap = track_thick * 0.5;
     let inner_span = if vertical {
         (track_rect.height() - r_cap * 2.0).max(1.0)
@@ -523,11 +582,6 @@ fn color_slider_impl(
         );
     }
 
-    let slider_hit = if vertical {
-        Rect::from_min_max(Pos2::new(rect.left() + 12.0, rect.top()), rect.max)
-    } else {
-        Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 11.0), rect.max)
-    };
     let resp = ui.interact(
         slider_hit,
         ui.make_persistent_id(("m3_color_track_interact", vertical)),
@@ -543,13 +597,12 @@ fn color_slider_impl(
 
     let current = sample_stops(&COLOR_STOPS, *color_pos);
     let active = resp.dragged() || resp.is_pointer_button_down_on();
-    let vis_id = ui.make_persistent_id(("m3_color_vis_pos", vertical));
-    let vis_pos = if active {
-        spring_reset(ui.ctx(), vis_id, *color_pos);
-        *color_pos
-    } else {
-        safe_clamp01(spring_animate(ui.ctx(), vis_id, *color_pos, 0.34, 0.78))
-    };
+    let vis_pos = slider_visual_pos(
+        ui.ctx(),
+        ui.make_persistent_id(("m3_color_vis_pos", vertical)),
+        *color_pos,
+        active,
+    );
 
     let screen_rect = ui.ctx().screen_rect();
     let painter = ui.painter().with_clip_rect(screen_rect);
@@ -563,43 +616,24 @@ fn color_slider_impl(
         0.72,
     )
     .clamp(0.0, 1.15);
-    let drop_r = 6.0 + 6.5 * pop_t;
-
-    if vertical {
-        let thumb_y = inner.top() + inner.height() * vis_pos;
-        let base_x = track_rect.center().x;
-        let dir = if base_x + 34.0 <= screen_rect.max.x {
-            1.0
-        } else {
-            -1.0
-        };
-        let drop_center = Pos2::new(base_x + 17.5 * pop_t * dir, thumb_y);
-        let tip = Pos2::new(base_x + 1.0 * dir, thumb_y);
-        draw_teardrop(&painter, drop_center, drop_r, tip, current, theme.surface);
-        if pop_t > 0.05 {
-            let half_w = (track_thick * 0.5 + 2.5) * pop_t;
-            let bar =
-                Rect::from_center_size(Pos2::new(base_x, thumb_y), Vec2::new(half_w * 2.0, 2.4));
-            painter.rect_filled(bar, 1.2, Color32::WHITE);
-        }
+    let anchor = if vertical {
+        Pos2::new(track_rect.center().x, inner.top() + inner.height() * vis_pos)
     } else {
-        let thumb_x = inner.left() + inner.width() * vis_pos;
-        let base_y = track_rect.center().y;
-        let dir = if base_y + 34.0 <= screen_rect.max.y {
-            1.0
-        } else {
-            -1.0
-        };
-        let drop_center = Pos2::new(thumb_x, base_y + 17.5 * pop_t * dir);
-        let tip = Pos2::new(thumb_x, base_y + 1.0 * dir);
-        draw_teardrop(&painter, drop_center, drop_r, tip, current, theme.surface);
-        if pop_t > 0.05 {
-            let half_h = (track_thick * 0.5 + 2.5) * pop_t;
-            let bar =
-                Rect::from_center_size(Pos2::new(thumb_x, base_y), Vec2::new(2.4, half_h * 2.0));
-            painter.rect_filled(bar, 1.2, Color32::WHITE);
-        }
-    }
+        Pos2::new(inner.left() + inner.width() * vis_pos, track_rect.center().y)
+    };
+    draw_slider_droplet(
+        &painter,
+        anchor,
+        track_thick,
+        pop_t,
+        6.0,
+        6.5,
+        17.5,
+        vertical,
+        screen_rect,
+        current,
+        theme.surface,
+    );
 
     let dragging = resp.dragged();
     resp.on_hover_text(tooltip);
@@ -608,6 +642,7 @@ fn color_slider_impl(
 
 fn draw_simple_stops_slider(
     ui: &mut Ui,
+    id_key: &'static str,
     pos_val: &mut f32,
     stops: &[(f32, Color32)],
     theme: &ThemeColors,
@@ -634,24 +669,161 @@ fn draw_simple_stops_slider(
     }
 
     let current = sample_stops(stops, *pos_val);
-    let inner = draw_stops_track(ui.painter(), track_rect, stops, theme.outline, false);
+    let active = resp.dragged() || resp.is_pointer_button_down_on();
+    let vis_pos = slider_visual_pos(
+        ui.ctx(),
+        ui.make_persistent_id(("m3_simple_vis", id_key)),
+        *pos_val,
+        active,
+    );
 
-    let thumb_x = inner.left() + inner.width() * *pos_val;
-    let c = Pos2::new(thumb_x, track_rect.center().y);
-    ui.painter().circle_filled(c, 8.0, current);
-    ui.painter()
-        .circle_stroke(c, 8.0, Stroke::new(1.5_f32, Color32::WHITE));
+    let inner = draw_stops_track(ui.painter(), track_rect, stops, theme.outline, false);
+    let anchor = Pos2::new(inner.left() + inner.width() * vis_pos, track_rect.center().y);
+
+    let pop_t = spring_animate(
+        ui.ctx(),
+        ui.make_persistent_id(("m3_simple_droplet", id_key)),
+        if active { 1.0 } else { 0.0 },
+        0.34,
+        0.72,
+    )
+    .clamp(0.0, 1.15);
+
+    if pop_t <= 0.02 {
+        draw_teardrop(ui.painter(), anchor, 7.2, anchor, current, Color32::WHITE);
+    } else {
+        let screen_rect = ui.ctx().screen_rect();
+        let fg_painter = ui
+            .ctx()
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                ui.make_persistent_id(("m3_simple_fg", id_key)),
+            ))
+            .with_clip_rect(screen_rect);
+        draw_slider_droplet(
+            &fg_painter,
+            anchor,
+            track_h,
+            pop_t,
+            7.2,
+            5.6,
+            18.0,
+            false,
+            screen_rect,
+            current,
+            Color32::WHITE,
+        );
+    }
 
     let committed = resp.drag_stopped() || resp.clicked();
     (changed, committed)
 }
 
 pub fn m3_bg_slider(ui: &mut Ui, bg_pos: &mut f32, theme: &ThemeColors) -> (bool, bool) {
-    draw_simple_stops_slider(ui, bg_pos, &BG_STOPS, theme)
+    draw_simple_stops_slider(ui, "bg", bg_pos, &BG_STOPS, theme)
 }
 
 pub fn m3_accent_slider(ui: &mut Ui, accent_pos: &mut f32, theme: &ThemeColors) -> (bool, bool) {
-    draw_simple_stops_slider(ui, accent_pos, &COLOR_STOPS, theme)
+    draw_simple_stops_slider(ui, "accent", accent_pos, &COLOR_STOPS, theme)
+}
+
+pub fn m3_jpeg_quality_slider(ui: &mut Ui, quality: &mut u8, theme: &ThemeColors) -> (bool, bool) {
+    let mut clamped = (*quality).clamp(60, 100);
+    let total_size = Vec2::new(186.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(total_size, Sense::click_and_drag());
+    let track_h = 8.0;
+    let track_w = total_size.x - 44.0;
+    let track_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + track_w * 0.5 + 4.0, rect.center().y),
+        Vec2::new(track_w - 8.0, track_h),
+    );
+
+    let mut changed = false;
+    if (resp.dragged() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0);
+        let next = (60.0 + t * 40.0).round() as u8;
+        if next != clamped {
+            clamped = next;
+            *quality = next;
+            changed = true;
+        }
+    }
+
+    let t = (clamped.saturating_sub(60) as f32 / 40.0).clamp(0.0, 1.0);
+    let active = resp.dragged() || resp.is_pointer_button_down_on();
+    let vis_t = slider_visual_pos(ui.ctx(), ui.make_persistent_id("m3_jpeg_q_vis"), t, active);
+
+    ui.painter()
+        .rect_filled(track_rect, 4.0, theme.surface_container_high);
+    ui.painter().rect_stroke(
+        track_rect,
+        4.0,
+        Stroke::new(0.8_f32, theme.outline),
+        egui::StrokeKind::Inside,
+    );
+    let fill_w = (track_rect.width() * vis_t).max(8.0);
+    let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_rect.height()));
+    ui.painter().rect_filled(fill_rect, 4.0, theme.accent);
+
+    let anchor = Pos2::new(track_rect.left() + track_rect.width() * vis_t, track_rect.center().y);
+    let pop_t = spring_animate(
+        ui.ctx(),
+        ui.make_persistent_id("m3_jpeg_q_droplet"),
+        if active { 1.0 } else { 0.0 },
+        0.34,
+        0.72,
+    )
+    .clamp(0.0, 1.15);
+
+    if pop_t <= 0.02 {
+        draw_teardrop(ui.painter(), anchor, 6.8, anchor, theme.accent, theme.surface);
+    } else {
+        let screen_rect = ui.ctx().screen_rect();
+        let fg_painter = ui
+            .ctx()
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                ui.make_persistent_id("m3_jpeg_q_fg"),
+            ))
+            .with_clip_rect(screen_rect);
+
+        let drop_center = draw_slider_droplet(
+            &fg_painter,
+            anchor,
+            track_h,
+            pop_t,
+            6.8,
+            6.4,
+            18.0,
+            false,
+            screen_rect,
+            theme.accent,
+            theme.surface,
+        );
+        if pop_t > 0.35 {
+            let a = (((pop_t - 0.35) / 0.65).clamp(0.0, 1.0) * 255.0) as u8;
+            fg_painter.text(
+                drop_center,
+                egui::Align2::CENTER_CENTER,
+                format!("{clamped}"),
+                egui::FontId::proportional(9.5),
+                with_alpha(theme.on_accent, a),
+            );
+        }
+    }
+
+    ui.painter().text(
+        Pos2::new(rect.right() - 2.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        format!("{clamped}%"),
+        egui::FontId::proportional(11.5),
+        theme.accent,
+    );
+
+    let committed = resp.drag_stopped() || resp.clicked();
+    (changed, committed)
 }
 
 pub fn m3_size_slider(
@@ -695,24 +867,8 @@ fn size_slider_impl(
         *value = value.clamp(min, min + span);
     }
 
-    let total_size = if vertical {
-        Vec2::new(32.0, extent)
-    } else {
-        Vec2::new(extent, 28.0)
-    };
-    let (rect, _) = ui.allocate_exact_size(total_size, Sense::hover());
     let track_thick = 8.0;
-    let track_rect = if vertical {
-        Rect::from_center_size(
-            Pos2::new(rect.right() - 8.5, rect.center().y),
-            Vec2::new(track_thick, total_size.y - 14.0),
-        )
-    } else {
-        Rect::from_center_size(
-            Pos2::new(rect.center().x, rect.bottom() - 7.0),
-            Vec2::new((total_size.x - 14.0).max(40.0), track_thick),
-        )
-    };
+    let (rect, track_rect, slider_hit) = preset_slider_layout(ui, extent, track_thick, vertical);
 
     for (idx, &sz) in SIZE_PRESETS.iter().enumerate() {
         let pt = safe_clamp01((sz - min) / span);
@@ -747,12 +903,7 @@ fn size_slider_impl(
         } else if preset_resp.hovered() {
             theme.on_surface
         } else {
-            Color32::from_rgba_unmultiplied(
-                theme.on_surface.r(),
-                theme.on_surface.g(),
-                theme.on_surface.b(),
-                150,
-            )
+            with_alpha(theme.on_surface, 150)
         };
         ui.painter().circle_filled(dot_center, r, fill);
         ui.painter().circle_stroke(
@@ -766,11 +917,6 @@ fn size_slider_impl(
         preset_resp.on_hover_text(SIZE_PRESET_LABELS[idx]);
     }
 
-    let slider_hit = if vertical {
-        Rect::from_min_max(Pos2::new(rect.left() + 12.0, rect.top()), rect.max)
-    } else {
-        Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 11.0), rect.max)
-    };
     let resp = ui.interact(
         slider_hit,
         ui.make_persistent_id(("m3_size_track_interact", vertical)),
@@ -790,13 +936,12 @@ fn size_slider_impl(
 
     let t = safe_clamp01((*value - min) / span);
     let active = resp.dragged() || resp.is_pointer_button_down_on();
-    let vis_id = ui.make_persistent_id(("m3_size_vis_t", vertical));
-    let vis_t = if active {
-        spring_reset(ui.ctx(), vis_id, t);
-        t
-    } else {
-        safe_clamp01(spring_animate(ui.ctx(), vis_id, t, 0.34, 0.78))
-    };
+    let vis_t = slider_visual_pos(
+        ui.ctx(),
+        ui.make_persistent_id(("m3_size_vis_t", vertical)),
+        t,
+        active,
+    );
 
     let screen_rect = ui.ctx().screen_rect();
     let painter = ui.painter().with_clip_rect(screen_rect);
@@ -822,45 +967,31 @@ fn size_slider_impl(
         0.72,
     )
     .clamp(0.0, 1.15);
-    let drop_r = 6.0 + 7.2 * pop_t;
 
-    let drop_center = if vertical {
-        let thumb_y = track_rect.bottom() - track_rect.height() * vis_t;
-        let base_x = track_rect.center().x;
-        let dir = if base_x + 34.0 <= screen_rect.max.x {
-            1.0
-        } else {
-            -1.0
-        };
-        let dc = Pos2::new(base_x + 17.5 * pop_t * dir, thumb_y);
-        let tip = Pos2::new(base_x + 1.0 * dir, thumb_y);
-        draw_teardrop(&painter, dc, drop_r, tip, theme.accent, theme.surface);
-        if pop_t > 0.05 {
-            let half_w = (track_thick * 0.5 + 2.5) * pop_t;
-            let bar =
-                Rect::from_center_size(Pos2::new(base_x, thumb_y), Vec2::new(half_w * 2.0, 2.4));
-            painter.rect_filled(bar, 1.2, Color32::WHITE);
-        }
-        dc
+    let anchor = if vertical {
+        Pos2::new(
+            track_rect.center().x,
+            track_rect.bottom() - track_rect.height() * vis_t,
+        )
     } else {
-        let thumb_x = track_rect.left() + track_rect.width() * vis_t;
-        let base_y = track_rect.center().y;
-        let dir = if base_y + 34.0 <= screen_rect.max.y {
-            1.0
-        } else {
-            -1.0
-        };
-        let dc = Pos2::new(thumb_x, base_y + 17.5 * pop_t * dir);
-        let tip = Pos2::new(thumb_x, base_y + 1.0 * dir);
-        draw_teardrop(&painter, dc, drop_r, tip, theme.accent, theme.surface);
-        if pop_t > 0.05 {
-            let half_h = (track_thick * 0.5 + 2.5) * pop_t;
-            let bar =
-                Rect::from_center_size(Pos2::new(thumb_x, base_y), Vec2::new(2.4, half_h * 2.0));
-            painter.rect_filled(bar, 1.2, Color32::WHITE);
-        }
-        dc
+        Pos2::new(
+            track_rect.left() + track_rect.width() * vis_t,
+            track_rect.center().y,
+        )
     };
+    let drop_center = draw_slider_droplet(
+        &painter,
+        anchor,
+        track_thick,
+        pop_t,
+        6.0,
+        7.2,
+        17.5,
+        vertical,
+        screen_rect,
+        theme.accent,
+        theme.surface,
+    );
 
     if pop_t > 0.3 {
         painter.text(

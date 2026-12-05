@@ -868,8 +868,6 @@ fn paint_annotations_headless_emits_dashed_segments_and_callout_handles() {
                 Vec2::ZERO,
                 2.0,
                 &empty_blurs,
-                None,
-                Vec2::new(400.0, 300.0),
                 Color32::from_rgb(94, 234, 212),
                 None,
             );
@@ -1044,8 +1042,6 @@ fn paint_vs_raster_parity_all_tools() {
                         Vec2::ZERO,
                         1.0,
                         &empty_blurs,
-                        None,
-                        Vec2::new(200.0, 200.0),
                         Color32::from_rgb(94, 234, 212),
                         None,
                     );

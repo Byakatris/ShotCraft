@@ -285,8 +285,6 @@ pub fn paint_annotations(
     offset: Vec2,
     view_scale: f32,
     blur_patches: &HashMap<usize, TextureId>,
-    text_blur_tex: Option<TextureId>,
-    virtual_size: Vec2,
     accent: Color32,
     marker_gl: Option<&Arc<Mutex<MarkerGlState>>>,
 ) {
@@ -298,6 +296,7 @@ pub fn paint_annotations(
 
     for (idx, ann) in annotations.iter().enumerate() {
         let skip_baked = defer_blur_idx == Some(idx);
+        let mut cached_text_layout = None;
         match ann {
             Annotation::Blur { rect, pixelate, .. } => {
                 let local_rect = map_rect(*rect);
@@ -312,38 +311,19 @@ pub fn paint_annotations(
                     );
                     continue;
                 }
-                if let Some(tex) = text_blur_tex {
-                    let uv = Rect::from_min_max(
-                        Pos2::new(
-                            (rect.min.x / virtual_size.x.max(1.0)).clamp(0.0, 1.0),
-                            (rect.min.y / virtual_size.y.max(1.0)).clamp(0.0, 1.0),
-                        ),
-                        Pos2::new(
-                            (rect.max.x / virtual_size.x.max(1.0)).clamp(0.0, 1.0),
-                            (rect.max.y / virtual_size.y.max(1.0)).clamp(0.0, 1.0),
-                        ),
-                    );
-                    painter.image(
-                        tex,
-                        local_rect,
-                        uv,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 220),
-                    );
-                } else {
-                    if *pixelate {
-                        painter.rect_filled(
-                            local_rect,
-                            4.0,
-                            Color32::from_rgba_unmultiplied(16, 22, 36, 130),
-                        );
-                    }
-                    painter.rect_stroke(
+                if *pixelate {
+                    painter.rect_filled(
                         local_rect,
                         4.0,
-                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(94, 234, 212, 185)),
-                        egui::StrokeKind::Outside,
+                        Color32::from_rgba_unmultiplied(16, 22, 36, 130),
                     );
                 }
+                painter.rect_stroke(
+                    local_rect,
+                    4.0,
+                    Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(94, 234, 212, 185)),
+                    egui::StrokeKind::Outside,
+                );
             }
             Annotation::Marker {
                 points,
@@ -351,12 +331,7 @@ pub fn paint_annotations(
                 thickness,
                 dashed,
             } => {
-                let marker_col = Color32::from_rgba_unmultiplied(
-                    color.r(),
-                    color.g(),
-                    color.b(),
-                    MARKER_ALPHA,
-                );
+                let marker_col = crate::material::with_alpha(*color, MARKER_ALPHA);
                 let width = *thickness * MARKER_WIDTH_MULT * view_scale;
                 let smoothed = smooth_chaikin(points);
                 let polylines = if *dashed {
@@ -497,8 +472,9 @@ pub fn paint_annotations(
                     text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size);
                 let box_r = layout.box_rect;
                 let content_r = layout.content_rect;
-                let wrapped_lines = layout.wrapped_lines;
+                let wrapped_lines = layout.wrapped_lines.clone();
                 let measured_sz = layout.measured_size;
+                cached_text_layout = Some(layout);
                 let display_text = wrapped_lines.join("\n");
                 let unscaled_font =
                     egui::FontId::new(*size, egui::FontFamily::Name(font.egui_family().into()));
@@ -514,57 +490,15 @@ pub fn paint_annotations(
                     Pos2::new(text_left, text_top),
                     Vec2::new(actual_w, content_h),
                 );
-                let baked_bg = content_r.expand(TEXT_BG_EXPAND);
                 let bg_global = content_r.union(galley_r).expand(TEXT_BG_EXPAND);
                 let bg_local = map_rect(bg_global);
-                let patch_matches_size = (bg_global.width() - baked_bg.width()).abs() < 1.5
-                    && (bg_global.height() - baked_bg.height()).abs() < 1.5;
 
-                if !skip_baked {
-                    if patch_matches_size
-                        && let Some(&patch_tex) = blur_patches.get(&idx)
-                    {
-                        draw_rounded_texture_uv(
-                            painter,
-                            patch_tex,
-                            bg_global.size(),
-                            Rect::from_min_size(Pos2::ZERO, bg_global.size()),
-                            bg_local,
-                            TEXT_BG_RADIUS * view_scale,
-                            Color32::WHITE,
-                        );
-                    } else if let Some(tex) = text_blur_tex {
-                        draw_rounded_texture_uv(
-                            painter,
-                            tex,
-                            virtual_size,
-                            bg_global,
-                            bg_local,
-                            TEXT_BG_RADIUS * view_scale,
-                            Color32::WHITE,
-                        );
-                    } else {
-                        painter.rect_filled(
-                            bg_local,
-                            TEXT_BG_RADIUS * view_scale,
-                            Color32::from_rgba_unmultiplied(14, 18, 28, 210),
-                        );
-                        painter.rect_stroke(
-                            bg_local,
-                            TEXT_BG_RADIUS * view_scale,
-                            Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-                            ),
-                            egui::StrokeKind::Middle,
-                        );
-                    }
-                } else if let Some(tex) = text_blur_tex {
+                if !skip_baked && let Some(&patch_tex) = blur_patches.get(&idx) {
                     draw_rounded_texture_uv(
                         painter,
-                        tex,
-                        virtual_size,
-                        bg_global,
+                        patch_tex,
+                        bg_global.size(),
+                        Rect::from_min_size(Pos2::ZERO, bg_global.size()),
                         bg_local,
                         TEXT_BG_RADIUS * view_scale,
                         Color32::WHITE,
@@ -575,6 +509,14 @@ pub fn paint_annotations(
                         TEXT_BG_RADIUS * view_scale,
                         Color32::from_rgba_unmultiplied(14, 18, 28, 210),
                     );
+                    if !skip_baked {
+                        painter.rect_stroke(
+                            bg_local,
+                            TEXT_BG_RADIUS * view_scale,
+                            Stroke::new(1.0_f32, Color32::from_white_alpha(38)),
+                            egui::StrokeKind::Middle,
+                        );
+                    }
                 }
 
                 if let Some(target) = arrow_to {
@@ -681,26 +623,12 @@ pub fn paint_annotations(
                 Stroke::new(1.4_f32, accent),
                 egui::StrokeKind::Outside,
             );
-            if let Annotation::Text {
-                pos,
-                text,
-                size,
-                placement,
-                font,
-                box_size,
-                ..
-            } = ann
-            {
-                let layout =
-                    text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size);
+            if let Some(layout) = cached_text_layout.as_ref() {
                 let guide = map_rect(layout.box_rect.expand(4.0));
                 painter.rect_stroke(
                     guide,
                     6.0,
-                    Stroke::new(
-                        1.2_f32,
-                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 160),
-                    ),
+                    Stroke::new(1.2_f32, crate::material::with_alpha(accent, 160)),
                     egui::StrokeKind::Outside,
                 );
             }

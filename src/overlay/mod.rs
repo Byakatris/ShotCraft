@@ -19,8 +19,9 @@ use crate::annotations::history::{AnnotationCommand, UndoHistory};
 #[cfg(test)]
 use crate::annotations::history::MAX_UNDO_STEPS;
 use crate::annotations::{
-    bake_blur_patch, bake_text_blur_patch, paint_annotations, render_export, text_content_rect,
-    Annotation, TextPlacement, Tool,
+    bake_blur_patch, blur_radius_for_thickness, paint_annotations, render_export,
+    step_radius_for_thickness, text_blur_radius_for_thickness, text_content_rect,
+    text_font_size_for_thickness, Annotation, TextPlacement, Tool,
 };
 use crate::capture::{
     composite_monitors_metadata, crop_monitors_region, pane_virtual_offset, pane_virtual_scale,
@@ -117,7 +118,7 @@ pub(super) struct ToolState {
 
 pub(super) struct BlurCache {
     pub(super) revision: u64,
-    pub(super) baked_blurs: HashMap<usize, (u64, ColorImage)>,
+    pub(super) baked_blurs: HashMap<usize, (u64, Arc<ColorImage>)>,
     pub(super) defer_blur_idx: Option<usize>,
     pub(super) pending_blur_rebake: Option<usize>,
     pub(super) need_live_blur_capture: bool,
@@ -209,25 +210,15 @@ pub struct OverlayWindow {
 impl OverlayWindow {
     pub fn open(event_loop: &ActiveEventLoop, config: OverlayConfig) -> Result<Self, String> {
         let single_screen = config.screens.len() == 1;
-        let (virtual_screen, mut screens) = if config.live_draw {
+        let (virtual_screen, screens) = if config.live_draw {
             (composite_monitors_metadata(&config.screens), config.screens)
         } else {
             take_composite_virtual_screen(config.screens)
         };
 
         let mut panes = Vec::with_capacity(screens.len());
-        for (pane_idx, screen) in screens.iter_mut().enumerate() {
-            let pane_meta = CapturedScreen {
-                image: RgbaImage::new(1, 1),
-                x: screen.x,
-                y: screen.y,
-                logical_width: screen.logical_width,
-                logical_height: screen.logical_height,
-                scale_factor: screen.scale_factor,
-                physical_width: screen.physical_width,
-                physical_height: screen.physical_height,
-                physical_coords: screen.physical_coords,
-            };
+        for (pane_idx, screen) in screens.iter().enumerate() {
+            let pane_meta = screen.metadata_only();
             let pane = OverlayPane::open(
                 event_loop,
                 pane_meta,
@@ -314,15 +305,7 @@ impl OverlayWindow {
             shared.rebake_blurs_from(0);
         }
 
-        let toolbar_pane = if let Some(sel) = shared.input.selection {
-            let c = sel.center();
-            panes
-                .iter()
-                .position(|p| p.virtual_bounds().contains(c))
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let toolbar_pane = toolbar_pane_index_for(&panes, shared.input.selection);
         for (idx, pane) in panes.iter_mut().enumerate() {
             let _ = pane.draw_frame(&mut shared, idx == toolbar_pane);
             pane.gl_win.show_overlay();
@@ -365,30 +348,16 @@ impl OverlayWindow {
     pub fn hide_all(&self) {
         for p in &self.panes {
             p.gl_win.window.set_visible(false);
-            #[cfg(target_os = "macos")]
+            if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(&p.gl_win.window)
             {
-                use raw_window_handle::HasWindowHandle;
-                if let Ok(handle) = p.gl_win.window.window_handle()
-                    && let raw_window_handle::RawWindowHandle::AppKit(appkit) = handle.as_raw()
-                {
-                    // SAFETY: `appkit.ns_view` is a live AppKit NSView pointer obtained from the active winit window handle on the main thread; sending `window` and `orderOut: nil` is valid in AppKit.
-                    unsafe {
-                        let ns_view = appkit.ns_view.as_ptr() as *mut objc2::runtime::AnyObject;
-                        let ns_win: *mut objc2::runtime::AnyObject =
-                            objc2::msg_send![ns_view, window];
-                        if !ns_win.is_null() {
-                            let nil: *mut objc2::runtime::AnyObject = std::ptr::null_mut();
-                            let _: () = objc2::msg_send![ns_win, orderOut: nil];
-                        }
-                    }
-                }
+                platform::hide_window_immediately(handle.as_raw());
             }
         }
     }
 
-    pub fn show_all(&self) {
-        for p in &self.panes {
-            p.gl_win.window.set_visible(true);
+    pub fn show_all(&mut self) {
+        for p in &mut self.panes {
+            p.gl_win.show_overlay();
             p.gl_win.window.request_redraw();
         }
         if let Some(first) = self.panes.first() {
@@ -412,17 +381,7 @@ impl OverlayWindow {
         if self.shared.input.pending_text.is_some() {
             self.shared.commit_pending_text();
         }
-        let virt_meta = CapturedScreen {
-            image: RgbaImage::new(1, 1),
-            x: self.shared.virtual_screen.x,
-            y: self.shared.virtual_screen.y,
-            logical_width: self.shared.virtual_screen.logical_width,
-            logical_height: self.shared.virtual_screen.logical_height,
-            scale_factor: self.shared.virtual_screen.scale_factor,
-            physical_width: self.shared.virtual_screen.physical_width,
-            physical_height: self.shared.virtual_screen.physical_height,
-            physical_coords: self.shared.virtual_screen.physical_coords,
-        };
+        let virt_meta = self.shared.virtual_screen.metadata_only();
         (
             std::mem::take(&mut self.shared.annotations),
             self.shared.tools.step_counter,
@@ -573,8 +532,16 @@ impl OverlayWindow {
         }
 
         if matches!(event, WindowEvent::RedrawRequested) {
+            let prev_rev = self.shared.blur.revision;
+            let prev_len = self.shared.annotations.len();
             let toolbar_pane = self.toolbar_pane_index();
             let outcome = self.panes[pane_idx].draw_frame(&mut self.shared, pane_idx == toolbar_pane);
+            if self.panes.len() > 1
+                && (self.shared.blur.revision != prev_rev
+                    || self.shared.annotations.len() != prev_len)
+            {
+                self.request_all_redraws();
+            }
             return outcome;
         }
 
@@ -582,27 +549,35 @@ impl OverlayWindow {
     }
 
     fn toolbar_pane_index(&self) -> usize {
-        if let Some(sel) = self.shared.input.selection {
-            let c = sel.center();
-            if let Some(idx) = self.panes.iter().position(|p| p.virtual_bounds().contains(c)) {
-                return idx;
-            }
-        }
-        0
+        toolbar_pane_index_for(&self.panes, self.shared.input.selection)
     }
+}
+
+fn toolbar_pane_index_for(panes: &[OverlayPane], selection: Option<Rect>) -> usize {
+    if let Some(sel) = selection {
+        let c = sel.center();
+        if let Some(idx) = panes.iter().position(|p| p.virtual_bounds().contains(c)) {
+            return idx;
+        }
+    }
+    0
 }
 
 impl OverlayShared {
     pub(super) fn text_font_size(&self) -> f32 {
-        (13.0 + self.tools.thickness * 2.2).clamp(16.0, 57.0)
+        text_font_size_for_thickness(self.tools.thickness)
     }
 
     pub(super) fn step_radius(&self) -> f32 {
-        (9.5 + self.tools.thickness * 0.95).clamp(11.0, 28.5)
+        step_radius_for_thickness(self.tools.thickness)
     }
 
     pub(super) fn blur_radius(&self) -> f32 {
-        (2.5 + self.tools.thickness * 0.55).clamp(3.0, 14.0)
+        blur_radius_for_thickness(self.tools.thickness)
+    }
+
+    pub(super) fn has_live_background(&self) -> bool {
+        self.virtual_screen.image.width() > 2 || !self.export_screens.is_empty()
     }
 
     pub(super) fn set_error(&mut self, msg: String) {
@@ -644,35 +619,55 @@ impl OverlayShared {
         (cropped, local_rect, shifted)
     }
 
-    pub(super) fn bake_text_blur_for_rect(&self, text_box: Rect) -> Option<ColorImage> {
-        let bg = text_box.expand(6.0);
+    fn bake_patch(
+        &self,
+        region: Rect,
+        radius: f32,
+        pixelate: bool,
+        prior: &[Annotation],
+    ) -> Option<Arc<ColorImage>> {
         if self.virtual_screen.image.width() > 2 {
-            Some(bake_text_blur_patch(
+            Some(Arc::new(bake_blur_patch(
                 &self.virtual_screen.image,
-                bg,
+                region,
                 self.virtual_screen.scale_factor,
-                &self.annotations,
-            ))
+                radius,
+                pixelate,
+                prior,
+            )))
         } else if !self.export_screens.is_empty() {
-            let (cropped, local_bg, shifted) =
-                self.cropped_region_and_shifted(bg, &self.annotations);
-            Some(bake_text_blur_patch(
+            let (cropped, local_rect, shifted) = self.cropped_region_and_shifted(region, prior);
+            Some(Arc::new(bake_blur_patch(
                 &cropped,
-                local_bg,
+                local_rect,
                 self.virtual_screen.scale_factor,
+                radius,
+                pixelate,
                 &shifted,
-            ))
+            )))
         } else {
             None
         }
+    }
+
+    pub(super) fn bake_text_blur_for_rect(
+        &self,
+        live_box: Rect,
+        thickness: f32,
+    ) -> Option<Arc<ColorImage>> {
+        self.bake_patch(
+            live_box,
+            text_blur_radius_for_thickness(thickness),
+            false,
+            &self.annotations,
+        )
     }
 
     pub(super) fn rebake_blurs_from(&mut self, from_idx: usize) {
         self.blur
             .baked_blurs
             .retain(|&idx, _| idx < from_idx && idx < self.annotations.len());
-        let has_image = self.virtual_screen.image.width() > 2 || !self.export_screens.is_empty();
-        if self.live_draw && !has_image {
+        if self.live_draw && !self.has_live_background() {
             self.blur.revision = self.blur.revision.wrapping_add(1);
             return;
         }
@@ -686,29 +681,12 @@ impl OverlayShared {
                     radius,
                     pixelate,
                 } => {
-                    let img = if self.virtual_screen.image.width() > 2 {
-                        bake_blur_patch(
-                            &self.virtual_screen.image,
-                            *rect,
-                            self.virtual_screen.scale_factor,
-                            *radius,
-                            *pixelate,
-                            &self.annotations[..idx],
-                        )
-                    } else {
-                        let (cropped, local_rect, shifted) =
-                            self.cropped_region_and_shifted(*rect, &self.annotations[..idx]);
-                        bake_blur_patch(
-                            &cropped,
-                            local_rect,
-                            self.virtual_screen.scale_factor,
-                            *radius,
-                            *pixelate,
-                            &shifted,
-                        )
-                    };
-                    self.blur.baked_blurs.insert(idx, (next_rev, img));
-                    any_rebuilt = true;
+                    if let Some(img) =
+                        self.bake_patch(*rect, *radius, *pixelate, &self.annotations[..idx])
+                    {
+                        self.blur.baked_blurs.insert(idx, (next_rev, img));
+                        any_rebuilt = true;
+                    }
                 }
                 Annotation::Text {
                     pos,
@@ -722,30 +700,12 @@ impl OverlayShared {
                 } if !self.live_draw => {
                     let text_r = text_content_rect(*pos, text, *size, *placement, *font, *box_size);
                     let bg = text_r.expand(6.0);
-                    let radius = (*thickness * 1.1 + 10.0).clamp(12.0, 28.0);
-                    let img = if self.virtual_screen.image.width() > 2 {
-                        bake_blur_patch(
-                            &self.virtual_screen.image,
-                            bg,
-                            self.virtual_screen.scale_factor,
-                            radius,
-                            false,
-                            &self.annotations[..idx],
-                        )
-                    } else {
-                        let (cropped, local_bg, shifted) =
-                            self.cropped_region_and_shifted(bg, &self.annotations[..idx]);
-                        bake_blur_patch(
-                            &cropped,
-                            local_bg,
-                            self.virtual_screen.scale_factor,
-                            radius,
-                            false,
-                            &shifted,
-                        )
-                    };
-                    self.blur.baked_blurs.insert(idx, (next_rev, img));
-                    any_rebuilt = true;
+                    let radius = text_blur_radius_for_thickness(*thickness);
+                    if let Some(img) = self.bake_patch(bg, radius, false, &self.annotations[..idx])
+                    {
+                        self.blur.baked_blurs.insert(idx, (next_rev, img));
+                        any_rebuilt = true;
+                    }
                 }
                 _ => {}
             }
@@ -767,6 +727,11 @@ impl OverlayShared {
             self.cancel_pending_text();
             return;
         }
+        self.tools.slider_orig = None;
+        self.input.drag_action = None;
+        self.input.drag_orig_ann = None;
+        self.input.drag_orig_sel = None;
+        self.input.in_progress = None;
         if !self
             .history
             .undo(&mut self.annotations, &mut self.tools.step_counter)
@@ -786,6 +751,11 @@ impl OverlayShared {
         if self.input.pending_text.is_some() {
             self.cancel_pending_text();
         }
+        self.tools.slider_orig = None;
+        self.input.drag_action = None;
+        self.input.drag_orig_ann = None;
+        self.input.drag_orig_sel = None;
+        self.input.in_progress = None;
         if !self
             .history
             .redo(&mut self.annotations, &mut self.tools.step_counter)
@@ -890,6 +860,7 @@ impl OverlayShared {
     }
 
     pub(super) fn open_text_for_edit(&mut self, idx: usize) {
+        self.commit_slider_undo();
         self.commit_pending_text();
         if idx >= self.annotations.len() {
             return;
@@ -908,6 +879,7 @@ impl OverlayShared {
             let placement = *placement;
             let orig = self.annotations.remove(idx);
             self.input.selected_annotation = None;
+            self.input.last_edited_idx = None;
             self.input.pending_text = Some(PendingText {
                 pos,
                 arrow_to,
@@ -1127,13 +1099,17 @@ impl OverlayPane {
         id
     }
 
-    fn sync_pending_text_blur(&mut self, shared: &OverlayShared) -> Option<(Rect, egui::TextureId)> {
-        let has_live_bg = !shared.live_draw || shared.virtual_screen.image.width() > 2;
+    fn sync_pending_text_blur(
+        &mut self,
+        shared: &OverlayShared,
+        live_box: Option<Rect>,
+    ) -> Option<(Rect, egui::TextureId)> {
+        let has_live_bg = !shared.live_draw || shared.has_live_background();
         if !has_live_bg {
             self.pending_text_blur = None;
             return None;
         }
-        let Some(live_box) = toolbar::pending_text_live_box(&self.gl_win.egui_ctx, shared) else {
+        let Some(live_box) = live_box else {
             self.pending_text_blur = None;
             return None;
         };
@@ -1149,10 +1125,14 @@ impl OverlayPane {
         {
             return Some((cached_rect, tex.id()));
         }
-        let img = shared.bake_text_blur_for_rect(live_box)?;
+        let thick = match shared.input.pending_text.as_ref().and_then(|p| p.original.as_ref()) {
+            Some((_, Annotation::Text { thickness, .. })) => *thickness,
+            _ => shared.tools.thickness,
+        };
+        let img = shared.bake_text_blur_for_rect(live_box, thick)?;
         let tex = self.gl_win.egui_ctx.load_texture(
             "pending_text_blur",
-            img,
+            egui::ImageData::Color(img),
             egui::TextureOptions::LINEAR,
         );
         let id = tex.id();
@@ -1172,7 +1152,7 @@ impl OverlayPane {
             if self.uploaded_blur_revs.get(&idx) != Some(&rev) {
                 let tex = self.gl_win.egui_ctx.load_texture(
                     format!("blur_patch_{idx}"),
-                    img.clone(),
+                    egui::ImageData::Color(Arc::clone(img)),
                     egui::TextureOptions::LINEAR,
                 );
                 self.blur_tex_ids.insert(idx, tex.id());
@@ -1190,7 +1170,10 @@ impl OverlayPane {
         } else {
             Some(self.ensure_sharp_texture(shared))
         };
-        let pending_blur_tex = self.sync_pending_text_blur(shared);
+        let editor_metrics =
+            toolbar::compute_pending_editor_metrics(&self.gl_win.egui_ctx, shared);
+        let pending_blur_tex =
+            self.sync_pending_text_blur(shared, editor_metrics.as_ref().map(|(_, b)| *b));
         self.sync_blur_textures(shared);
 
         let raw_input = self.gl_win.take_egui_input();
@@ -1431,20 +1414,19 @@ impl OverlayPane {
                         }
                     }
 
+                    let selected_for_paint = shared.input.selected_annotation.filter(|&idx| {
+                        shared.tools.active_tool == Tool::Move
+                            || (shared.tools.active_tool == Tool::Blur
+                                && matches!(shared.annotations.get(idx), Some(Annotation::Blur { .. })))
+                    });
                     paint_annotations(
                         painter,
                         &shared.annotations,
-                        if shared.tools.active_tool == Tool::Move {
-                            shared.input.selected_annotation
-                        } else {
-                            None
-                        },
+                        selected_for_paint,
                         shared.blur.defer_blur_idx,
                         offset,
                         view_scale,
                         blur_patch_ids,
-                        None,
-                        virtual_size,
                         shared.theme.accent,
                         Some(&self.gl_win.marker_gl),
                     );
@@ -1458,17 +1440,15 @@ impl OverlayPane {
                             offset,
                             view_scale,
                             &empty_blurs,
-                            None,
-                            virtual_size,
                             shared.theme.accent,
                             Some(&self.gl_win.marker_gl),
                         );
                     }
 
                     toolbar::draw_text_callout_preview(
-                        ctx,
                         painter,
                         shared,
+                        editor_metrics.as_ref().map(|(m, _)| m),
                         offset,
                         view_scale,
                         pending_blur_tex,
@@ -1489,7 +1469,14 @@ impl OverlayPane {
                 });
 
             // 2. Inline Text Editor
-            toolbar::draw_inline_text_editor(ctx, shared, local_rect, offset, view_scale);
+            toolbar::draw_inline_text_editor(
+                ctx,
+                shared,
+                editor_metrics.as_ref().map(|(m, _)| m),
+                local_rect,
+                offset,
+                view_scale,
+            );
 
             // 3. Floating Toolbar
             if draw_toolbar_here
@@ -1512,6 +1499,10 @@ impl OverlayPane {
                 toolbar::draw_error_banner(ctx, shared, local_rect);
             }
         });
+
+        if outcome == OverlayOutcome::Close {
+            return outcome;
+        }
 
         let clear_alpha = if !self.live_draw {
             1.0
@@ -1551,11 +1542,9 @@ fn configure_m3_style(ctx: &egui::Context, active_text_font: TextFont) {
                 .push("roboto_m3".to_owned());
         }
         tf => {
-            if let Some(bytes) = tf.resolve_font_bytes() {
+            if let Some(font_data) = tf.cached_egui_font_data() {
                 let key = tf.egui_family().to_owned();
-                fonts
-                    .font_data
-                    .insert(key.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+                fonts.font_data.insert(key.clone(), font_data);
                 fonts.families.entry(fam).or_default().push(key);
             } else {
                 fonts

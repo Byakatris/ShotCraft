@@ -60,19 +60,16 @@ pub fn render_export(
             } => {
                 let (bx0, by0) = to_px(rect.min);
                 let (bx1, by1) = to_px(rect.max);
-                if *pixelate {
-                    let block = ((*radius * 1.4).clamp(6.0, 28.0) * scale_factor).round() as i32;
-                    pixelate_region(&mut out, bx0 as i32, by0 as i32, bx1 as i32, by1 as i32, block);
-                } else {
-                    smooth_blur_region(
-                        &mut out,
-                        bx0 as i32,
-                        by0 as i32,
-                        bx1 as i32,
-                        by1 as i32,
-                        (*radius * scale_factor).round().clamp(3.0, 22.0) as i32,
-                    );
-                }
+                apply_blur_effect(
+                    &mut out,
+                    bx0 as i32,
+                    by0 as i32,
+                    bx1 as i32,
+                    by1 as i32,
+                    *radius,
+                    scale_factor,
+                    *pixelate,
+                );
             }
             Annotation::Marker {
                 points,
@@ -183,7 +180,7 @@ pub fn render_export(
                     by0.floor() as i32,
                     bx1.ceil() as i32,
                     by1.ceil() as i32,
-                    ((*thickness * 1.1 + 10.0).clamp(12.0, 28.0) * scale_factor).round() as i32,
+                    (super::text_blur_radius_for_thickness(*thickness) * scale_factor).round() as i32,
                     TEXT_BG_RADIUS * scale_factor,
                 );
 
@@ -530,6 +527,32 @@ fn raster_px_polylines_masked(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_blur_effect(
+    img: &mut RgbaImage,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: f32,
+    scale_factor: f32,
+    pixelate: bool,
+) {
+    if pixelate {
+        let block = ((radius * 1.4).clamp(6.0, 28.0) * scale_factor).round() as i32;
+        pixelate_region(img, x0, y0, x1, y1, block);
+    } else {
+        smooth_blur_region(
+            img,
+            x0,
+            y0,
+            x1,
+            y1,
+            (radius * scale_factor).round().clamp(3.0, 22.0) as i32,
+        );
+    }
+}
+
 /// Bake a real live blur or pixelate patch for `blur_rect` including the screen AND all earlier annotations.
 pub fn bake_blur_patch(
     virtual_source: &RgbaImage,
@@ -542,30 +565,26 @@ pub fn bake_blur_patch(
     let mut img = render_export(virtual_source, blur_rect, scale_factor, earlier);
     let w = img.width() as i32;
     let h = img.height() as i32;
-    if pixelate {
-        let block = ((blur_radius * 1.4).clamp(6.0, 28.0) * scale_factor).round() as i32;
-        pixelate_region(&mut img, 0, 0, w, h, block);
-    } else {
-        smooth_blur_region(
-            &mut img,
-            0,
-            0,
-            w,
-            h,
-            (blur_radius * scale_factor).round().clamp(3.0, 22.0) as i32,
-        );
-    }
+    apply_blur_effect(&mut img, 0, 0, w, h, blur_radius, scale_factor, pixelate);
     egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
 }
 
 /// Crop `source` only to `rect` and apply strong frosted-glass blur on demand (zero full-screen blur cost).
+#[cfg(test)]
 pub fn bake_text_blur_patch(
     source: &RgbaImage,
     rect: Rect,
     scale_factor: f32,
     prior: &[Annotation],
 ) -> egui::ColorImage {
-    bake_blur_patch(source, rect, scale_factor, 18.0, false, prior)
+    bake_blur_patch(
+        source,
+        rect,
+        scale_factor,
+        super::text_blur_radius_for_thickness(3.0),
+        false,
+        prior,
+    )
 }
 
 /// Irreversible mosaic pixelation over `[x0..x1, y0..y1]`.
@@ -644,7 +663,7 @@ fn rounded_box_sdf(
 }
 
 /// Shared O(W * H) separable box blur over a linearized `[f32; 3]` RGB buffer.
-pub fn separable_box_blur_rgb(
+fn separable_box_blur_rgb(
     buf: &mut [[f32; 3]],
     w: usize,
     h: usize,
@@ -842,52 +861,6 @@ fn raster_disc(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, color: Rgba<u
     }
 }
 
-fn raster_thick_line(
-    img: &mut RgbaImage,
-    a: (f32, f32),
-    b: (f32, f32),
-    radius: f32,
-    color: Rgba<u8>,
-) {
-    let w = img.width() as i32;
-    let h = img.height() as i32;
-    if w == 0 || h == 0 {
-        return;
-    }
-    let outer = radius + 0.5;
-    let outer2 = outer * outer;
-    let pad = (radius + 1.5).ceil() as i32;
-    let min_x = ((a.0.min(b.0).floor() as i32) - pad).clamp(0, w - 1);
-    let max_x = ((a.0.max(b.0).ceil() as i32) + pad).clamp(0, w - 1);
-    let min_y = ((a.1.min(b.1).floor() as i32) - pad).clamp(0, h - 1);
-    let max_y = ((a.1.max(b.1).ceil() as i32) + pad).clamp(0, h - 1);
-
-    let abx = b.0 - a.0;
-    let aby = b.1 - a.1;
-    let len_sq = abx * abx + aby * aby;
-
-    for y in min_y..=max_y {
-        let fy = y as f32 + 0.5;
-        for x in min_x..=max_x {
-            let fx = x as f32 + 0.5;
-            let t = if len_sq < 1e-4 {
-                0.0
-            } else {
-                (((fx - a.0) * abx + (fy - a.1) * aby) / len_sq).clamp(0.0, 1.0)
-            };
-            let dx = fx - (a.0 + abx * t);
-            let dy = fy - (a.1 + aby * t);
-            let d2 = dx * dx + dy * dy;
-            if d2 <= outer2 {
-                let cov = (outer - d2.sqrt()).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    blend_pixel(img, x as u32, y as u32, color, cov);
-                }
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn raster_rect(
     img: &mut RgbaImage,
@@ -1036,15 +1009,18 @@ fn raster_arrow(
     let wing_l = (geom.wing_l.x, geom.wing_l.y);
     let wing_r = (geom.wing_r.x, geom.wing_r.y);
 
-    if dashed {
+    let mut px_polys: Vec<Vec<(f32, f32)>> = if dashed {
         let (dash_len, gap_len) = dash_params(logical_thickness, false);
-        let dashes = sample_dashed_polyline(&[start_logical, end_logical], dash_len, gap_len);
-        raster_opaque_polylines(img, &dashes, to_px, r, color);
+        sample_dashed_polyline(&[start_logical, end_logical], dash_len, gap_len)
+            .into_iter()
+            .map(|seg| seg.into_iter().map(to_px).collect())
+            .collect()
     } else {
-        raster_thick_line(img, start, end, r, color);
-    }
-    raster_thick_line(img, end, wing_l, r, color);
-    raster_thick_line(img, end, wing_r, r, color);
+        vec![vec![start, end]]
+    };
+    px_polys.push(vec![end, wing_l]);
+    px_polys.push(vec![end, wing_r]);
+    raster_px_polylines_masked(img, &px_polys, r, color, false);
 }
 
 /// Crisp vector glyph rasterizer for step numbers using embedded Roboto via `ab_glyph`.

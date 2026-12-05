@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{CornerRadius, Pos2, Rect, Stroke, Vec2};
+use raw_window_handle::HasWindowHandle;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
@@ -13,11 +14,13 @@ use crate::diagnostics;
 use crate::export::ExportFormat;
 use crate::icons;
 use crate::material::{
-    m3_accent_slider, m3_bg_slider, morph_radius, spring_animate, spring_reset, spring_scale,
-    ThemeColors,
+    lerp_color, m3_accent_slider, m3_bg_slider, m3_jpeg_quality_slider, morph_radius,
+    spring_animate, spring_reset, spring_scale, with_alpha, ThemeColors,
 };
-use crate::platform::{is_launch_at_startup, pick_folder_dialog, set_launch_at_startup};
-use crate::render::{cached_base_font_definitions, GlEguiWindow, WindowChrome};
+use crate::platform::{
+    is_launch_at_startup, is_wayland_session, pick_folder_dialog, set_launch_at_startup,
+};
+use crate::render::{configure_egui_dark_fonts, GlEguiWindow, WindowChrome};
 use crate::settings::{
     default_desktop_dir, AppSettings, HotkeyCode, HotkeySlot, HotkeySpec, Language, Strings,
     TextFont, ToolbarLayout,
@@ -48,8 +51,19 @@ impl SettingsOutcome {
 
 pub struct SettingsWindow {
     gl_win: GlEguiWindow,
-    event_proxy: EventLoopProxy<AppEvent>,
     modifiers: ModifiersState,
+    ui: SettingsUiState,
+    slot_anim_x: f32,
+    slot_anim_v: f32,
+    slot_anim_t: Instant,
+    slot_anim_settled: bool,
+    next_anim_frame: Option<Instant>,
+    measured_extra_h: f32,
+    applied_win_h: f32,
+}
+
+struct SettingsUiState {
+    event_proxy: Option<EventLoopProxy<AppEvent>>,
     recording: Option<HotkeySlot>,
     hotkey_warning: Option<(String, Instant)>,
     hk_failed: [bool; 4],
@@ -66,67 +80,201 @@ pub struct SettingsWindow {
     update_state: UpdateState,
 }
 
-fn detect_wayland() -> bool {
-    cfg!(target_os = "linux")
-        && (std::env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland")
-            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()))
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct SettingsLayoutMetrics {
+    screen_rect: Rect,
+    surface_rect: Rect,
+    appearance_rect: Rect,
+    behavior_rect: Rect,
+    export_rect: Rect,
+    subtab_rect: Option<Rect>,
+    hotkeys_rect: Rect,
+    footer_rect: Rect,
+}
+
+impl SettingsLayoutMetrics {
+    const EMPTY: Self = Self {
+        screen_rect: Rect::NOTHING,
+        surface_rect: Rect::NOTHING,
+        appearance_rect: Rect::NOTHING,
+        behavior_rect: Rect::NOTHING,
+        export_rect: Rect::NOTHING,
+        subtab_rect: None,
+        hotkeys_rect: Rect::NOTHING,
+        footer_rect: Rect::NOTHING,
+    };
+}
+
+const FRAME_PAD: f32 = 10.0;
+const TOP_FRAME_PAD: f32 = if cfg!(target_os = "macos") {
+    40.0
+} else {
+    FRAME_PAD
+};
+const SURFACE_STROKE: f32 = 1.0;
+const SURFACE_INNER_PAD: f32 = 6.0;
+const GAP: f32 = 6.0;
+const COL_W: f32 = 400.0;
+const CONTROL_W: f32 = 186.0;
+const LABEL_MAX_W: f32 = 178.0;
+const CARD_PAD: f32 = 12.0;
+const CARD_STROKE: f32 = 1.0;
+const CARD_CHROME_V: f32 = (CARD_PAD + CARD_STROKE) * 2.0;
+const HEADING_H: f32 = 16.0;
+const HEADING_GAP: f32 = 8.0;
+const ROW_H: f32 = 30.0;
+const PATH_H: f32 = 16.0;
+const EXPORT_PATH_TOP_GAP: f32 = 7.0;
+const EXPORT_PATH_BOT_GAP: f32 = 11.0;
+const HOTKEY_ROW_GAP: f32 = 12.0;
+const LEFT_BASE_ROW_GAP: f32 = 8.0;
+const SUBTAB_H: f32 = 42.0;
+const FOOTER_PAD_V: f32 = 8.0;
+const FOOTER_STROKE: f32 = 1.0;
+const FOOTER_H: f32 = ROW_H + (FOOTER_PAD_V + FOOTER_STROKE) * 2.0;
+const WAYLAND_NOTE_GAP: f32 = 6.0;
+const WAYLAND_NOTE_H: f32 = 14.0;
+const WAYLAND_EXTRA_H: f32 = WAYLAND_NOTE_GAP + WAYLAND_NOTE_H;
+const WIN_W: f32 = FRAME_PAD * 2.0
+    + SURFACE_STROKE * 2.0
+    + SURFACE_INNER_PAD * 2.0
+    + COL_W * 2.0
+    + GAP;
+const TITLEBAR_BG: egui::Color32 = egui::Color32::from_rgb(38, 39, 42);
+
+const EXPORT_CARD_H: f32 = CARD_CHROME_V
+    + HEADING_H
+    + HEADING_GAP
+    + ROW_H
+    + EXPORT_PATH_TOP_GAP
+    + PATH_H
+    + EXPORT_PATH_BOT_GAP
+    + ROW_H;
+
+const LEFT_BASE_H: f32 = (CARD_CHROME_V + HEADING_H + HEADING_GAP + 5.0 * ROW_H + 4.0 * LEFT_BASE_ROW_GAP)
+    + GAP
+    + (CARD_CHROME_V + HEADING_H + HEADING_GAP + 2.0 * ROW_H + LEFT_BASE_ROW_GAP);
+
+fn hotkeys_card_h(is_wayland: bool) -> f32 {
+    CARD_CHROME_V
+        + HEADING_H
+        + HEADING_GAP
+        + 4.0 * ROW_H
+        + 3.0 * HOTKEY_ROW_GAP
+        + if is_wayland { WAYLAND_EXTRA_H } else { 0.0 }
+}
+
+fn compute_body_h(slot_h: f32, is_wayland: bool) -> f32 {
+    (EXPORT_CARD_H + slot_h + GAP + hotkeys_card_h(is_wayland)).max(LEFT_BASE_H)
+}
+
+fn compute_surface_h(slot_h: f32, is_wayland: bool) -> f32 {
+    (SURFACE_STROKE + SURFACE_INNER_PAD) * 2.0 + compute_body_h(slot_h, is_wayland) + GAP + FOOTER_H
+}
+
+fn compute_window_h(slot_h: f32, is_wayland: bool, extra_h: f32) -> f32 {
+    TOP_FRAME_PAD + compute_surface_h(slot_h, is_wayland) + extra_h + FRAME_PAD
+}
+
+fn format_settings_title(t: &Strings) -> String {
+    let clean = t.settings_title.replace("ShotCraft", "");
+    let clean = clean.trim();
+    format!("ShotCraft v{} — {clean}", env!("CARGO_PKG_VERSION"))
 }
 
 impl SettingsWindow {
     pub fn open(
         event_loop: &ActiveEventLoop,
         lang: Language,
+        initial_format: ExportFormat,
         event_proxy: EventLoopProxy<AppEvent>,
         update_state: UpdateState,
     ) -> Result<Self, String> {
         let t = Strings::for_lang(lang);
-        let title = format!("ShotCraft v{} — {}", env!("CARGO_PKG_VERSION"), t.settings_title);
-        let is_wayland = detect_wayland();
-        let height = if is_wayland { 845.0 } else { 825.0 };
-        let win_attrs = WindowAttributes::default()
+        let title = format_settings_title(t);
+        let is_wayland = is_wayland_session();
+        let is_jpeg = initial_format == ExportFormat::Jpeg;
+        let initial_slot_h = if is_jpeg { SUBTAB_H } else { 0.0 };
+        let initial_h = compute_window_h(initial_slot_h, is_wayland, 0.0);
+        #[allow(unused_mut)]
+        let mut win_attrs = WindowAttributes::default()
             .with_title(title)
             .with_resizable(false)
-            .with_inner_size(LogicalSize::new(520.0, height));
+            .with_inner_size(LogicalSize::new(WIN_W, initial_h));
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            win_attrs = win_attrs
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true);
+        }
 
         let gl_win = GlEguiWindow::open(
             event_loop,
             win_attrs,
             WindowChrome::Standard,
             false,
-            configure_m3_fonts,
+            configure_egui_dark_fonts,
         )?;
+        if let Ok(handle) = gl_win.window.window_handle() {
+            crate::platform::configure_settings_window(
+                handle.as_raw(),
+                (TITLEBAR_BG.r(), TITLEBAR_BG.g(), TITLEBAR_BG.b()),
+            );
+        }
         let launch_at_startup = is_launch_at_startup();
         gl_win.window.focus_window();
         gl_win.window.request_redraw();
 
         Ok(Self {
             gl_win,
-            event_proxy,
             modifiers: ModifiersState::empty(),
-            recording: None,
-            hotkey_warning: None,
-            hk_failed: [false; 4],
-            launch_at_startup,
-            picking_folder: false,
-            lang_dropdown_open: false,
-            font_dropdown_open: false,
-            angle_editing: false,
-            angle_just_opened: false,
-            angle_buf: String::new(),
-            angle_drag_accum: 0.0,
-            pending_slider_save: false,
-            is_wayland,
-            update_state,
+            ui: SettingsUiState {
+                event_proxy: Some(event_proxy),
+                recording: None,
+                hotkey_warning: None,
+                hk_failed: [false; 4],
+                launch_at_startup,
+                picking_folder: false,
+                lang_dropdown_open: false,
+                font_dropdown_open: false,
+                angle_editing: false,
+                angle_just_opened: false,
+                angle_buf: String::new(),
+                angle_drag_accum: 0.0,
+                pending_slider_save: false,
+                is_wayland,
+                update_state,
+            },
+            slot_anim_x: initial_slot_h,
+            slot_anim_v: 0.0,
+            slot_anim_t: Instant::now(),
+            slot_anim_settled: true,
+            next_anim_frame: None,
+            measured_extra_h: 0.0,
+            applied_win_h: initial_h,
         })
     }
 
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.ui.recording.is_some()
+    }
+
+    pub fn flush_pending_saves(&mut self, settings: &mut AppSettings) {
+        if self.ui.pending_slider_save {
+            settings.save();
+            self.ui.pending_slider_save = false;
+        }
+    }
+
     pub fn set_hotkey_failures(&mut self, failed: [bool; 4]) {
-        self.hk_failed = failed;
+        self.ui.hk_failed = failed;
         self.gl_win.window.request_redraw();
     }
 
     pub fn set_update_state(&mut self, state: UpdateState) {
-        self.update_state = state;
+        self.ui.update_state = state;
         self.gl_win.window.request_redraw();
     }
 
@@ -140,17 +288,25 @@ impl SettingsWindow {
     }
 
     pub fn next_wakeup_at(&self) -> Option<Instant> {
-        self.hotkey_warning
+        let warn_at = self
+            .ui
+            .hotkey_warning
             .as_ref()
-            .map(|(_, ts)| *ts + Duration::from_secs(4))
+            .map(|(_, ts)| *ts + Duration::from_secs(4));
+        match (self.next_anim_frame, warn_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        }
     }
 
-    pub fn request_redraw(&self) {
+    pub fn on_wakeup_tick(&mut self) {
+        self.next_anim_frame = None;
         self.gl_win.window.request_redraw();
     }
 
     pub fn on_folder_picked(&mut self, dir: Option<PathBuf>, settings: &mut AppSettings) -> bool {
-        self.picking_folder = false;
+        self.ui.picking_folder = false;
         let updated = if let Some(d) = dir {
             settings.save_dir = d;
             settings.save();
@@ -168,10 +324,7 @@ impl SettingsWindow {
         settings: &mut AppSettings,
     ) -> SettingsOutcome {
         if let WindowEvent::CloseRequested = event {
-            if self.pending_slider_save {
-                settings.save();
-                self.pending_slider_save = false;
-            }
+            self.flush_pending_saves(settings);
             return SettingsOutcome::Close;
         }
 
@@ -182,17 +335,24 @@ impl SettingsWindow {
         if let WindowEvent::Focused(focused) = event {
             if !focused {
                 self.modifiers = ModifiersState::empty();
-            } else {
-                self.gl_win.window.request_redraw();
+                self.ui.recording = None;
+                self.flush_pending_saves(settings);
             }
+            self.gl_win.window.request_redraw();
         }
 
-        if let Some(slot) = self.recording
+        #[cfg(not(target_os = "macos"))]
+        if let WindowEvent::Resized(sz) = event {
+            let sf = (self.gl_win.window.scale_factor() as f32).max(1.0);
+            self.applied_win_h = sz.height as f32 / sf;
+        }
+
+        if let Some(slot) = self.ui.recording
             && let WindowEvent::KeyboardInput { event: key_ev, .. } = event
             && key_ev.state == ElementState::Pressed
         {
             if let PhysicalKey::Code(winit::keyboard::KeyCode::Escape) = key_ev.physical_key {
-                self.recording = None;
+                self.ui.recording = None;
                 self.gl_win.window.request_redraw();
                 return SettingsOutcome::KeepOpen;
             }
@@ -220,39 +380,43 @@ impl SettingsWindow {
                         key: hk_code,
                     };
                     if !spec.is_valid_hotkey() {
-                        self.hotkey_warning =
+                        self.ui.hotkey_warning =
                             Some((Strings::with_mod(t.hotkey_need_modifier), Instant::now()));
-                        self.recording = None;
+                        self.ui.recording = None;
                         self.gl_win.window.request_redraw();
                         return SettingsOutcome::KeepOpen;
                     }
                     if settings.hotkey_conflict(slot, spec).is_some() {
-                        self.hotkey_warning =
+                        self.ui.hotkey_warning =
                             Some((t.hotkey_conflict.to_string(), Instant::now()));
-                        self.recording = None;
+                        self.ui.recording = None;
                         self.gl_win.window.request_redraw();
                         return SettingsOutcome::KeepOpen;
                     }
-                    match slot {
-                        HotkeySlot::Fullscreen => settings.hk_fullscreen = spec,
-                        HotkeySlot::Area => settings.hk_area = spec,
-                        HotkeySlot::Window => settings.hk_window = spec,
-                        HotkeySlot::LiveDraw => settings.hk_live_draw = spec,
-                    }
+                    *settings.hotkey_mut(slot) = spec;
                     settings.save();
-                    self.hotkey_warning = None;
-                    self.recording = None;
+                    self.ui.hotkey_warning = None;
+                    self.ui.recording = None;
                     self.gl_win.window.request_redraw();
                     return SettingsOutcome::HotkeysChanged;
                 }
             }
-            self.hotkey_warning = Some((t.hotkey_unsupported_key.to_string(), Instant::now()));
+            self.ui.hotkey_warning = Some((t.hotkey_unsupported_key.to_string(), Instant::now()));
             self.gl_win.window.request_redraw();
             return SettingsOutcome::KeepOpen;
         }
 
         if self.gl_win.on_window_event(event) {
-            self.gl_win.window.request_redraw();
+            let defer_for_anim = self.next_anim_frame.is_some()
+                && matches!(
+                    event,
+                    WindowEvent::Resized(_)
+                        | WindowEvent::Moved(_)
+                        | WindowEvent::CursorMoved { .. }
+                );
+            if !defer_for_anim {
+                self.gl_win.window.request_redraw();
+            }
         }
 
         if matches!(event, WindowEvent::RedrawRequested) {
@@ -263,164 +427,117 @@ impl SettingsWindow {
     }
 
     fn draw_frame(&mut self, settings: &mut AppSettings) -> SettingsOutcome {
+        let frame_start = Instant::now();
+        self.next_anim_frame = None;
         self.gl_win.make_current();
-        if let Some((_, ts)) = &self.hotkey_warning
+        if let Some((_, ts)) = &self.ui.hotkey_warning
             && ts.elapsed() > Duration::from_secs(4)
         {
-            self.hotkey_warning = None;
+            self.ui.hotkey_warning = None;
+        }
+
+        // One shared critically-damped spring drives BOTH the window height and the
+        // JPEG sub-panel reveal, so the window edge and the panel glide together.
+        let is_jpeg = settings.export_format == ExportFormat::Jpeg;
+        let target_slot = if is_jpeg { SUBTAB_H } else { 0.0 };
+        if self.slot_anim_settled {
+            if (target_slot - self.slot_anim_x).abs() >= 0.01 {
+                self.slot_anim_settled = false;
+                self.slot_anim_t = frame_start;
+            }
+        } else {
+            let dt = frame_start.saturating_duration_since(self.slot_anim_t).as_secs_f32();
+            self.slot_anim_t = frame_start;
+            if dt >= 1e-6 {
+                let (x, v, _) = crate::material::spring::spring_step(
+                    self.slot_anim_x / SUBTAB_H,
+                    self.slot_anim_v / SUBTAB_H,
+                    target_slot / SUBTAB_H,
+                    dt,
+                    0.42,
+                    1.0,
+                );
+                self.slot_anim_x = (x * SUBTAB_H).clamp(0.0, SUBTAB_H);
+                self.slot_anim_v = v * SUBTAB_H;
+                if (self.slot_anim_x - target_slot).abs() < 0.25 {
+                    self.slot_anim_x = target_slot;
+                    self.slot_anim_v = 0.0;
+                    self.slot_anim_settled = true;
+                }
+            }
+        }
+        let mut slot_animating = !self.slot_anim_settled;
+        // Whole logical pixels keep the window edge crisp on every frame.
+        let slot_h = self.slot_anim_x.round();
+        let desired_h = compute_window_h(slot_h, self.ui.is_wayland, self.measured_extra_h);
+
+        if (desired_h - self.applied_win_h).abs() >= 0.5 {
+            let resized_anchored = self
+                .gl_win
+                .window
+                .window_handle()
+                .ok()
+                .is_some_and(|handle| {
+                    crate::platform::resize_window_anchored_top(
+                        handle.as_raw(),
+                        WIN_W as f64,
+                        desired_h as f64,
+                    )
+                });
+            if !resized_anchored {
+                let _ = self
+                    .gl_win
+                    .window
+                    .request_inner_size(LogicalSize::new(WIN_W, desired_h));
+            } else {
+                self.applied_win_h = desired_h;
+            }
+            self.gl_win.sync_surface_size_current();
         }
 
         let raw_input = self.gl_win.take_egui_input();
         let egui_ctx = self.gl_win.egui_ctx.clone();
         let mut outcome = SettingsOutcome::KeepOpen;
         let mut lang_changed = false;
-
+        let mut metrics = SettingsLayoutMetrics::EMPTY;
         let full_output = egui_ctx.run(raw_input, |ctx| {
-            let t = Strings::for_lang(settings.language);
-            let theme =
-                ThemeColors::from_positions(settings.bg_color_pos, settings.accent_color_pos);
-            let mut dropdown_anchor = Rect::NOTHING;
-            let mut font_anchor = Rect::NOTHING;
-            let prev_recording = self.recording;
-
-            if let Some((_, ts)) = &self.hotkey_warning {
-                let rem = Duration::from_secs(4).saturating_sub(ts.elapsed());
-                if !rem.is_zero() {
-                    ctx.request_repaint_after(rem);
-                }
-            }
-
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::NONE
-                        .fill(theme.surface)
-                        .inner_margin(egui::Margin::same(12)),
-                )
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::NONE
-                                .inner_margin(egui::Margin::same(6))
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.horizontal(|ui| {
-                                        icon_label(
-                                            ui,
-                                            icons::draw_tray_settings_icon,
-                                            t.settings_title,
-                                            20.0,
-                                            theme.accent,
-                                            theme.on_surface,
-                                            true,
-                                        );
-                                    });
-                                    ui.add_space(12.0);
-
-                                    outcome = outcome.merge(self.draw_interface_card(
-                                        ui,
-                                        settings,
-                                        t,
-                                        &theme,
-                                        &mut dropdown_anchor,
-                                        &mut font_anchor,
-                                    ));
-                                    ui.add_space(10.0);
-
-                                    outcome = outcome
-                                        .merge(self.draw_theme_card(ui, settings, t, &theme));
-                                    ui.add_space(10.0);
-
-                                    outcome = outcome
-                                        .merge(self.draw_folder_card(ui, settings, t, &theme));
-                                    ui.add_space(10.0);
-
-                                    self.draw_hotkeys_card(ui, settings, t, &theme);
-                                    ui.add_space(10.0);
-
-                                    self.draw_updates_card(ui, t, &theme);
-                                });
-                        });
-                });
-
-            let lang_popup_rect = draw_dropdown_popup(
-                ctx,
-                "lang_dropdown_popup",
-                "lang_drop_anim",
-                self.lang_dropdown_open,
-                dropdown_anchor,
-                &theme,
-                |ui| {
-                    for lang in Language::ALL {
-                        let selected = settings.language == lang;
-                        if dropdown_item(ui, lang.label(), 13.0, selected, &theme) {
-                            settings.language = lang;
-                            settings.save();
-                            self.lang_dropdown_open = false;
-                            outcome = outcome.merge(SettingsOutcome::TrayMenuChanged);
-                            lang_changed = true;
-                        }
-                    }
-                },
-            );
-
-            let font_popup_rect = draw_dropdown_popup(
-                ctx,
-                "font_dropdown_popup",
-                "font_drop_anim",
-                self.font_dropdown_open,
-                font_anchor,
-                &theme,
-                |ui| {
-                    for tf in TextFont::ALL {
-                        let selected = settings.text_font == tf;
-                        if dropdown_item(ui, tf.label(), 12.5, selected, &theme) {
-                            settings.text_font = tf;
-                            settings.save();
-                            self.font_dropdown_open = false;
-                            outcome = outcome.merge(SettingsOutcome::PrefsChanged);
-                        }
-                    }
-                },
-            );
-
-            if let Some(click_pos) = ctx.input(|i| {
-                if i.pointer.primary_clicked() {
-                    i.pointer.interact_pos()
-                } else {
-                    None
-                }
-            }) {
-                if self.lang_dropdown_open
-                    && !lang_popup_rect.contains(click_pos)
-                    && !dropdown_anchor.contains(click_pos)
-                {
-                    self.lang_dropdown_open = false;
-                }
-                if self.font_dropdown_open
-                    && !font_popup_rect.contains(click_pos)
-                    && !font_anchor.contains(click_pos)
-                {
-                    self.font_dropdown_open = false;
-                }
-                if self.recording.is_some() && self.recording == prev_recording {
-                    self.recording = None;
-                }
-            }
+            let (step_outcome, step_lang_changed, step_metrics) =
+                self.ui.draw_ui(ctx, settings, slot_h);
+            outcome = step_outcome;
+            lang_changed = step_lang_changed;
+            metrics = step_metrics;
         });
 
-        let theme_after =
-            ThemeColors::from_positions(settings.bg_color_pos, settings.accent_color_pos);
-        if lang_changed {
-            let t = Strings::for_lang(settings.language);
-            self.gl_win.window.set_title(&format!(
-                "ShotCraft v{} — {}",
-                env!("CARGO_PKG_VERSION"),
-                t.settings_title
-            ));
+        let post_target = if settings.export_format == ExportFormat::Jpeg {
+            SUBTAB_H
+        } else {
+            0.0
+        };
+        if self.slot_anim_settled && (post_target - self.slot_anim_x).abs() >= 0.01 {
+            self.slot_anim_settled = false;
+            self.slot_anim_t = frame_start;
+            slot_animating = true;
         }
 
-        let clear_col = theme_after.surface;
+        let mut need_size_sync = false;
+        if self.slot_anim_settled {
+            let expected_surface_h = compute_surface_h(slot_h, self.ui.is_wayland);
+            let drift = (metrics.surface_rect.height() - expected_surface_h).round();
+            if drift.is_finite()
+                && (0.0..=120.0).contains(&drift)
+                && (drift - self.measured_extra_h).abs() >= 1.0
+            {
+                self.measured_extra_h = drift;
+                need_size_sync = true;
+            }
+        }
+
+        if lang_changed {
+            let t = Strings::for_lang(settings.language);
+            self.gl_win.window.set_title(&format_settings_title(t));
+        }
+
+        let clear_col = TITLEBAR_BG;
         let needs_repaint = self.gl_win.paint_frame(
             [
                 clear_col.r() as f32 / 255.0,
@@ -431,191 +548,392 @@ impl SettingsWindow {
             full_output,
         );
 
-        if outcome != SettingsOutcome::KeepOpen || self.recording.is_some() || needs_repaint {
+        if slot_animating {
+            let target_next = frame_start + Duration::from_millis(16);
+            if need_size_sync {
+                self.gl_win.window.request_redraw();
+            } else {
+                // Always yield back to the OS run loop (at least 4 ms) so CoreAnimation
+                // commits every resized frame instead of coalescing rapid setFrame calls.
+                self.next_anim_frame =
+                    Some(target_next.max(Instant::now() + Duration::from_millis(4)));
+            }
+        } else if outcome != SettingsOutcome::KeepOpen
+            || self.ui.recording.is_some()
+            || needs_repaint
+            || need_size_sync
+        {
             self.gl_win.window.request_redraw();
         }
 
         outcome
     }
+}
 
-    fn draw_interface_card(
+impl SettingsUiState {
+    fn draw_ui(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &mut AppSettings,
+        slot_h: f32,
+    ) -> (SettingsOutcome, bool, SettingsLayoutMetrics) {
+        let reveal_t = (slot_h / SUBTAB_H).clamp(0.0, 1.0);
+        let t = Strings::for_lang(settings.language);
+        let theme = ThemeColors::from_positions(settings.bg_color_pos, settings.accent_color_pos);
+        let mut outcome = SettingsOutcome::KeepOpen;
+        let mut lang_changed = false;
+        let mut dropdown_anchor = Rect::NOTHING;
+        let mut font_anchor = Rect::NOTHING;
+        let prev_recording = self.recording;
+
+        if let Some((_, ts)) = &self.hotkey_warning {
+            let rem = Duration::from_secs(4).saturating_sub(ts.elapsed());
+            if !rem.is_zero() {
+                ctx.request_repaint_after(rem);
+            }
+        }
+
+        let mut surface_rect = Rect::NOTHING;
+        let mut appearance_rect = Rect::NOTHING;
+        let mut behavior_rect = Rect::NOTHING;
+        let mut export_rect = Rect::NOTHING;
+        let mut subtab_rect = None;
+        let mut hotkeys_rect = Rect::NOTHING;
+        let mut footer_rect = Rect::NOTHING;
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(TITLEBAR_BG)
+                    .inner_margin(egui::Margin {
+                        left: FRAME_PAD as i8,
+                        right: FRAME_PAD as i8,
+                        top: TOP_FRAME_PAD as i8,
+                        bottom: FRAME_PAD as i8,
+                    }),
+            )
+            .show(ctx, |ui| {
+                let surface_resp = egui::Frame::NONE
+                    .fill(theme.surface)
+                    .corner_radius(CornerRadius::same(14))
+                    .stroke(Stroke::new(
+                        SURFACE_STROKE,
+                        egui::Color32::from_rgb(10, 11, 14),
+                    ))
+                    .inner_margin(egui::Margin::same(SURFACE_INNER_PAD as i8))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        let body_h = compute_body_h(slot_h, self.is_wayland);
+                        let left_row_gap =
+                            LEFT_BASE_ROW_GAP + (body_h - LEFT_BASE_H).max(0.0) / 5.0;
+
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(COL_W, body_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let (app_out, app_rect) = self.draw_appearance_card(
+                                        ui,
+                                        settings,
+                                        t,
+                                        &theme,
+                                        left_row_gap,
+                                        &mut dropdown_anchor,
+                                        &mut font_anchor,
+                                    );
+                                    outcome = outcome.merge(app_out);
+                                    appearance_rect = app_rect;
+                                    ui.add_space(GAP);
+                                    let (beh_out, beh_rect) = self.draw_behavior_card(
+                                        ui,
+                                        settings,
+                                        t,
+                                        &theme,
+                                        left_row_gap,
+                                    );
+                                    outcome = outcome.merge(beh_out);
+                                    behavior_rect = beh_rect;
+                                },
+                            );
+                            ui.add_space(GAP);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(COL_W, body_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let (exp_out, exp_rect, sub_rect) = self.draw_export_card(
+                                        ui,
+                                        settings,
+                                        t,
+                                        &theme,
+                                        slot_h,
+                                        reveal_t,
+                                    );
+                                    outcome = outcome.merge(exp_out);
+                                    export_rect = exp_rect;
+                                    subtab_rect = sub_rect;
+                                    ui.add_space(GAP);
+                                    hotkeys_rect = ui
+                                        .push_id("settings_hotkeys_card", |ui| {
+                                            self.draw_hotkeys_card(ui, settings, t, &theme)
+                                        })
+                                        .inner;
+                                },
+                            );
+                        });
+
+                        ui.add_space(GAP);
+                        footer_rect = self.draw_footer_bar(ui, t, &theme);
+                    });
+                surface_rect = surface_resp.response.rect;
+            });
+
+        if self.pending_slider_save && ctx.input(|i| !i.pointer.any_down()) {
+            settings.save();
+            self.pending_slider_save = false;
+        }
+
+        let lang_popup_rect = draw_dropdown_popup(
+            ctx,
+            "lang_dropdown_popup",
+            "lang_drop_anim",
+            self.lang_dropdown_open,
+            dropdown_anchor,
+            &theme,
+            |ui| {
+                for lang in Language::ALL {
+                    let selected = settings.language == lang;
+                    if dropdown_item(ui, lang.label(), 13.0, selected, &theme) {
+                        settings.language = lang;
+                        settings.save();
+                        self.lang_dropdown_open = false;
+                        outcome = outcome.merge(SettingsOutcome::TrayMenuChanged);
+                        lang_changed = true;
+                    }
+                }
+            },
+        );
+
+        let font_popup_rect = draw_dropdown_popup(
+            ctx,
+            "font_dropdown_popup",
+            "font_drop_anim",
+            self.font_dropdown_open,
+            font_anchor,
+            &theme,
+            |ui| {
+                for tf in TextFont::ALL {
+                    let selected = settings.text_font == tf;
+                    if dropdown_item(ui, tf.label(), 12.5, selected, &theme) {
+                        settings.text_font = tf;
+                        settings.save();
+                        self.font_dropdown_open = false;
+                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+                    }
+                }
+            },
+        );
+
+        if let Some(click_pos) = ctx.input(|i| {
+            if i.pointer.primary_clicked() {
+                i.pointer.interact_pos()
+            } else {
+                None
+            }
+        }) {
+            if self.lang_dropdown_open
+                && !lang_popup_rect.contains(click_pos)
+                && !dropdown_anchor.contains(click_pos)
+            {
+                self.lang_dropdown_open = false;
+            }
+            if self.font_dropdown_open
+                && !font_popup_rect.contains(click_pos)
+                && !font_anchor.contains(click_pos)
+            {
+                self.font_dropdown_open = false;
+            }
+            if self.recording.is_some() && self.recording == prev_recording {
+                self.recording = None;
+            }
+        }
+
+        let metrics = SettingsLayoutMetrics {
+            screen_rect: ctx.screen_rect(),
+            surface_rect,
+            appearance_rect,
+            behavior_rect,
+            export_rect,
+            subtab_rect,
+            hotkeys_rect,
+            footer_rect,
+        };
+        (outcome, lang_changed, metrics)
+    }
+
+    fn apply_slider_save(
+        &mut self,
+        changed: bool,
+        committed: bool,
+        settings: &mut AppSettings,
+        outcome: &mut SettingsOutcome,
+    ) {
+        if changed {
+            self.pending_slider_save = true;
+            *outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+        }
+        if committed && self.pending_slider_save {
+            settings.save();
+            self.pending_slider_save = false;
+            *outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_appearance_card(
         &mut self,
         ui: &mut egui::Ui,
         settings: &mut AppSettings,
         t: &Strings,
         theme: &ThemeColors,
+        row_gap: f32,
         dropdown_anchor: &mut Rect,
         font_anchor: &mut Rect,
-    ) -> SettingsOutcome {
+    ) -> (SettingsOutcome, Rect) {
         let mut outcome = SettingsOutcome::KeepOpen;
         let icon_col = muted_text_color(theme.on_surface);
-        m3_card(ui, theme, |ui| {
-            ui.horizontal(|ui| {
-                icon_label(
-                    ui,
-                    icons::draw_settings_lang_icon,
-                    t.settings_lang,
-                    14.0,
-                    icon_col,
-                    theme.on_surface,
-                    false,
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let arrow = if self.lang_dropdown_open { "^" } else { "v" };
-                    let label = format!("{}  {}", settings.language.label(), arrow);
-                    let (rect, resp) = draw_dropdown_trigger(
-                        ui,
-                        &label,
-                        13.0,
-                        self.lang_dropdown_open,
-                        theme,
-                    );
-                    *dropdown_anchor = rect;
-                    if resp.clicked() {
-                        self.lang_dropdown_open = !self.lang_dropdown_open;
-                        self.font_dropdown_open = false;
-                    }
-                });
-            });
+        let card_rect = m3_card(ui, theme, |ui| {
+            section_heading(ui, t.settings_section_appearance, theme);
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                icon_label(
-                    ui,
-                    icons::draw_text_icon,
-                    t.settings_text_font,
-                    13.5,
-                    icon_col,
-                    theme.on_surface,
-                    false,
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let arrow = if self.font_dropdown_open { "^" } else { "v" };
-                    let label = format!("{}  {}", settings.text_font.label(), arrow);
-                    let (rect, resp) = draw_dropdown_trigger(
-                        ui,
-                        &label,
-                        12.5,
-                        self.font_dropdown_open,
-                        theme,
-                    );
-                    *font_anchor = rect;
-                    if resp.clicked() {
-                        self.font_dropdown_open = !self.font_dropdown_open;
-                        self.lang_dropdown_open = false;
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                icon_label(
-                    ui,
-                    icons::draw_settings_layout_icon,
-                    t.settings_toolbar_layout,
-                    13.5,
-                    icon_col,
-                    theme.on_surface,
-                    false,
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (seg_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(186.0, 30.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(seg_rect, 15.0, theme.surface_container_high);
-                    ui.painter().rect_stroke(
-                        seg_rect,
-                        15.0,
-                        Stroke::new(1.0_f32, theme.outline),
-                        egui::StrokeKind::Inside,
-                    );
 
-                    let is_vert = settings.toolbar_layout == ToolbarLayout::Vertical;
-                    let slide_t = spring_animate(
-                        ui.ctx(),
-                        egui::Id::new("settings_layout_slide"),
-                        if is_vert { 1.0 } else { 0.0 },
+            settings_row(ui, icons::draw_settings_lang_icon, t.settings_lang, icon_col, theme, |ui| {
+                let arrow = if self.lang_dropdown_open { "^" } else { "v" };
+                let label = format!("{}  {}", settings.language.label(), arrow);
+                let (rect, resp) =
+                    draw_dropdown_trigger(ui, &label, 13.0, self.lang_dropdown_open, theme);
+                *dropdown_anchor = rect;
+                if resp.clicked() {
+                    self.lang_dropdown_open = !self.lang_dropdown_open;
+                    self.font_dropdown_open = false;
+                }
+            });
+            ui.add_space(row_gap);
+
+            settings_row(ui, icons::draw_settings_bg_icon, t.settings_bg_color, icon_col, theme, |ui| {
+                let (changed, committed) = m3_bg_slider(ui, &mut settings.bg_color_pos, theme);
+                self.apply_slider_save(changed, committed, settings, &mut outcome);
+            });
+            ui.add_space(row_gap);
+
+            settings_row(
+                ui,
+                icons::draw_settings_accent_icon,
+                t.settings_accent_color,
+                theme.accent,
+                theme,
+                |ui| {
+                    let (changed, committed) =
+                        m3_accent_slider(ui, &mut settings.accent_color_pos, theme);
+                    self.apply_slider_save(changed, committed, settings, &mut outcome);
+                },
+            );
+            ui.add_space(row_gap);
+
+            settings_row(ui, icons::draw_text_icon, t.settings_text_font, icon_col, theme, |ui| {
+                let arrow = if self.font_dropdown_open { "^" } else { "v" };
+                let label = format!("{}  {}", settings.text_font.label(), arrow);
+                let (rect, resp) =
+                    draw_dropdown_trigger(ui, &label, 12.5, self.font_dropdown_open, theme);
+                *font_anchor = rect;
+                if resp.clicked() {
+                    self.font_dropdown_open = !self.font_dropdown_open;
+                    self.lang_dropdown_open = false;
+                }
+            });
+            ui.add_space(row_gap);
+
+            settings_row(
+                ui,
+                icons::draw_settings_layout_icon,
+                t.settings_toolbar_layout,
+                icon_col,
+                theme,
+                |ui| {
+                    let options = [
+                        (ToolbarLayout::Horizontal, t.layout_horizontal),
+                        (ToolbarLayout::Vertical, t.layout_vertical),
+                    ];
+                    if let Some(next) = m3_segmented_control(
+                        ui,
+                        "settings_layout_slide",
+                        Some("seg_pill_spring"),
+                        settings.toolbar_layout,
+                        &options,
+                        &[egui::Id::new("seg_horiz"), egui::Id::new("seg_vert")],
+                        12.0,
                         0.38,
                         0.78,
-                    )
-                    .clamp(-0.04, 1.04);
-                    let half_w = seg_rect.width() * 0.5;
-                    let left_rect =
-                        Rect::from_min_size(seg_rect.min, Vec2::new(half_w, seg_rect.height()));
-                    let right_rect = Rect::from_min_size(
-                        Pos2::new(seg_rect.left() + half_w, seg_rect.top()),
-                        Vec2::new(half_w, seg_rect.height()),
-                    );
-
-                    let resp_h =
-                        ui.interact(left_rect, egui::Id::new("seg_horiz"), egui::Sense::click());
-                    let resp_v =
-                        ui.interact(right_rect, egui::Id::new("seg_vert"), egui::Sense::click());
-
-                    let pill_x = seg_rect.left() + 2.0 + slide_t * half_w;
-                    let pill_rect = Rect::from_min_size(
-                        Pos2::new(pill_x, seg_rect.top() + 2.0),
-                        Vec2::new(half_w - 4.0, seg_rect.height() - 4.0),
-                    );
-                    let active_resp = if is_vert { &resp_v } else { &resp_h };
-                    let pill_scale = spring_scale(
-                        ui.ctx(),
-                        egui::Id::new("seg_pill_spring"),
-                        active_resp.hovered(),
-                        active_resp.is_pointer_button_down_on(),
-                    );
-                    let pill_draw =
-                        Rect::from_center_size(pill_rect.center(), pill_rect.size() * pill_scale);
-                    ui.painter().rect_filled(pill_draw, 7.0, theme.accent);
-
-                    ui.painter().text(
-                        left_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        t.layout_horizontal,
-                        egui::FontId::proportional(12.0),
-                        if !is_vert {
-                            theme.on_accent
-                        } else {
-                            theme.on_surface
-                        },
-                    );
-                    ui.painter().text(
-                        right_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        t.layout_vertical,
-                        egui::FontId::proportional(12.0),
-                        if is_vert {
-                            theme.on_accent
-                        } else {
-                            theme.on_surface
-                        },
-                    );
-
-                    if resp_h.clicked() && settings.toolbar_layout != ToolbarLayout::Horizontal {
-                        settings.toolbar_layout = ToolbarLayout::Horizontal;
+                        theme,
+                    ) {
+                        settings.toolbar_layout = next;
                         settings.save();
-                        outcome = SettingsOutcome::PrefsChanged;
+                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
                     }
-                    if resp_v.clicked() && settings.toolbar_layout != ToolbarLayout::Vertical {
-                        settings.toolbar_layout = ToolbarLayout::Vertical;
-                        settings.save();
-                        outcome = SettingsOutcome::PrefsChanged;
-                    }
-                });
-            });
+                },
+            );
+        });
+        (outcome, card_rect)
+    }
+
+    fn draw_behavior_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut AppSettings,
+        t: &Strings,
+        theme: &ThemeColors,
+        row_gap: f32,
+    ) -> (SettingsOutcome, Rect) {
+        let mut outcome = SettingsOutcome::KeepOpen;
+        let icon_col = muted_text_color(theme.on_surface);
+        let card_rect = m3_card(ui, theme, |ui| {
+            section_heading(ui, t.settings_section_behavior, theme);
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                icon_label(
+
+            settings_row(ui, icons::draw_settings_angle_icon, t.settings_shift_angle, icon_col, theme, |ui| {
+                if angle_step_widget(
                     ui,
-                    icons::draw_tray_settings_icon,
-                    t.settings_launch_at_startup,
-                    13.5,
-                    icon_col,
-                    theme.on_surface,
-                    false,
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    &mut settings.snap_angle_deg,
+                    &mut self.angle_editing,
+                    &mut self.angle_just_opened,
+                    &mut self.angle_buf,
+                    &mut self.angle_drag_accum,
+                    t.settings_angle_hint,
+                    theme,
+                ) {
+                    settings.save();
+                    outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+                }
+            });
+            ui.add_space(row_gap);
+
+            settings_row(
+                ui,
+                icons::draw_settings_startup_icon,
+                t.settings_launch_at_startup,
+                icon_col,
+                theme,
+                |ui| {
+                    let (slot_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(CONTROL_W, ROW_H), egui::Sense::hover());
+                    let sw_rect = Rect::from_min_size(
+                        Pos2::new(slot_rect.right() - 44.0, slot_rect.center().y - 12.0),
+                        Vec2::new(44.0, 24.0),
+                    );
+                    let sw_resp =
+                        ui.interact(sw_rect, egui::Id::new("settings_autostart_hit"), egui::Sense::click());
                     let on = self.launch_at_startup;
-                    let (sw_rect, sw_resp) =
-                        ui.allocate_exact_size(Vec2::new(44.0, 24.0), egui::Sense::click());
                     let anim_t = spring_animate(
                         ui.ctx(),
                         egui::Id::new("settings_autostart_sw"),
@@ -652,214 +970,196 @@ impl SettingsWindow {
                             Err(e) => diagnostics::log_error("autostart", &e),
                         }
                     }
-                });
-            });
+                },
+            );
         });
-        outcome
+        (outcome, card_rect)
     }
 
-    fn draw_theme_card(
+    fn draw_export_card(
         &mut self,
         ui: &mut egui::Ui,
         settings: &mut AppSettings,
         t: &Strings,
         theme: &ThemeColors,
-    ) -> SettingsOutcome {
+        slot_h: f32,
+        reveal_t: f32,
+    ) -> (SettingsOutcome, Rect, Option<Rect>) {
         let mut outcome = SettingsOutcome::KeepOpen;
         let icon_col = muted_text_color(theme.on_surface);
-        m3_card(ui, theme, |ui| {
-            ui.horizontal(|ui| {
-                icon_label(
-                    ui,
-                    icons::draw_settings_bg_icon,
-                    t.settings_bg_color,
-                    13.5,
-                    icon_col,
-                    theme.on_surface,
-                    false,
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (changed, committed) = m3_bg_slider(ui, &mut settings.bg_color_pos, theme);
-                    if changed {
-                        self.pending_slider_save = true;
-                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
-                    }
-                    if committed && self.pending_slider_save {
-                        settings.save();
-                        self.pending_slider_save = false;
-                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                icon_label(
-                    ui,
-                    icons::draw_settings_accent_icon,
-                    t.settings_accent_color,
-                    13.5,
-                    theme.accent,
-                    theme.on_surface,
-                    false,
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (changed, committed) =
-                        m3_accent_slider(ui, &mut settings.accent_color_pos, theme);
-                    if changed {
-                        self.pending_slider_save = true;
-                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
-                    }
-                    if committed && self.pending_slider_save {
-                        settings.save();
-                        self.pending_slider_save = false;
-                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                icon_label(
-                    ui,
-                    icons::draw_settings_angle_icon,
-                    t.settings_shift_angle,
-                    13.5,
-                    icon_col,
-                    theme.on_surface,
-                    false,
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if angle_step_widget(
-                        ui,
-                        &mut settings.snap_angle_deg,
-                        &mut self.angle_editing,
-                        &mut self.angle_just_opened,
-                        &mut self.angle_buf,
-                        &mut self.angle_drag_accum,
-                        t.settings_angle_hint,
-                        theme,
-                    ) {
-                        settings.save();
-                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
-                    }
-                });
-            });
-        });
-        if self.pending_slider_save && ui.ctx().input(|i| !i.pointer.any_down()) {
-            settings.save();
-            self.pending_slider_save = false;
-        }
-        outcome
-    }
+        let sub_bg_idx = ui.painter().add(egui::Shape::Noop);
+        let sub_grad_idx = ui.painter().add(egui::Shape::Noop);
+        let sub_border_idx = ui.painter().add(egui::Shape::Noop);
+        let export_rect = m3_card(ui, theme, |ui| {
+            section_heading(ui, t.settings_section_export, theme);
+            ui.add_space(HEADING_GAP);
 
-    fn draw_folder_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        settings: &mut AppSettings,
-        t: &Strings,
-        theme: &ThemeColors,
-    ) -> SettingsOutcome {
-        let mut outcome = SettingsOutcome::KeepOpen;
-        let icon_col = muted_text_color(theme.on_surface);
-        m3_card(ui, theme, |ui| {
-            ui.horizontal(|ui| {
-                icon_label(
-                    ui,
-                    icons::draw_tray_folder_icon,
-                    t.settings_folder,
-                    13.5,
-                    icon_col,
-                    theme.on_surface,
-                    false,
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_pick = !self.picking_folder;
-                    if m3_sized_pill_btn(ui, 186.0, t.settings_choose, can_pick, can_pick, theme) {
-                        self.picking_folder = true;
-                        let proxy = self.event_proxy.clone();
+            settings_row(ui, icons::draw_tray_folder_icon, t.settings_folder, icon_col, theme, |ui| {
+                let half_btn = (CONTROL_W - 8.0) * 0.5;
+                if m3_sized_pill_btn(ui, half_btn, t.settings_desktop, false, true, theme) {
+                    settings.save_dir = default_desktop_dir();
+                    settings.save();
+                    outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+                }
+                ui.add_space(8.0);
+                let can_pick = !self.picking_folder;
+                if m3_sized_pill_btn(ui, half_btn, t.settings_choose, can_pick, can_pick, theme) {
+                    self.picking_folder = true;
+                    if let Some(proxy) = self.event_proxy.clone() {
                         std::thread::spawn(move || {
-                            let dir = pick_folder_dialog();
+                            let dir = std::panic::catch_unwind(pick_folder_dialog).ok().flatten();
                             let _ = proxy.send_event(AppEvent::FolderPicked(dir));
                         });
                     }
-                });
+                }
             });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let path_str = settings.save_dir.display().to_string();
-                let display_path = truncate_path_middle(&path_str, 30);
-                ui.label(
-                    egui::RichText::new(display_path)
-                        .size(12.0)
-                        .color(theme.accent),
-                )
-                .on_hover_text(path_str);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if m3_sized_pill_btn(ui, 186.0, t.settings_desktop, false, true, theme) {
-                        settings.save_dir = default_desktop_dir();
+            ui.add_space(EXPORT_PATH_TOP_GAP);
+
+            let path_str = settings.save_dir.display().to_string();
+            let display_path = truncate_path_middle(&path_str, 44);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), PATH_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(display_path)
+                                .size(11.5)
+                                .color(theme.accent),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(path_str);
+                },
+            );
+
+            ui.add_space(EXPORT_PATH_BOT_GAP);
+            settings_row(
+                ui,
+                icons::draw_settings_format_icon,
+                t.settings_export_format,
+                icon_col,
+                theme,
+                |ui| {
+                    let options = [
+                        (ExportFormat::Png, ExportFormat::Png.label()),
+                        (ExportFormat::Jpeg, ExportFormat::Jpeg.label()),
+                        (ExportFormat::Webp, ExportFormat::Webp.label()),
+                    ];
+                    let hit_ids = [
+                        egui::Id::new(("settings_fmt", 0usize)),
+                        egui::Id::new(("settings_fmt", 1usize)),
+                        egui::Id::new(("settings_fmt", 2usize)),
+                    ];
+                    if let Some(next) = m3_segmented_control(
+                        ui,
+                        "settings_export_fmt_slide",
+                        None,
+                        settings.export_format,
+                        &options,
+                        &hit_ids,
+                        11.5,
+                        0.34,
+                        0.80,
+                        theme,
+                    ) {
+                        settings.export_format = next;
                         settings.save();
-                        outcome = SettingsOutcome::PrefsChanged;
+                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
                     }
-                });
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                icon_label(
-                    ui,
-                    icons::draw_settings_accent_icon,
-                    t.settings_export_format,
-                    13.5,
-                    icon_col,
-                    theme.on_surface,
-                    false,
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (seg_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(186.0, 28.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(seg_rect, 14.0, theme.surface_container_high);
-                    ui.painter().rect_stroke(
-                        seg_rect,
-                        14.0,
-                        Stroke::new(1.0_f32, theme.outline),
-                        egui::StrokeKind::Inside,
-                    );
-                    let seg_w = seg_rect.width() / 3.0;
-                    for (i, &fmt) in ExportFormat::ALL.iter().enumerate() {
-                        let btn_rect = Rect::from_min_size(
-                            Pos2::new(seg_rect.left() + seg_w * i as f32, seg_rect.top()),
-                            Vec2::new(seg_w, seg_rect.height()),
-                        );
-                        let resp = ui.interact(
-                            btn_rect,
-                            egui::Id::new(("settings_fmt", i)),
-                            egui::Sense::click(),
-                        );
-                        let selected = settings.export_format == fmt;
-                        if selected {
-                            let pill = btn_rect.shrink(2.0);
-                            ui.painter().rect_filled(pill, 12.0, theme.accent);
-                        }
-                        ui.painter().text(
-                            btn_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            fmt.label(),
-                            egui::FontId::proportional(11.5),
-                            if selected {
-                                theme.on_accent
-                            } else {
-                                theme.on_surface
-                            },
-                        );
-                        if resp.clicked() && !selected {
-                            settings.export_format = fmt;
-                            settings.save();
-                            outcome = SettingsOutcome::PrefsChanged;
-                        }
-                    }
-                });
-            });
+                },
+            );
         });
-        outcome
+
+        let mut subtab_rect = None;
+        if slot_h >= 1.0 {
+            const OVERLAP: f32 = 8.0;
+            let (clip_rect, _) =
+                ui.allocate_exact_size(Vec2::new(COL_W, slot_h), egui::Sense::hover());
+            subtab_rect = Some(clip_rect);
+            let drawer_w = COL_W;
+            let drawer_rect = Rect::from_min_max(
+                Pos2::new(export_rect.left(), export_rect.bottom() - OVERLAP),
+                Pos2::new(export_rect.right(), export_rect.bottom() + slot_h),
+            );
+            let vis_alpha = reveal_t.powf(0.75).clamp(0.0, 1.0);
+            let sub_base = lerp_color(theme.surface, theme.surface_container, 0.5);
+            let sub_bg = with_alpha(sub_base, (255.0 * vis_alpha).round() as u8);
+            let sub_border = with_alpha(theme.accent, (115.0 * vis_alpha).round() as u8);
+            let corner_r = CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 8,
+                se: 8,
+            };
+            ui.painter()
+                .set(sub_bg_idx, egui::Shape::rect_filled(drawer_rect, corner_r, sub_bg));
+            ui.painter().set(
+                sub_border_idx,
+                egui::Shape::rect_stroke(
+                    drawer_rect,
+                    corner_r,
+                    Stroke::new(1.0_f32, sub_border),
+                    egui::StrokeKind::Inside,
+                ),
+            );
+
+            let grad_h = 16.0_f32.min(slot_h);
+            if grad_h > 0.5 {
+                let mut mesh = egui::Mesh::default();
+                let top_col = egui::Color32::from_black_alpha((95.0 * vis_alpha).round() as u8);
+                let bot_col = egui::Color32::TRANSPARENT;
+                let gx0 = drawer_rect.left() + 1.0;
+                let gx1 = (drawer_rect.right() - 1.0).max(gx0);
+                let gy0 = (export_rect.bottom() - 2.0).max(drawer_rect.top());
+                let gy1 = (export_rect.bottom() + grad_h).min(drawer_rect.bottom());
+                mesh.colored_vertex(Pos2::new(gx0, gy0), top_col);
+                mesh.colored_vertex(Pos2::new(gx1, gy0), top_col);
+                mesh.colored_vertex(Pos2::new(gx1, gy1), bot_col);
+                mesh.colored_vertex(Pos2::new(gx0, gy1), bot_col);
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                ui.painter().set(sub_grad_idx, egui::Shape::mesh(mesh));
+            }
+
+            let slide_offset = -(SUBTAB_H - slot_h);
+            let content_rect = Rect::from_min_size(
+                Pos2::new(clip_rect.left() + 12.0, clip_rect.top() + slide_offset + 6.0),
+                Vec2::new(drawer_w - 24.0, ROW_H),
+            );
+            let shown_clip = Rect::from_min_max(
+                clip_rect.min,
+                Pos2::new(clip_rect.right(), export_rect.bottom() + slot_h),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(content_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            child.set_clip_rect(shown_clip.intersect(ui.clip_rect()));
+            let label_alpha = (reveal_t.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let label_col = with_alpha(theme.on_surface, label_alpha);
+            child.allocate_ui_with_layout(
+                Vec2::new((drawer_w - 24.0 - CONTROL_W - 8.0).max(80.0), ROW_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(t.settings_jpeg_quality)
+                                .size(13.0)
+                                .color(label_col),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+            child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (changed, committed) =
+                    m3_jpeg_quality_slider(ui, &mut settings.jpeg_quality, theme);
+                self.apply_slider_save(changed, committed, settings, &mut outcome);
+            });
+        }
+        (outcome, export_rect, subtab_rect)
     }
 
     fn draw_hotkeys_card(
@@ -868,30 +1168,25 @@ impl SettingsWindow {
         settings: &AppSettings,
         t: &Strings,
         theme: &ThemeColors,
-    ) {
-        let icon_col = muted_text_color(theme.on_surface);
+    ) -> Rect {
         m3_card(ui, theme, |ui| {
-            ui.horizontal(|ui| {
-                icon_label(
-                    ui,
-                    icons::draw_settings_keyboard_icon,
-                    t.settings_hotkeys,
-                    13.5,
-                    icon_col,
-                    theme.on_surface,
-                    false,
-                );
-                if let Some((warn, _)) = &self.hotkey_warning {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(warn)
-                                .size(11.5)
-                                .color(egui::Color32::from_rgb(255, 130, 130)),
-                        );
-                    });
-                }
-            });
-            ui.add_space(10.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), HEADING_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    section_heading(ui, t.settings_hotkeys, theme);
+                    if let Some((warn, _)) = &self.hotkey_warning {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(warn)
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(255, 130, 130)),
+                            );
+                        });
+                    }
+                },
+            );
+            ui.add_space(HEADING_GAP);
 
             type HotkeyRowEntry<'a> = (
                 HotkeySlot,
@@ -927,7 +1222,7 @@ impl SettingsWindow {
             ];
             for (idx, (slot, label, spec, icon_fn)) in slots.into_iter().enumerate() {
                 if idx > 0 {
-                    ui.add_space(8.0);
+                    ui.add_space(HOTKEY_ROW_GAP);
                 }
                 hotkey_row(
                     ui,
@@ -948,128 +1243,141 @@ impl SettingsWindow {
 
             if self.is_wayland {
                 let muted = muted_text_color(theme.on_surface);
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(t.wayland_hotkeys_note)
-                        .size(11.0)
-                        .color(muted),
+                ui.add_space(WAYLAND_NOTE_GAP);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), WAYLAND_NOTE_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(t.wayland_hotkeys_note)
+                                    .size(10.5)
+                                    .color(muted),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
             }
-        });
+        })
     }
 
-    fn draw_updates_card(&mut self, ui: &mut egui::Ui, t: &Strings, theme: &ThemeColors) {
-        m3_card(ui, theme, |ui| {
-            let presentation = format_update_status(
-                &self.update_state,
-                t,
-                theme,
-                env!("CARGO_PKG_VERSION"),
-            );
-
-            let update_icon_col = if matches!(self.update_state, UpdateState::Available(_)) {
-                theme.accent
-            } else {
-                muted_text_color(theme.on_surface)
-            };
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        icon_label(
-                            ui,
-                            icons::draw_tray_update_icon,
-                            t.settings_updates,
-                            13.5,
-                            update_icon_col,
-                            theme.on_surface,
-                            false,
-                        );
-                    });
-                    ui.add_space(2.0);
-                    let status_resp = ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(presentation.text)
-                                .size(11.5)
-                                .color(presentation.color),
-                        )
-                        .sense(if presentation.release_url.is_some() {
-                            egui::Sense::click()
-                        } else {
-                            egui::Sense::hover()
-                        }),
+    fn draw_footer_bar(&mut self, ui: &mut egui::Ui, t: &Strings, theme: &ThemeColors) -> Rect {
+        let muted = muted_text_color(theme.on_surface);
+        let presentation = format_update_status(
+            &self.update_state,
+            t,
+            theme,
+            env!("CARGO_PKG_VERSION"),
+        );
+        let accent_border = with_alpha(theme.accent, 135);
+        let resp = egui::Frame::NONE
+            .fill(theme.surface_container)
+            .stroke(Stroke::new(FOOTER_STROKE, accent_border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, FOOTER_PAD_V as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(concat!("ShotCraft v", env!("CARGO_PKG_VERSION")))
+                            .size(12.0)
+                            .color(muted),
                     );
-                    if let Some(url) = presentation.release_url {
-                        let resp = status_resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(&url);
-                        if resp.clicked() {
-                            crate::updater::open_url_in_browser(&url);
-                        }
-                    } else if let Some(tip) = presentation.tooltip {
-                        status_resp.on_hover_text(tip);
-                    }
-                    if let UpdateState::Downloading { progress, .. } = &self.update_state {
-                        ui.add_space(4.0);
-                        let (bar_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(210.0, 5.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(bar_rect, 2.5, theme.surface_container_high);
-                        let fill_w = (bar_rect.width() * progress.clamp(0.0, 1.0)).max(5.0);
-                        let fill_rect = Rect::from_min_size(
-                            bar_rect.min,
-                            Vec2::new(fill_w, bar_rect.height()),
-                        );
-                        ui.painter().rect_filled(fill_rect, 2.5, theme.accent);
-                    }
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if m3_sized_pill_btn(ui, 74.0, t.settings_open_log, false, true, theme) {
+                    ui.add_space(10.0);
+                    if m3_sized_pill_btn(ui, 64.0, t.settings_open_log, false, true, theme) {
                         diagnostics::open_log_dir();
                     }
-                    ui.add_space(8.0);
-                    let busy = matches!(
-                        self.update_state,
-                        UpdateState::Checking | UpdateState::Downloading { .. }
-                    );
-                    match &self.update_state {
-                        UpdateState::Available(info) => {
-                            if m3_sized_pill_btn(ui, 118.0, t.update_install, true, true, theme) {
-                                self.update_state = UpdateState::Downloading {
-                                    version: info.version.clone(),
-                                    progress: 0.0,
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let busy = matches!(
+                            self.update_state,
+                            UpdateState::Checking | UpdateState::Downloading { .. }
+                        );
+                        match &self.update_state {
+                            UpdateState::Available(info) => {
+                                if m3_sized_pill_btn(ui, 124.0, t.update_install, true, true, theme) {
+                                    self.update_state = UpdateState::Downloading {
+                                        version: info.version.clone(),
+                                        progress: 0.0,
+                                    };
+                                    if let Some(proxy) = &self.event_proxy {
+                                        let _ = proxy.send_event(AppEvent::TriggerUpdateInstall);
+                                    }
+                                }
+                            }
+                            _ => {
+                                let btn_text = if matches!(
+                                    self.update_state,
+                                    UpdateState::Downloading { .. }
+                                ) {
+                                    t.update_downloading
+                                } else if matches!(self.update_state, UpdateState::Checking) {
+                                    t.update_checking
+                                } else {
+                                    t.update_check
                                 };
-                                let _ = self
-                                    .event_proxy
-                                    .send_event(AppEvent::TriggerUpdateInstall);
+                                if m3_sized_pill_btn(ui, 124.0, btn_text, false, !busy, theme)
+                                    && !busy
+                                {
+                                    self.update_state = UpdateState::Checking;
+                                    if let Some(proxy) = &self.event_proxy {
+                                        let _ = proxy.send_event(AppEvent::TriggerUpdateCheck);
+                                    }
+                                }
                             }
                         }
-                        _ => {
-                            let btn_text = if matches!(
-                                self.update_state,
-                                UpdateState::Downloading { .. }
-                            ) {
-                                t.update_downloading
-                            } else if matches!(self.update_state, UpdateState::Checking) {
-                                t.update_checking
-                            } else {
-                                t.update_check
-                            };
-                            if m3_sized_pill_btn(ui, 118.0, btn_text, false, !busy, theme) && !busy
-                            {
-                                self.update_state = UpdateState::Checking;
-                                let _ = self
-                                    .event_proxy
-                                    .send_event(AppEvent::TriggerUpdateCheck);
+
+                        if !matches!(self.update_state, UpdateState::Idle) {
+                            ui.add_space(10.0);
+                            if let UpdateState::Downloading { progress, .. } = &self.update_state {
+                                let (bar_rect, _) = ui
+                                    .allocate_exact_size(Vec2::new(100.0, 5.0), egui::Sense::hover());
+                                ui.painter()
+                                    .rect_filled(bar_rect, 2.5, theme.surface_container_high);
+                                let fill_w = (bar_rect.width() * progress.clamp(0.0, 1.0)).max(5.0);
+                                let fill_rect = Rect::from_min_size(
+                                    bar_rect.min,
+                                    Vec2::new(fill_w, bar_rect.height()),
+                                );
+                                ui.painter().rect_filled(fill_rect, 2.5, theme.accent);
+                                ui.add_space(8.0);
+                            }
+
+                            let status_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(presentation.text)
+                                        .size(11.5)
+                                        .color(presentation.color),
+                                )
+                                .sense(if presentation.release_url.is_some() {
+                                    egui::Sense::click()
+                                } else {
+                                    egui::Sense::hover()
+                                }),
+                            );
+                            if let Some(url) = presentation.release_url {
+                                let resp = status_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(&url);
+                                if resp.clicked() {
+                                    crate::updater::open_url_in_browser(&url);
+                                }
+                            } else if let Some(tip) = presentation.tooltip {
+                                status_resp.on_hover_text(tip);
                             }
                         }
-                    }
+                    });
                 });
             });
-        });
+        let r = resp.response.rect;
+        ui.painter().line_segment(
+            [Pos2::new(r.left() + 10.0, r.top() + 0.5), Pos2::new(r.right() - 10.0, r.top() + 0.5)],
+            Stroke::new(1.0_f32, with_alpha(theme.accent, 180)),
+        );
+        r
     }
 }
-
 #[allow(clippy::too_many_arguments)]
 fn draw_dropdown_popup(
     ctx: &egui::Context,
@@ -1086,7 +1394,9 @@ fn draw_dropdown_popup(
         return Rect::NOTHING;
     }
     let pop_t = spring_animate(ctx, id, 1.0, 0.36, 0.78).clamp(0.0, 1.08);
-    let drop_pos = Pos2::new(anchor.left(), anchor.bottom() + 6.0 - (1.0 - pop_t) * 8.0);
+    let max_y = (ctx.screen_rect().bottom() - 256.0).max(16.0);
+    let base_y = (anchor.bottom() + 6.0).min(max_y);
+    let drop_pos = Pos2::new(anchor.left(), base_y - (1.0 - pop_t) * 8.0);
     let area_resp = egui::Area::new(egui::Id::new(area_id))
         .fixed_pos(drop_pos)
         .order(egui::Order::Foreground)
@@ -1094,6 +1404,171 @@ fn draw_dropdown_popup(
             dropdown_popup_frame(ui, anchor.width() - 12.0, theme, add_items);
         });
     area_resp.response.rect
+}
+
+fn section_heading(ui: &mut egui::Ui, title: &str, theme: &ThemeColors) {
+    let col = muted_text_color(theme.on_surface);
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width().min(200.0), 16.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(
+                egui::RichText::new(title.to_uppercase())
+                    .size(10.5)
+                    .strong()
+                    .color(col),
+            );
+        },
+    );
+}
+
+fn settings_row(
+    ui: &mut egui::Ui,
+    icon_fn: fn(&egui::Painter, Rect, egui::Color32),
+    label: &str,
+    icon_color: egui::Color32,
+    theme: &ThemeColors,
+    add_control: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        settings_row_label(ui, icon_fn, label, LABEL_MAX_W, icon_color, theme.on_surface);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_control);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn m3_segmented_control<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    slide_id: &'static str,
+    pill_spring_id: Option<&'static str>,
+    current: T,
+    options: &[(T, &str)],
+    hit_ids: &[egui::Id],
+    font_size: f32,
+    response: f32,
+    damping: f32,
+    theme: &ThemeColors,
+) -> Option<T> {
+    let count = options.len().max(1);
+    let (seg_rect, _) = ui.allocate_exact_size(Vec2::new(CONTROL_W, ROW_H), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(seg_rect, 15.0, theme.surface_container_high);
+    ui.painter().rect_stroke(
+        seg_rect,
+        15.0,
+        Stroke::new(1.0_f32, theme.outline),
+        egui::StrokeKind::Inside,
+    );
+
+    let active_idx = options
+        .iter()
+        .position(|(val, _)| *val == current)
+        .unwrap_or(0);
+    let slide_t = spring_animate(
+        ui.ctx(),
+        egui::Id::new(slide_id),
+        active_idx as f32,
+        response,
+        damping,
+    )
+    .clamp(-0.04, (count - 1) as f32 + 0.04);
+
+    let seg_w = seg_rect.width() / count as f32;
+    let mut resps = Vec::with_capacity(count);
+    for (i, &id) in hit_ids.iter().enumerate().take(count) {
+        let btn_rect = Rect::from_min_size(
+            Pos2::new(seg_rect.left() + seg_w * i as f32, seg_rect.top()),
+            Vec2::new(seg_w, seg_rect.height()),
+        );
+        resps.push((btn_rect, ui.interact(btn_rect, id, egui::Sense::click())));
+    }
+
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(seg_rect.left() + 2.0 + slide_t * seg_w, seg_rect.top() + 2.0),
+        Vec2::new(seg_w - 4.0, seg_rect.height() - 4.0),
+    );
+    let pill_draw = if let Some(pid) = pill_spring_id {
+        let (_, active_resp) = &resps[active_idx];
+        let pill_scale = spring_scale(
+            ui.ctx(),
+            egui::Id::new(pid),
+            active_resp.hovered(),
+            active_resp.is_pointer_button_down_on(),
+        );
+        Rect::from_center_size(pill_rect.center(), pill_rect.size() * pill_scale)
+    } else {
+        pill_rect
+    };
+    ui.painter().rect_filled(pill_draw, 13.0, theme.accent);
+
+    let mut chosen = None;
+    for (i, ((val, label), (btn_rect, resp))) in options.iter().zip(resps.iter()).enumerate() {
+        let selected = i == active_idx;
+        ui.painter().text(
+            btn_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            egui::FontId::proportional(font_size),
+            if selected {
+                theme.on_accent
+            } else {
+                theme.on_surface
+            },
+        );
+        if resp.clicked() && !selected {
+            chosen = Some(*val);
+        }
+    }
+    chosen
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_morph_pill(
+    ui: &egui::Ui,
+    rect: Rect,
+    resp: &egui::Response,
+    morphed: bool,
+    hovered: bool,
+    pressed: bool,
+    fill: egui::Color32,
+    stroke: Option<Stroke>,
+) -> Rect {
+    let scale = spring_scale(ui.ctx(), resp.id, hovered, pressed);
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let r = morph_radius(ui.ctx(), resp.id, draw_rect.height(), morphed || pressed);
+    ui.painter().rect_filled(draw_rect, r, fill);
+    if let Some(s) = stroke {
+        ui.painter()
+            .rect_stroke(draw_rect, r, s, egui::StrokeKind::Inside);
+    }
+    draw_rect
+}
+
+fn settings_row_label(
+    ui: &mut egui::Ui,
+    icon_fn: fn(&egui::Painter, Rect, egui::Color32),
+    text: &str,
+    max_width: f32,
+    icon_color: egui::Color32,
+    text_color: egui::Color32,
+) {
+    let (slot, _) = ui.allocate_exact_size(Vec2::new(16.0, ROW_H), egui::Sense::hover());
+    let icon_rect = Rect::from_center_size(slot.center(), Vec2::splat(16.0));
+    icon_fn(ui.painter(), icon_rect, icon_color);
+    ui.add_space(7.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new((max_width - 23.0).max(60.0), ROW_H),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let resp = ui.add(
+                egui::Label::new(egui::RichText::new(text).size(13.0).color(text_color))
+                    .truncate(),
+            );
+            if text.chars().count() > 22 {
+                resp.on_hover_text(text);
+            }
+        },
+    );
 }
 
 struct UpdateStatusPresentation {
@@ -1104,7 +1579,7 @@ struct UpdateStatusPresentation {
 }
 
 fn muted_text_color(on_surface: egui::Color32) -> egui::Color32 {
-    egui::Color32::from_rgba_unmultiplied(on_surface.r(), on_surface.g(), on_surface.b(), 175)
+    with_alpha(on_surface, 175)
 }
 
 fn format_update_status(
@@ -1196,40 +1671,26 @@ fn draw_dropdown_trigger(
     theme: &ThemeColors,
 ) -> (Rect, egui::Response) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(186.0, 30.0), egui::Sense::click());
-    let scale = spring_scale(
-        ui.ctx(),
-        resp.id,
+    let draw_rect = draw_morph_pill(
+        ui,
+        rect,
+        &resp,
+        open,
         resp.hovered(),
         resp.is_pointer_button_down_on(),
-    );
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let r = morph_radius(
-        ui.ctx(),
-        resp.id,
-        draw_rect.height(),
-        open || resp.is_pointer_button_down_on(),
-    );
-    ui.painter().rect_filled(
-        draw_rect,
-        r,
         if open {
             theme.accent
         } else {
             theme.surface_container_high
         },
-    );
-    ui.painter().rect_stroke(
-        draw_rect,
-        r,
-        Stroke::new(
+        Some(Stroke::new(
             1.0_f32,
             if resp.hovered() && !open {
                 theme.accent
             } else {
                 theme.outline
             },
-        ),
-        egui::StrokeKind::Inside,
+        )),
     );
     let clipped = ui.painter().with_clip_rect(draw_rect.shrink2(Vec2::new(8.0, 0.0)));
     clipped.text(
@@ -1260,7 +1721,7 @@ fn dropdown_popup_frame(
             offset: [0, 6],
             blur: 16,
             spread: 0,
-            color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+            color: egui::Color32::from_black_alpha(115),
         })
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
@@ -1374,13 +1835,6 @@ fn angle_step_widget(
 
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(186.0, 30.0), egui::Sense::click_and_drag());
-    let scale = spring_scale(
-        ui.ctx(),
-        resp.id,
-        resp.hovered(),
-        resp.is_pointer_button_down_on(),
-    );
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
     if resp.drag_started() {
         *drag_accum = 0.0;
     }
@@ -1413,25 +1867,22 @@ fn angle_step_widget(
     } else {
         theme.accent
     };
-    let r = morph_radius(
-        ui.ctx(),
-        resp.id,
-        draw_rect.height(),
-        resp.dragged() || resp.is_pointer_button_down_on(),
-    );
-    ui.painter().rect_filled(draw_rect, r, bg);
-    ui.painter().rect_stroke(
-        draw_rect,
-        r,
-        Stroke::new(
+    let draw_rect = draw_morph_pill(
+        ui,
+        rect,
+        &resp,
+        resp.dragged(),
+        resp.hovered(),
+        resp.is_pointer_button_down_on(),
+        bg,
+        Some(Stroke::new(
             1.0_f32,
             if resp.hovered() {
                 theme.accent
             } else {
                 theme.outline
             },
-        ),
-        egui::StrokeKind::Inside,
+        )),
     );
     ui.painter().text(
         draw_rect.center(),
@@ -1444,31 +1895,29 @@ fn angle_step_widget(
     changed
 }
 
-fn m3_card(ui: &mut egui::Ui, theme: &ThemeColors, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn m3_card(ui: &mut egui::Ui, theme: &ThemeColors, add_contents: impl FnOnce(&mut egui::Ui)) -> Rect {
+    let accent_border = with_alpha(theme.accent, 135);
     let resp = egui::Frame::NONE
         .fill(theme.surface_container)
-        .stroke(Stroke::new(1.0_f32, theme.outline))
-        .corner_radius(CornerRadius::same(12))
+        .stroke(Stroke::new(CARD_STROKE, accent_border))
+        .corner_radius(CornerRadius::same(8))
         .shadow(egui::Shadow {
             offset: [0, 2],
             blur: 8,
             spread: 0,
-            color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+            color: egui::Color32::from_black_alpha(48),
         })
-        .inner_margin(egui::Margin::same(14))
+        .inner_margin(egui::Margin::same(CARD_PAD as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
-    ui.painter().rect_stroke(
-        resp.response.rect.shrink(1.0),
-        11.0,
-        Stroke::new(
-            0.8_f32,
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-        ),
-        egui::StrokeKind::Inside,
+    let r = resp.response.rect;
+    ui.painter().line_segment(
+        [Pos2::new(r.left() + 8.0, r.top() + 0.5), Pos2::new(r.right() - 8.0, r.top() + 0.5)],
+        Stroke::new(1.0_f32, with_alpha(theme.accent, 180)),
     );
+    r
 }
 
 fn m3_sized_pill_btn(
@@ -1487,18 +1936,10 @@ fn m3_sized_pill_btn(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), sense);
     let hovered = enabled && resp.hovered();
     let pressed = enabled && resp.is_pointer_button_down_on();
-    let scale = spring_scale(ui.ctx(), resp.id, hovered, pressed);
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let r = morph_radius(ui.ctx(), resp.id, draw_rect.height(), primary || pressed);
     let (bg, fg) = if !enabled {
         (
             theme.surface_container_high,
-            egui::Color32::from_rgba_unmultiplied(
-                theme.on_surface.r(),
-                theme.on_surface.g(),
-                theme.on_surface.b(),
-                140,
-            ),
+            with_alpha(theme.on_surface, 140),
         )
     } else if primary {
         (
@@ -1512,18 +1953,13 @@ fn m3_sized_pill_btn(
     } else {
         (theme.surface_container_high, theme.on_surface)
     };
-    ui.painter().rect_filled(draw_rect, r, bg);
-    if !primary {
-        ui.painter().rect_stroke(
-            draw_rect,
-            r,
-            Stroke::new(
-                1.0_f32,
-                if hovered { theme.accent } else { theme.outline },
-            ),
-            egui::StrokeKind::Inside,
-        );
-    }
+    let stroke = (!primary).then(|| {
+        Stroke::new(
+            1.0_f32,
+            if hovered { theme.accent } else { theme.outline },
+        )
+    });
+    let draw_rect = draw_morph_pill(ui, rect, &resp, primary, hovered, pressed, bg, stroke);
     ui.painter().text(
         draw_rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -1532,26 +1968,6 @@ fn m3_sized_pill_btn(
         fg,
     );
     enabled && resp.clicked()
-}
-
-fn icon_label(
-    ui: &mut egui::Ui,
-    icon_fn: fn(&egui::Painter, Rect, egui::Color32),
-    text: &str,
-    font_size: f32,
-    icon_color: egui::Color32,
-    text_color: egui::Color32,
-    strong: bool,
-) {
-    let icon_sz = if strong { 18.0 } else { 16.0 };
-    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(icon_sz), egui::Sense::hover());
-    icon_fn(ui.painter(), icon_rect, icon_color);
-    ui.add_space(7.0);
-    let mut rt = egui::RichText::new(text).size(font_size).color(text_color);
-    if strong {
-        rt = rt.strong();
-    }
-    ui.label(rt);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1569,47 +1985,18 @@ fn hotkey_row(
 ) {
     let icon_col = muted_text_color(theme.on_surface);
     ui.horizontal(|ui| {
-        icon_label(ui, icon_fn, label, 13.0, icon_col, theme.on_surface, false);
+        settings_row_label(ui, icon_fn, label, LABEL_MAX_W, icon_col, theme.on_surface);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let text = if recording {
-                press_text.to_string()
-            } else {
-                spec.display()
-            };
-            let (bg, fg) = if recording {
-                (theme.accent_hover, theme.on_accent)
-            } else if failed {
-                (
-                    theme.surface_container_high,
-                    egui::Color32::from_rgb(255, 130, 130),
-                )
-            } else {
-                (theme.surface_container_high, theme.accent)
-            };
             let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(186.0, 30.0), egui::Sense::click());
-            let scale = spring_scale(
-                ui.ctx(),
-                resp.id,
-                resp.hovered(),
-                resp.is_pointer_button_down_on(),
-            );
-            let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-            let r = morph_radius(
-                ui.ctx(),
-                resp.id,
-                draw_rect.height(),
-                recording || resp.is_pointer_button_down_on(),
-            );
-            ui.painter().rect_filled(draw_rect, r, bg);
+                ui.allocate_exact_size(Vec2::new(CONTROL_W, ROW_H), egui::Sense::click());
+            let bg = if recording {
+                theme.accent_hover
+            } else {
+                theme.surface_container_high
+            };
             let stroke_col = if recording {
                 let pulse = (ui.ctx().input(|i| i.time) * 6.0).sin() as f32 * 0.5 + 0.5;
-                egui::Color32::from_rgba_unmultiplied(
-                    255,
-                    255,
-                    255,
-                    (120.0 + 135.0 * pulse).round() as u8,
-                )
+                egui::Color32::from_white_alpha((120.0 + 135.0 * pulse).round() as u8)
             } else if failed {
                 egui::Color32::from_rgb(240, 110, 110)
             } else if resp.hovered() {
@@ -1617,19 +2004,69 @@ fn hotkey_row(
             } else {
                 theme.outline
             };
-            ui.painter().rect_stroke(
-                draw_rect,
-                r,
-                Stroke::new(if recording || failed { 1.6_f32 } else { 1.0_f32 }, stroke_col),
-                egui::StrokeKind::Inside,
+            let draw_rect = draw_morph_pill(
+                ui,
+                rect,
+                &resp,
+                recording,
+                resp.hovered(),
+                resp.is_pointer_button_down_on(),
+                bg,
+                Some(Stroke::new(
+                    if recording || failed { 1.6_f32 } else { 1.0_f32 },
+                    stroke_col,
+                )),
             );
-            ui.painter().text(
-                draw_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::proportional(12.5),
-                fg,
-            );
+
+            if recording {
+                ui.painter().text(
+                    draw_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    press_text,
+                    egui::FontId::proportional(12.0),
+                    theme.on_accent,
+                );
+            } else {
+                let parts = spec.display_parts();
+                let font = egui::FontId::proportional(11.0);
+                let text_col = if failed {
+                    egui::Color32::from_rgb(255, 130, 130)
+                } else {
+                    theme.accent
+                };
+                let gap = 4.0;
+                let mut widths = [0.0_f32; 5];
+                let count = parts.len().min(widths.len());
+                for (i, &part) in parts.iter().take(count).enumerate() {
+                    let galley = ui.painter().layout_no_wrap(part.to_string(), font.clone(), text_col);
+                    widths[i] = (galley.size().x + 11.0).max(22.0);
+                }
+                let total_w: f32 =
+                    widths[..count].iter().sum::<f32>() + gap * (count.saturating_sub(1) as f32);
+                let mut x = draw_rect.center().x - total_w * 0.5;
+                let cap_h = 21.0;
+                let cap_top = draw_rect.center().y - cap_h * 0.5;
+                let clipped = ui.painter().with_clip_rect(draw_rect.shrink2(Vec2::new(4.0, 1.0)));
+                for (part, &w) in parts.iter().zip(widths[..count].iter()) {
+                    let cap_rect = Rect::from_min_size(Pos2::new(x, cap_top), Vec2::new(w, cap_h));
+                    clipped.rect_filled(cap_rect, 5.0, theme.surface);
+                    clipped.rect_stroke(
+                        cap_rect,
+                        5.0,
+                        Stroke::new(0.9_f32, theme.outline),
+                        egui::StrokeKind::Inside,
+                    );
+                    clipped.text(
+                        cap_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        *part,
+                        font.clone(),
+                        text_col,
+                    );
+                    x += w + gap;
+                }
+            }
+
             let clicked = resp.clicked();
             if failed && !recording {
                 resp.on_hover_text(failed_tip);
@@ -1639,14 +2076,6 @@ fn hotkey_row(
             }
         });
     });
-}
-
-fn configure_m3_fonts(ctx: &egui::Context) {
-    ctx.set_fonts(cached_base_font_definitions());
-
-    let mut style = (*ctx.style()).clone();
-    style.visuals.dark_mode = true;
-    ctx.set_style(style);
 }
 
 #[cfg(test)]
@@ -1719,5 +2148,126 @@ mod tests {
         assert_eq!(PrefsChanged.merge(TrayMenuChanged), TrayMenuChanged);
         assert_eq!(TrayMenuChanged.merge(HotkeysChanged), HotkeysChanged);
         assert_eq!(HotkeysChanged.merge(Close), Close);
+    }
+
+    fn run_settings_layout(
+        format: ExportFormat,
+        reveal_t: f32,
+        lang: Language,
+        is_wayland: bool,
+    ) -> SettingsLayoutMetrics {
+        let ctx = egui::Context::default();
+        configure_egui_dark_fonts(&ctx);
+        let mut settings = AppSettings {
+            export_format: format,
+            language: lang,
+            ..AppSettings::default()
+        };
+        let mut state = SettingsUiState {
+            event_proxy: None,
+            recording: None,
+            hotkey_warning: None,
+            hk_failed: [false; 4],
+            launch_at_startup: false,
+            picking_folder: false,
+            lang_dropdown_open: false,
+            font_dropdown_open: false,
+            angle_editing: false,
+            angle_just_opened: false,
+            angle_buf: String::new(),
+            angle_drag_accum: 0.0,
+            pending_slider_save: false,
+            is_wayland,
+            update_state: UpdateState::Idle,
+        };
+        let slot_h = if format == ExportFormat::Jpeg {
+            (SUBTAB_H * reveal_t).round()
+        } else {
+            0.0
+        };
+        let win_h = compute_window_h(slot_h, is_wayland, 0.0);
+        let mut metrics = SettingsLayoutMetrics::EMPTY;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIN_W, win_h))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let (_, _, m) = state.draw_ui(ctx, &mut settings, slot_h);
+                metrics = m;
+            });
+        }
+        metrics
+    }
+
+    fn assert_close(actual: f32, expected: f32, label: &str) {
+        assert!(
+            (actual - expected).abs() <= 0.5,
+            "{label}: expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn settings_layout_enforces_exact_10px_frame_and_6px_gaps_for_png_jpeg_and_mid_anim() {
+        let cases = [
+            (ExportFormat::Png, 0.0, Language::Uk, false),
+            (ExportFormat::Jpeg, 1.0, Language::Uk, false),
+            (ExportFormat::Jpeg, 0.5, Language::Uk, false),
+            (ExportFormat::Png, 0.0, Language::En, false),
+            (ExportFormat::Png, 0.0, Language::Uk, true),
+            (ExportFormat::Jpeg, 1.0, Language::Uk, true),
+        ];
+        for (fmt, t, lang, wayland) in cases {
+            let m = run_settings_layout(fmt, t, lang, wayland);
+            let inner_pad = SURFACE_INNER_PAD + SURFACE_STROKE;
+
+            // Symmetrical 10px outer frame (left/right/bottom) and exact top frame
+            assert_close(m.surface_rect.left() - m.screen_rect.left(), FRAME_PAD, "outer left");
+            assert_close(m.screen_rect.right() - m.surface_rect.right(), FRAME_PAD, "outer right");
+            assert_close(m.screen_rect.bottom() - m.surface_rect.bottom(), FRAME_PAD, "outer bottom");
+            assert_close(m.surface_rect.top() - m.screen_rect.top(), TOP_FRAME_PAD, "outer top");
+
+            // Inner surface padding around cards and footer
+            assert_close(m.appearance_rect.left() - m.surface_rect.left(), inner_pad, "inner left");
+            assert_close(m.surface_rect.right() - m.export_rect.right(), inner_pad, "inner right");
+            assert_close(m.appearance_rect.top() - m.surface_rect.top(), inner_pad, "inner top");
+            assert_close(m.surface_rect.bottom() - m.footer_rect.bottom(), inner_pad, "inner bottom");
+
+            // Exact 6px gaps between all blocks
+            assert_close(m.export_rect.left() - m.appearance_rect.right(), GAP, "col gap");
+            assert_close(m.behavior_rect.top() - m.appearance_rect.bottom(), GAP, "left cards gap");
+            let right_upper_bottom = m
+                .subtab_rect
+                .map_or(m.export_rect.bottom(), |r| r.bottom());
+            assert_close(m.hotkeys_rect.top() - right_upper_bottom, GAP, "right cards gap");
+            assert_close(m.footer_rect.top() - m.behavior_rect.bottom(), GAP, "left footer gap");
+            assert_close(m.footer_rect.top() - m.hotkeys_rect.bottom(), GAP, "right footer gap");
+
+            // Column alignment
+            assert_close(m.appearance_rect.top(), m.export_rect.top(), "top align");
+            assert_close(m.behavior_rect.bottom(), m.hotkeys_rect.bottom(), "bottom align");
+            assert_close(m.footer_rect.left(), m.appearance_rect.left(), "footer left");
+            assert_close(m.footer_rect.right(), m.export_rect.right(), "footer right");
+        }
+    }
+
+    #[test]
+    fn settings_layout_keeps_hotkeys_uncompressed_and_stretches_only_left_cards_on_jpeg() {
+        let png = run_settings_layout(ExportFormat::Png, 0.0, Language::Uk, false);
+        let jpeg = run_settings_layout(ExportFormat::Jpeg, 1.0, Language::Uk, false);
+
+        assert_close(jpeg.hotkeys_rect.height(), png.hotkeys_rect.height(), "hotkeys height unchanged");
+        assert_close(jpeg.export_rect.height(), png.export_rect.height(), "export height unchanged");
+
+        let app_grow = jpeg.appearance_rect.height() - png.appearance_rect.height();
+        let beh_grow = jpeg.behavior_rect.height() - png.behavior_rect.height();
+        assert!(app_grow > 30.0, "appearance card should stretch ~33.6px, got {app_grow}");
+        assert!(beh_grow > 7.0, "behavior card should stretch ~8.4px, got {beh_grow}");
+        assert_close(app_grow + beh_grow, SUBTAB_H, "combined left stretch == SUBTAB_H");
+        assert_close(
+            jpeg.screen_rect.height() - png.screen_rect.height(),
+            SUBTAB_H,
+            "window height grows by SUBTAB_H",
+        );
     }
 }

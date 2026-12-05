@@ -233,88 +233,69 @@ fn build_round_polyline_mesh(pts: &[Pos2], width: f32, feather: f32, color: Colo
 
     const CAP_SEGS: usize = 8;
 
-    // Start cap centered at clean[0], welded to slices[0]
-    let p_start = clean[0];
+    let mut emit_round_cap = |center: Pos2, base_n: Vec2, tangent: Vec2, start_in: u32, start_out: u32, end_in: u32, end_out: u32| {
+        let c_vert = push_vertex(&mut mesh, center, color, core_cov);
+        let mut cap_in = Vec::with_capacity(CAP_SEGS + 1);
+        let mut cap_out = Vec::with_capacity(CAP_SEGS + 1);
+        cap_in.push(start_in);
+        cap_out.push(start_out);
+        for k in 1..CAP_SEGS {
+            let ang = std::f32::consts::PI * (k as f32 / CAP_SEGS as f32);
+            let dir = base_n * ang.cos() + tangent * ang.sin();
+            if r_in > 1e-3 {
+                cap_in.push(push_vertex(&mut mesh, center + dir * r_in, color, core_cov));
+            } else {
+                cap_in.push(c_vert);
+            }
+            cap_out.push(push_vertex(&mut mesh, center + dir * r_out, color, 0.0));
+        }
+        cap_in.push(end_in);
+        cap_out.push(end_out);
+
+        for k in 0..CAP_SEGS {
+            if r_in > 1e-3 {
+                mesh.indices.extend_from_slice(&[
+                    c_vert,
+                    cap_in[k],
+                    cap_in[k + 1],
+                    cap_in[k],
+                    cap_out[k],
+                    cap_out[k + 1],
+                    cap_in[k],
+                    cap_out[k + 1],
+                    cap_in[k + 1],
+                ]);
+            } else {
+                mesh.indices
+                    .extend_from_slice(&[c_vert, cap_out[k], cap_out[k + 1]]);
+            }
+        }
+    };
+
     let d_start = seg_dirs[0];
     let n_start = Vec2::new(-d_start.y, d_start.x);
-    let c_start = push_vertex(&mut mesh, p_start, color, core_cov);
-    let mut cap_in = Vec::with_capacity(CAP_SEGS + 1);
-    let mut cap_out = Vec::with_capacity(CAP_SEGS + 1);
-    cap_in.push(slices[0].in_l);
-    cap_out.push(slices[0].out_l);
-    for k in 1..CAP_SEGS {
-        let ang = std::f32::consts::PI * (k as f32 / CAP_SEGS as f32);
-        let dir = n_start * ang.cos() - d_start * ang.sin();
-        if r_in > 1e-3 {
-            cap_in.push(push_vertex(&mut mesh, p_start + dir * r_in, color, core_cov));
-        } else {
-            cap_in.push(c_start);
-        }
-        cap_out.push(push_vertex(&mut mesh, p_start + dir * r_out, color, 0.0));
-    }
-    cap_in.push(slices[0].in_r);
-    cap_out.push(slices[0].out_r);
+    emit_round_cap(
+        clean[0],
+        n_start,
+        -d_start,
+        slices[0].in_l,
+        slices[0].out_l,
+        slices[0].in_r,
+        slices[0].out_r,
+    );
 
-    for k in 0..CAP_SEGS {
-        if r_in > 1e-3 {
-            mesh.indices.extend_from_slice(&[
-                c_start,
-                cap_in[k],
-                cap_in[k + 1],
-                cap_in[k],
-                cap_out[k],
-                cap_out[k + 1],
-                cap_in[k],
-                cap_out[k + 1],
-                cap_in[k + 1],
-            ]);
-        } else {
-            mesh.indices
-                .extend_from_slice(&[c_start, cap_out[k], cap_out[k + 1]]);
-        }
-    }
-
-    // End cap centered at clean[n - 1], welded to slices[n - 1]
-    let p_end = clean[n - 1];
     let d_end = seg_dirs[n - 2];
     let n_end = Vec2::new(-d_end.y, d_end.x);
     let last_slice = &slices[n - 1];
-    let c_end = push_vertex(&mut mesh, p_end, color, core_cov);
-    let mut e_in = Vec::with_capacity(CAP_SEGS + 1);
-    let mut e_out = Vec::with_capacity(CAP_SEGS + 1);
-    e_in.push(last_slice.in_r);
-    e_out.push(last_slice.out_r);
-    for k in 1..CAP_SEGS {
-        let ang = std::f32::consts::PI * (k as f32 / CAP_SEGS as f32);
-        let dir = -n_end * ang.cos() + d_end * ang.sin();
-        if r_in > 1e-3 {
-            e_in.push(push_vertex(&mut mesh, p_end + dir * r_in, color, core_cov));
-        } else {
-            e_in.push(c_end);
-        }
-        e_out.push(push_vertex(&mut mesh, p_end + dir * r_out, color, 0.0));
-    }
-    e_in.push(last_slice.in_l);
-    e_out.push(last_slice.out_l);
-
-    for k in 0..CAP_SEGS {
-        if r_in > 1e-3 {
-            mesh.indices.extend_from_slice(&[
-                c_end,
-                e_in[k],
-                e_in[k + 1],
-                e_in[k],
-                e_out[k],
-                e_out[k + 1],
-                e_in[k],
-                e_out[k + 1],
-                e_in[k + 1],
-            ]);
-        } else {
-            mesh.indices
-                .extend_from_slice(&[c_end, e_out[k], e_out[k + 1]]);
-        }
-    }
+    emit_round_cap(
+        clean[n - 1],
+        -n_end,
+        d_end,
+        last_slice.in_r,
+        last_slice.out_r,
+        last_slice.in_l,
+        last_slice.out_l,
+    );
 
     mesh
 }
@@ -442,7 +423,7 @@ pub fn draw_marker_icon(p: &egui::Painter, r: Rect, c: Color32, dashed: bool) {
         p,
         &barrel,
         1.6 * g.u,
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 205),
+        crate::material::with_alpha(c, 205),
     );
 
     let tip = [
@@ -453,7 +434,7 @@ pub fn draw_marker_icon(p: &egui::Painter, r: Rect, c: Color32, dashed: bool) {
     ];
     fill_rounded_convex(p, &tip, 1.0 * g.u, c);
 
-    let mark_col = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 195);
+    let mark_col = crate::material::with_alpha(c, 195);
     let w = g.sw(3.0);
     let y = 20.2;
     if dashed {
@@ -571,7 +552,7 @@ pub fn draw_blur_icon(p: &egui::Painter, r: Rect, c: Color32, pixelate: bool) {
                 p.rect_filled(
                     Rect::from_center_size(center, sz),
                     cr,
-                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
+                    crate::material::with_alpha(c, alpha),
                 );
             }
         }
@@ -601,64 +582,52 @@ pub fn draw_blur_icon(p: &egui::Painter, r: Rect, c: Color32, pixelate: bool) {
             p.circle_filled(
                 Pos2::new(cx + dx * step, cy + dy * step),
                 rad,
-                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
+                crate::material::with_alpha(c, alpha),
             );
         }
     }
 }
 
-/// Smooth Material `undo` curved arrow.
-pub fn draw_undo_icon(p: &egui::Painter, r: Rect, c: Color32) {
+fn draw_history_arrow_icon(p: &egui::Painter, r: Rect, c: Color32, mirrored: bool) {
     let g = IconGrid::new(r);
     let w = g.sw(2.2);
+    let gx = |x: f32| if mirrored { 24.0 - x } else { x };
     let mut curve = Vec::with_capacity(16);
-    curve.push(g.pt(5.0, 8.5));
-    curve.push(g.pt(14.5, 8.5));
+    curve.push(g.pt(gx(5.0), 8.5));
+    curve.push(g.pt(gx(14.5), 8.5));
     let arc_cx = 14.5_f32;
     let arc_cy = 13.75_f32;
     let arc_r = 5.25_f32;
     for i in 1..12 {
-        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 12.0);
-        curve.push(g.pt(arc_cx + arc_r * a.cos(), arc_cy + arc_r * a.sin()));
+        let a = if mirrored {
+            -std::f32::consts::FRAC_PI_2 - std::f32::consts::PI * (i as f32 / 12.0)
+        } else {
+            -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 12.0)
+        };
+        let cx = if mirrored { 24.0 - arc_cx } else { arc_cx };
+        curve.push(g.pt(cx + arc_r * a.cos(), arc_cy + arc_r * a.sin()));
     }
-    curve.push(g.pt(14.5, 19.0));
-    curve.push(g.pt(10.0, 19.0));
+    curve.push(g.pt(gx(14.5), 19.0));
+    curve.push(g.pt(gx(10.0), 19.0));
 
     stroke_round_polyline(p, &curve, w, 0.0, c);
     stroke_round_polyline(
         p,
-        &[g.pt(9.2, 4.3), g.pt(5.0, 8.5), g.pt(9.2, 12.7)],
+        &[g.pt(gx(9.2), 4.3), g.pt(gx(5.0), 8.5), g.pt(gx(9.2), 12.7)],
         w,
         1.2 * g.u,
         c,
     );
 }
 
+/// Smooth Material `undo` curved arrow.
+pub fn draw_undo_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_history_arrow_icon(p, r, c, false);
+}
+
 /// Smooth Material `redo` curved arrow (exact horizontal mirror of undo).
 pub fn draw_redo_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let g = IconGrid::new(r);
-    let w = g.sw(2.2);
-    let mut curve = Vec::with_capacity(16);
-    curve.push(g.pt(19.0, 8.5));
-    curve.push(g.pt(9.5, 8.5));
-    let arc_cx = 9.5_f32;
-    let arc_cy = 13.75_f32;
-    let arc_r = 5.25_f32;
-    for i in 1..12 {
-        let a = -std::f32::consts::FRAC_PI_2 - std::f32::consts::PI * (i as f32 / 12.0);
-        curve.push(g.pt(arc_cx + arc_r * a.cos(), arc_cy + arc_r * a.sin()));
-    }
-    curve.push(g.pt(9.5, 19.0));
-    curve.push(g.pt(14.0, 19.0));
-
-    stroke_round_polyline(p, &curve, w, 0.0, c);
-    stroke_round_polyline(
-        p,
-        &[g.pt(14.8, 4.3), g.pt(19.0, 8.5), g.pt(14.8, 12.7)],
-        w,
-        1.2 * g.u,
-        c,
-    );
+    draw_history_arrow_icon(p, r, c, true);
 }
 
 /// Material `content_copy` icon.
@@ -670,10 +639,10 @@ pub fn draw_copy_icon(p: &egui::Painter, r: Rect, c: Color32) {
     p.rect_stroke(
         back,
         cr,
-        Stroke::new(g.sw(1.8), Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 180)),
+        Stroke::new(g.sw(1.8), crate::material::with_alpha(c, 180)),
         egui::StrokeKind::Middle,
     );
-    p.rect_filled(front, cr, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 50));
+    p.rect_filled(front, cr, crate::material::with_alpha(c, 50));
     p.rect_stroke(front, cr, Stroke::new(g.sw(1.9), c), egui::StrokeKind::Middle);
 }
 
@@ -814,15 +783,17 @@ pub fn draw_tray_update_icon(p: &egui::Painter, r: Rect, c: Color32) {
     stroke_round_polyline(p, &[wing_1, tip, wing_2], w, 1.1 * g.u, c);
 }
 
-pub fn draw_tray_quit_icon(p: &egui::Painter, r: Rect, c: Color32) {
+fn draw_power_icon(p: &egui::Painter, r: Rect, c: Color32, stroke_px: f32, a0_deg: f32, a1_deg: f32, stem_top: f32) {
     let g = IconGrid::new(r);
     let center = g.pt(12.0, 12.6);
     let rad = 7.2 * g.u;
-    let w = g.sw(2.2);
-    let a0 = -50.0_f32.to_radians();
-    let a1 = 230.0_f32.to_radians();
-    stroke_round_arc(p, center, rad, a0, a1, w, c);
-    stroke_round_segment(p, g.pt(12.0, 3.6), g.pt(12.0, 11.4), w, c);
+    let w = g.sw(stroke_px);
+    stroke_round_arc(p, center, rad, a0_deg.to_radians(), a1_deg.to_radians(), w, c);
+    stroke_round_segment(p, g.pt(12.0, stem_top), g.pt(12.0, 11.4), w, c);
+}
+
+pub fn draw_tray_quit_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_power_icon(p, r, c, 2.2, -50.0, 230.0, 3.6);
 }
 
 pub fn draw_settings_lang_icon(p: &egui::Painter, r: Rect, c: Color32) {
@@ -848,12 +819,7 @@ pub fn draw_settings_layout_icon(p: &egui::Painter, r: Rect, c: Color32) {
     p.rect_stroke(frame, 3.4 * g.u, Stroke::new(g.sw(2.0), c), egui::StrokeKind::Middle);
 
     let dock = Rect::from_min_max(g.pt(6.0, 13.5), g.pt(18.0, 17.5));
-    let dock_bg = Color32::from_rgba_unmultiplied(
-        c.r(),
-        c.g(),
-        c.b(),
-        ((c.a() as f32) * 0.35).round() as u8,
-    );
+    let dock_bg = crate::material::with_alpha(c, ((c.a() as f32) * 0.35).round() as u8);
     p.rect_filled(dock, 2.0 * g.u, dock_bg);
 
     for x in [8.5_f32, 12.0, 15.5] {
@@ -870,10 +836,10 @@ pub fn draw_settings_bg_icon(p: &egui::Painter, r: Rect, c: Color32) {
     p.rect_stroke(
         back,
         cr,
-        Stroke::new(g.sw(1.8), Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), soft_a)),
+        Stroke::new(g.sw(1.8), crate::material::with_alpha(c, soft_a)),
         egui::StrokeKind::Middle,
     );
-    p.rect_filled(front, cr, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 65));
+    p.rect_filled(front, cr, crate::material::with_alpha(c, 65));
     p.rect_stroke(front, cr, Stroke::new(g.sw(2.0), c), egui::StrokeKind::Middle);
 }
 
@@ -895,16 +861,22 @@ pub fn draw_settings_angle_icon(p: &egui::Painter, r: Rect, c: Color32) {
     stroke_round_arc(p, vertex, 7.8 * g.u, 0.0, a_end, g.sw(1.8), c);
 }
 
-pub fn draw_settings_keyboard_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let g = IconGrid::new(r);
-    let box_r = Rect::from_min_max(g.pt(2.5, 5.5), g.pt(21.5, 18.5));
-    p.rect_stroke(box_r, 3.2 * g.u, Stroke::new(g.sw(2.0), c), egui::StrokeKind::Middle);
+pub fn draw_settings_startup_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_power_icon(p, r, c, 2.0, -52.0, 232.0, 3.8);
+}
 
-    let dot_r = 1.0 * g.u;
-    for col in [6.5_f32, 10.2, 13.8, 17.5] {
-        p.circle_filled(g.pt(col, 9.8), dot_r, c);
-    }
-    stroke_round_segment(p, g.pt(8.0, 14.4), g.pt(16.0, 14.4), g.sw(2.0), c);
+pub fn draw_settings_format_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let frame = Rect::from_min_max(g.pt(3.2, 4.2), g.pt(20.8, 19.8));
+    p.rect_stroke(frame, 3.0 * g.u, Stroke::new(g.sw(2.0), c), egui::StrokeKind::Middle);
+    p.circle_filled(g.pt(8.4, 9.2), 1.4 * g.u, c);
+    stroke_round_polyline(
+        p,
+        &[g.pt(5.5, 17.0), g.pt(10.5, 12.2), g.pt(14.0, 15.4), g.pt(16.4, 13.0), g.pt(18.6, 17.0)],
+        g.sw(1.8),
+        1.0 * g.u,
+        c,
+    );
 }
 
 #[cfg(test)]

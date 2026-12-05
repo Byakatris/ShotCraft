@@ -109,7 +109,7 @@ pub struct ShotCraftApp {
     pending_live_capture: Option<PendingLiveCapture>,
     update_state: updater::UpdateState,
     available_release: Option<updater::ReleaseInfo>,
-    startup_update_checked: bool,
+    hotkeys_suspended: bool,
 }
 
 impl ShotCraftApp {
@@ -127,7 +127,7 @@ impl ShotCraftApp {
             pending_live_capture: None,
             update_state: updater::UpdateState::Idle,
             available_release: None,
-            startup_update_checked: false,
+            hotkeys_suspended: false,
         }
     }
 
@@ -152,12 +152,34 @@ impl ShotCraftApp {
     }
 
     fn refresh_tray_hotkeys(&mut self) {
+        self.hotkeys_suspended = false;
         self.refresh_tray_menu();
         if let Some(tray) = &mut self.tray {
             tray.update_hotkeys(&self.settings);
             let failed = tray.hk_failed;
             if let Some(win) = &mut self.settings_win {
                 win.set_hotkey_failures(failed);
+            }
+        }
+    }
+
+    fn sync_hotkey_suspension(&mut self) {
+        let should_suspend = self
+            .settings_win
+            .as_ref()
+            .is_some_and(SettingsWindow::is_recording_hotkey);
+        if should_suspend && !self.hotkeys_suspended {
+            if let Some(tray) = &mut self.tray {
+                tray.suspend_hotkeys();
+                self.hotkeys_suspended = true;
+            }
+        } else if !should_suspend && self.hotkeys_suspended {
+            self.hotkeys_suspended = false;
+            if let Some(tray) = &mut self.tray {
+                tray.update_hotkeys(&self.settings);
+                if let Some(win) = &mut self.settings_win {
+                    win.set_hotkey_failures(tray.hk_failed);
+                }
             }
         }
     }
@@ -177,7 +199,10 @@ impl ShotCraftApp {
         };
         let proxy = self.event_proxy.clone();
         std::thread::spawn(move || {
-            let result = updater::check_for_updates(cached_etag.as_deref()).map_err(String::from);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                updater::check_for_updates(cached_etag.as_deref()).map_err(String::from)
+            }))
+            .unwrap_or_else(|_| Err("Update check worker panicked".to_string()));
             let _ = proxy.send_event(AppEvent::UpdateCheckFinished { result, manual });
         });
     }
@@ -197,16 +222,19 @@ impl ShotCraftApp {
         });
         let proxy = self.event_proxy.clone();
         std::thread::spawn(move || {
-            let res = updater::download_and_install(&info, |downloaded, total| {
-                let progress = total
-                    .filter(|&t| t > 0)
-                    .map_or(0.0, |t| (downloaded as f32 / t as f32).clamp(0.0, 1.0));
-                let _ = proxy.send_event(AppEvent::UpdateDownloadProgress {
-                    version: version.clone(),
-                    progress,
-                });
-            })
-            .map_err(String::from);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                updater::download_and_install(&info, |downloaded, total| {
+                    let progress = total
+                        .filter(|&t| t > 0)
+                        .map_or(0.0, |t| (downloaded as f32 / t as f32).clamp(0.0, 1.0));
+                    let _ = proxy.send_event(AppEvent::UpdateDownloadProgress {
+                        version: version.clone(),
+                        progress,
+                    });
+                })
+                .map_err(String::from)
+            }))
+            .unwrap_or_else(|_| Err("Update install worker panicked".to_string()));
             let _ = proxy.send_event(AppEvent::UpdateInstallFinished(res));
         });
     }
@@ -313,12 +341,17 @@ impl ShotCraftApp {
                     );
                     screen.image = render_export(&screen.image, sel, screen.scale_factor, &anns);
                 }
-                if do_copy && let Err(e) = copy_to_clipboard(&screen.image) {
-                    diagnostics::notify_error(
-                        "ShotCraft",
-                        &format!("{}: {e}", t.err_copy_failed),
-                    );
+                let mut copied_ok = false;
+                if do_copy {
+                    match copy_to_clipboard(&screen.image) {
+                        Ok(()) => copied_ok = true,
+                        Err(e) => diagnostics::notify_error(
+                            "ShotCraft",
+                            &format!("{}: {e}", t.err_copy_failed),
+                        ),
+                    }
                 }
+                let mut saved_ok = false;
                 if do_save {
                     match save_to_dir_async(
                         screen.image.clone(),
@@ -327,7 +360,10 @@ impl ShotCraftApp {
                         self.settings.jpeg_quality,
                         &self.settings.filename_template,
                     ) {
-                        Ok(path) => println!("Fullscreen saved: {}", path.display()),
+                        Ok(path) => {
+                            saved_ok = true;
+                            println!("Fullscreen saved: {}", path.display());
+                        }
                         Err(e) => {
                             diagnostics::notify_error(
                                 "ShotCraft",
@@ -336,11 +372,17 @@ impl ShotCraftApp {
                         }
                     }
                 }
+                let badge = match (copied_ok, saved_ok) {
+                    (true, true) => Some(t.flash_copied_saved.to_string()),
+                    (true, false) => Some(t.flash_copied.to_string()),
+                    (false, true) => Some(t.flash_saved.to_string()),
+                    (false, false) => None,
+                };
                 let theme = ThemeColors::from_positions(
                     self.settings.bg_color_pos,
                     self.settings.accent_color_pos,
                 );
-                match CaptureFlashWindow::open(event_loop, screen, clean_bg, theme.accent) {
+                match CaptureFlashWindow::open(event_loop, screen, clean_bg, theme.accent, badge) {
                     Ok(win) => self.flash = Some(win),
                     Err(e) => diagnostics::log_error("CaptureFlashWindow::open", &e),
                 }
@@ -386,73 +428,48 @@ impl ShotCraftApp {
         }
     }
 
-    fn start_area_capture(&mut self, event_loop: &ActiveEventLoop) {
+    fn start_overlay_capture(&mut self, event_loop: &ActiveEventLoop, window_select_mode: bool) {
         if self.pending_live_capture.is_some() {
             return;
         }
-        if self.schedule_live_draw_capture(PendingCaptureKind::Area) {
+        let kind = if window_select_mode {
+            PendingCaptureKind::Window
+        } else {
+            PendingCaptureKind::Area
+        };
+        if self.schedule_live_draw_capture(kind) {
             return;
         }
         if self.overlay.is_some() {
             return;
         }
-        self.open_area_capture(event_loop, Vec::new(), 1);
+        self.open_overlay_capture(event_loop, window_select_mode, Vec::new(), 1);
     }
 
-    fn open_area_capture(
+    fn open_overlay_capture(
         &mut self,
         event_loop: &ActiveEventLoop,
+        window_select_mode: bool,
         initial_anns: Vec<Annotation>,
         initial_step: u32,
     ) {
         let t = Strings::for_lang(self.settings.language);
         match capture_all_monitors() {
             Ok(screens) => {
+                let windows = if window_select_mode {
+                    let virt = composite_monitors_metadata(&screens);
+                    list_windows_on_screen(&virt)
+                } else {
+                    Vec::new()
+                };
                 let cfg = self.overlay_config(
                     screens,
-                    Vec::new(),
-                    false,
+                    windows,
+                    window_select_mode,
                     false,
                     initial_anns,
                     initial_step,
                 );
-                match OverlayWindow::open(event_loop, cfg) {
-                    Ok(win) => self.overlay = Some(win),
-                    Err(e) => diagnostics::notify_error("ShotCraft", &e),
-                }
-            }
-            Err(e) => {
-                diagnostics::notify_error("ShotCraft", &format!("{}: {e}", t.err_capture_failed));
-            }
-        }
-    }
-
-    fn start_window_capture(&mut self, event_loop: &ActiveEventLoop) {
-        if self.pending_live_capture.is_some() {
-            return;
-        }
-        if self.schedule_live_draw_capture(PendingCaptureKind::Window) {
-            return;
-        }
-        if self.overlay.is_some() {
-            return;
-        }
-        self.open_window_capture(event_loop, Vec::new(), 1);
-    }
-
-    fn open_window_capture(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        initial_anns: Vec<Annotation>,
-        initial_step: u32,
-    ) {
-        let t = Strings::for_lang(self.settings.language);
-        match capture_all_monitors() {
-            Ok(screens) => {
-                let virt = composite_monitors_metadata(&screens);
-                let windows = list_windows_on_screen(&virt);
-                let cfg =
-                    self.overlay_config(screens, windows, true, false, initial_anns, initial_step);
                 match OverlayWindow::open(event_loop, cfg) {
                     Ok(win) => self.overlay = Some(win),
                     Err(e) => diagnostics::notify_error("ShotCraft", &e),
@@ -512,6 +529,7 @@ impl ShotCraftApp {
         match SettingsWindow::open(
             event_loop,
             self.settings.language,
+            self.settings.export_format,
             self.event_proxy.clone(),
             self.update_state.clone(),
         ) {
@@ -577,6 +595,9 @@ impl ShotCraftApp {
                 }
             }
             TrayMenuAction::Quit => {
+                if let Some(win) = &mut self.settings_win {
+                    win.flush_pending_saves(&mut self.settings);
+                }
                 self.save_overlay_tool_prefs();
                 event_loop.exit();
             }
@@ -598,23 +619,8 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                 Err(e) => {
                     diagnostics::notify_error("ShotCraft Tray Error", &e);
                     event_loop.exit();
-                    return;
                 }
             }
-        }
-        if !self.startup_update_checked {
-            self.startup_update_checked = true;
-            let cached_etag = self.settings.update_etag.clone();
-            let proxy = self.event_proxy.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(4));
-                let result =
-                    updater::check_for_updates(cached_etag.as_deref()).map_err(String::from);
-                let _ = proxy.send_event(AppEvent::UpdateCheckFinished {
-                    result,
-                    manual: false,
-                });
-            });
         }
     }
 
@@ -652,11 +658,7 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                             self.sync_update_state(updater::UpdateState::UpToDate);
                         }
                     }
-                    Ok(updater::UpdateCheckResult::Available { info, etag }) => {
-                        if etag.is_some() && etag != self.settings.update_etag {
-                            self.settings.update_etag = etag;
-                            self.settings.save();
-                        }
+                    Ok(updater::UpdateCheckResult::Available { info, .. }) => {
                         diagnostics::log_info(
                             "updater",
                             &format!("Update available: v{}", info.version),
@@ -706,6 +708,9 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                         &format!("Applying v{ver} update and restarting"),
                     );
                     self.sync_update_state(updater::UpdateState::Installed(ver));
+                    if let Some(win) = &mut self.settings_win {
+                        win.flush_pending_saves(&mut self.settings);
+                    }
                     self.save_overlay_tool_prefs();
                     self.overlay = None;
                     self.settings_win = None;
@@ -723,26 +728,22 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                     self.sync_update_state(updater::UpdateState::Failed(err));
                 }
             },
-            AppEvent::Menu(ev) => match ev.id.0.as_str() {
-                tray::ID_CAPTURE_FULL => self.capture_instant_fullscreen(event_loop),
-                tray::ID_CAPTURE_AREA => self.start_area_capture(event_loop),
-                tray::ID_CAPTURE_WINDOW => self.start_window_capture(event_loop),
-                tray::ID_LIVE_DRAW => self.start_live_draw(event_loop),
-                tray::ID_OPEN_FOLDER => platform::open_folder(&self.settings.save_dir),
-                tray::ID_SETTINGS => self.open_settings(event_loop),
-                tray::ID_CHECK_UPDATES => {
-                    if self.available_release.is_some() {
-                        self.spawn_update_install();
-                    } else {
-                        self.spawn_update_check(true);
-                    }
+            AppEvent::Menu(ev) => {
+                let action = match ev.id.0.as_str() {
+                    tray::ID_CAPTURE_FULL => Some(TrayMenuAction::CaptureFull),
+                    tray::ID_CAPTURE_AREA => Some(TrayMenuAction::CaptureArea),
+                    tray::ID_CAPTURE_WINDOW => Some(TrayMenuAction::CaptureWindow),
+                    tray::ID_LIVE_DRAW => Some(TrayMenuAction::LiveDraw),
+                    tray::ID_OPEN_FOLDER => Some(TrayMenuAction::OpenFolder),
+                    tray::ID_SETTINGS => Some(TrayMenuAction::Settings),
+                    tray::ID_CHECK_UPDATES => Some(TrayMenuAction::CheckUpdates),
+                    tray::ID_QUIT => Some(TrayMenuAction::Quit),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    self.execute_tray_action(event_loop, action, true);
                 }
-                tray::ID_QUIT => {
-                    self.save_overlay_tool_prefs();
-                    event_loop.exit();
-                }
-                _ => {}
-            },
+            }
             AppEvent::Tray(ev) => {
                 #[cfg(target_os = "windows")]
                 if let TrayIconEvent::Click {
@@ -812,7 +813,7 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                     } else if id == hk_area {
                         let excluded = self.dismiss_tray_menu();
                         if excluded {
-                            self.start_area_capture(event_loop);
+                            self.start_overlay_capture(event_loop, false);
                         } else {
                             self.pending_tray_capture = Some((
                                 PendingCaptureKind::Area,
@@ -822,7 +823,7 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                     } else if id == hk_win {
                         let excluded = self.dismiss_tray_menu();
                         if excluded {
-                            self.start_window_capture(event_loop);
+                            self.start_overlay_capture(event_loop, true);
                         } else {
                             self.pending_tray_capture = Some((
                                 PendingCaptureKind::Window,
@@ -851,8 +852,8 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                     PendingCaptureKind::Fullscreen { .. } => {
                         self.capture_instant_fullscreen(event_loop);
                     }
-                    PendingCaptureKind::Area => self.start_area_capture(event_loop),
-                    PendingCaptureKind::Window => self.start_window_capture(event_loop),
+                    PendingCaptureKind::Area => self.start_overlay_capture(event_loop, false),
+                    PendingCaptureKind::Window => self.start_overlay_capture(event_loop, true),
                     PendingCaptureKind::LiveBlurRefresh => {}
                 }
             } else {
@@ -872,36 +873,40 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                             self.finish_fullscreen_capture(event_loop, live_state, copy, save);
                         }
                         PendingCaptureKind::Area => {
-                            self.open_area_capture(
+                            self.open_overlay_capture(
                                 event_loop,
+                                false,
                                 pending.annotations,
                                 pending.step_counter,
                             );
                         }
                         PendingCaptureKind::Window => {
-                            self.open_window_capture(
+                            self.open_overlay_capture(
                                 event_loop,
+                                true,
                                 pending.annotations,
                                 pending.step_counter,
                             );
                         }
                         PendingCaptureKind::LiveBlurRefresh => {
-                            let t = Strings::for_lang(self.settings.language);
-                            match capture_all_monitors() {
-                                Ok(screens) => {
-                                    if let Some(ov) = &mut self.overlay {
-                                        ov.set_live_background(screens);
-                                        ov.show_all();
+                            if self.overlay.is_some() {
+                                let t = Strings::for_lang(self.settings.language);
+                                match capture_all_monitors() {
+                                    Ok(screens) => {
+                                        if let Some(ov) = &mut self.overlay {
+                                            ov.set_live_background(screens);
+                                            ov.show_all();
+                                        }
                                     }
-                                }
-                                Err(e) => {
-                                    if let Some(ov) = &self.overlay {
-                                        ov.show_all();
+                                    Err(e) => {
+                                        if let Some(ov) = &mut self.overlay {
+                                            ov.show_all();
+                                        }
+                                        diagnostics::notify_error(
+                                            "ShotCraft",
+                                            &format!("{}: {e}", t.err_capture_failed),
+                                        );
                                     }
-                                    diagnostics::notify_error(
-                                        "ShotCraft",
-                                        &format!("{}: {e}", t.err_capture_failed),
-                                    );
                                 }
                             }
                         }
@@ -936,11 +941,11 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                 };
                 wake_until = Some(next_tick);
             }
-            if let Some(settings_win) = &self.settings_win
+            if let Some(settings_win) = &mut self.settings_win
                 && let Some(warn_expiry) = settings_win.next_wakeup_at()
             {
                 let next_tick = if now >= warn_expiry {
-                    settings_win.request_redraw();
+                    settings_win.on_wakeup_tick();
                     now + Duration::from_millis(16)
                 } else {
                     warn_expiry
@@ -1000,6 +1005,7 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
             match overlay.handle_window_event(window_id, &event) {
                 OverlayOutcome::KeepOpen => {}
                 OverlayOutcome::Close => {
+                    self.pending_live_capture = None;
                     self.save_overlay_tool_prefs();
                     self.overlay = None;
                 }
@@ -1033,6 +1039,7 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                     self.settings_win = None;
                 }
             }
+            self.sync_hotkey_suspension();
         }
     }
 }

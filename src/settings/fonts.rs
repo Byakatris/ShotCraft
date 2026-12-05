@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -296,14 +296,28 @@ impl TextFont {
         db.with_face_data(id, |data, _| data.to_vec())
     }
 
-    /// Read the first available system font file for this variant (`fontdb` lookup + legacy paths fallback).
+    /// Read the first available system font file for this variant (direct paths first, `fontdb` fallback).
     pub fn resolve_font_bytes(self) -> Option<Vec<u8>> {
-        if let Some(bytes) = self.resolve_via_fontdb() {
-            return Some(bytes);
-        }
-        self.system_paths()
+        if let Some(bytes) = self
+            .system_paths()
             .into_iter()
             .find_map(|p| fs::read(p).ok())
+        {
+            return Some(bytes);
+        }
+        self.resolve_via_fontdb()
+    }
+
+    /// Process-wide cached `egui::FontData` per `TextFont` so overlay windows never re-read font files from disk.
+    pub fn cached_egui_font_data(self) -> Option<Arc<egui::FontData>> {
+        static CACHE: [OnceLock<Option<Arc<egui::FontData>>>; TextFont::COUNT] =
+            [const { OnceLock::new() }; TextFont::COUNT];
+        let slot = CACHE.get(self as usize)?;
+        slot.get_or_init(|| {
+            self.resolve_font_bytes()
+                .map(|bytes| Arc::new(egui::FontData::from_owned(bytes)))
+        })
+        .clone()
     }
 }
 
