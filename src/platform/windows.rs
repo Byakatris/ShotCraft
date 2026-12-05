@@ -309,8 +309,6 @@ pub(super) fn ensure_layered_style(raw_handle: RawWindowHandle) {
     }
 }
 
-pub(super) fn configure_transparent_gl_context() {}
-
 struct WindowEnumCtx {
     my_pid: u32,
     screen_x: i32,
