@@ -4,9 +4,9 @@
 
 # ShotCraft
 
-**Ultra-fast, ~3 MB cross-platform screenshot & live screen-annotation app in Rust.**
+**Ultra-fast, ~1.8 MB cross-platform screenshot & live screen-annotation app in Rust.**
 
-[![Release v0.7.2](https://img.shields.io/badge/release-v0.7.2-5EEAD4?style=flat-square&logo=github&logoColor=white)](https://github.com/Byakatris/ShotCraft/releases/latest)
+[![Release v0.7.3](https://img.shields.io/badge/release-v0.7.3-5EEAD4?style=flat-square&logo=github&logoColor=white)](https://github.com/Byakatris/ShotCraft/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Byakatris/ShotCraft/ci.yml?branch=main&style=flat-square&label=CI%20(macOS%20%7C%20Win%20%7C%20Linux))](https://github.com/Byakatris/ShotCraft/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -14,26 +14,26 @@
 
 ---
 
-## Download `v0.7.2`
+## Download `v0.7.3`
 
 Pick your platform for a direct 1-click installer (or view [all releases](https://github.com/Byakatris/ShotCraft/releases/latest)):
 
 | Platform | Direct Installer | Architecture |
 | :--- | :--- | :--- |
-| **macOS** | [**Download `ShotCraft-v0.7.2.dmg`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.2/ShotCraft-v0.7.2.dmg) | Apple Silicon (`arm64`) |
-| **Windows (x64)** | [**Download `ShotCraft-v0.7.2-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.2/ShotCraft-v0.7.2-Setup.exe) | Windows 10/11 (`x64`) |
-| **Windows (ARM64)** | [**Download `ShotCraft-v0.7.2-arm64-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.2/ShotCraft-v0.7.2-arm64-Setup.exe) | Windows 11 (`arm64`) |
-| **Linux (Debian / Ubuntu)** | [**Download `ShotCraft-v0.7.2-linux-amd64.deb`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.2/ShotCraft-v0.7.2-linux-amd64.deb) | Ubuntu / Debian (`amd64`) |
-| **Linux (Universal)** | [**Download `ShotCraft-v0.7.2-linux-x86_64.tar.gz`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.2/ShotCraft-v0.7.2-linux-x86_64.tar.gz) | Any x86_64 distro |
+| **macOS** | [**Download `ShotCraft-v0.7.3.dmg`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.3/ShotCraft-v0.7.3.dmg) | Apple Silicon (`arm64`) |
+| **Windows (x64)** | [**Download `ShotCraft-v0.7.3-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.3/ShotCraft-v0.7.3-Setup.exe) | Windows 10/11 (`x64`) |
+| **Windows (ARM64)** | [**Download `ShotCraft-v0.7.3-arm64-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.3/ShotCraft-v0.7.3-arm64-Setup.exe) | Windows 11 (`arm64`) |
+| **Linux (Debian / Ubuntu)** | [**Download `ShotCraft-v0.7.3-linux-amd64.deb`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.3/ShotCraft-v0.7.3-linux-amd64.deb) | Ubuntu / Debian (`amd64`) |
+| **Linux (Universal)** | [**Download `ShotCraft-v0.7.3-linux-x86_64.tar.gz`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.3/ShotCraft-v0.7.3-linux-x86_64.tar.gz) | Any x86_64 distro |
 
 ---
 
-## What's New in `v0.7.2`
+## What's New in `v0.7.3`
 
-- **Pixel-Exact Text Blur & Clean Typography:** Removed the dark drop shadow behind text annotations and aligned the frosted blur backdrop directly to actual glyph ink bounds (`compute_glyph_ink_rect` + `epaint`-matched font scaling) across all 15 fonts and all 8 anchor placements.
-- **Jitter-Free Inline Text Editor:** Eliminated 1-frame layout lag and transient line-wrap bouncing during typing via same-frame 2-pass relayout (`request_discard`), zero-margin `TextEdit`, and whole-pixel editor/blur snapping.
-- **Native 520 Hz+ Wall-Clock Animations:** Removed 60 Hz timer caps (`MIN_FLASH_FRAME_INTERVAL`, 16 ms / 4 ms settings throttles) so Capture Flash and Settings animations pace directly on VSync (`SwapInterval::Wait(1)`) at full display refresh rate.
-- **~31% Lighter Binary & Code Audit:** Trimmed Windows build dependencies (`glutin` WGL-only, native Win32 clipboard without `arboard`, Linux-only `fontdb`, `opt-level = "z"`, fat LTO, `panic = "abort"`) cutting the Windows executable from 4.54 MB to 3.14 MB, with zero Clippy warnings under `-D warnings`.
+- **Smaller Binaries & Packages (~1.8 MB):** Switched Windows/macOS updater TLS to native OS Schannel / Security.framework (`native-tls-no-default`), replaced `ed25519-dalek` with `ed25519-compact`, removed `chrono` and `fontdb` (`fc-match` on Linux), subset bundled `Roboto-Medium.ttf` from 500 KB to 68 KB, enabled `release_max_level_off` for `log`/`tracing`, MSVC `/OPT:REF /OPT:ICF`, `ULMO` DMG, `dpkg-deb -Zxz -z9` + SVG icon, and `ubuntu-22.04` Linux builds.
+- **GPU, VRAM & Event Loop Efficiency:** Zero-copy OpenGL screenshot textures (`upload_rgba_texture`), `R8` marker coverage FBO, depth/stencil-free GL surfaces, VSync-paced DirectComposition (`FLIP_DISCARD` without per-frame `Commit()`), refresh-rate-capped overlay springs, 30 FPS hotkey recording, vectorized Step icon (no font atlas thrashing), and a dedicated GTK thread for 0 Hz idle CPU on Linux.
+- **Instant Async Copy & Save:** Overlay hides immediately on Copy/Save while annotation rendering, `RGB8` PNG (`FilterType::Adaptive` / `Up`) & WebP encoding, direct `JpegEncoder::encode_image`, and parallel Windows `CF_DIB` + PNG clipboard run off the UI thread; multi-monitor cropping copies rows directly and crops before resizing.
+- **Faster Annotations, Blur & Undo:** Row-major integer `u8`/`u32` 2-pass blur with corner-only SDF, Ramer-Douglas-Peucker freehand simplification, $O(N)$ text wrapping with `TextLayout` caching, reused tessellation scratch buffers with clip culling, and zero-clone swap-based Undo/Redo.
 
 > [!NOTE]
 > **macOS first launch:** Unsigned GitHub builds trigger macOS Gatekeeper. After moving **ShotCraft.app** to Applications, run once in Terminal:
@@ -53,9 +53,9 @@ Pick your platform for a direct 1-click installer (or view [all releases](https:
 
 - **4 Capture Modes:** Instant Fullscreen, Multi-Monitor Area Selection, animated Window Picker, and transparent **Screen Draw** overlay over live apps or calls (with Windows DXGI Desktop Duplication + DirectComposition GPU presentation and `WDA_EXCLUDEFROMCAPTURE`).
 - **10 Annotation Tools:** Move/Resize, Pen (`Cmd/Ctrl` dashed, `Shift` angle snap), Highlighter Marker (uniform alpha + dashed), Line & Arrow, Text & 4-point Resizable Callout (with local frosted blur), Ellipse, Rectangle, vector **Step** numbers, plus **Gaussian Blur & Pixelate**.
-- **Built-in Streaming Auto-Updater:** Pure-Rust `ureq` (`rustls`) checks with ETag caching, live progress bar, `SHA256SUMS.txt` verification, and silent self-relaunch.
-- **Export Formats (`PNG | JPEG | WebP`) & Command Undo:** 50-step command-based Undo/Redo, multi-format Windows clipboard (`PNG` + `CF_DIB`), atomic file saving, and non-blocking export (`Cmd/Ctrl + S`).
-- **Flexible Hotkeys, Autostart & `fontdb`:** Custom shortcuts including bare `PrintScreen` / `F1–F12`, **Launch at startup** toggle, JSON settings with automatic `.conf` migration, single-instance guard, and panic crash logging.
+- **Built-in Streaming Auto-Updater:** `ureq` (`native-tls` on Windows/macOS, `rustls` on Linux) checks with ETag caching, live progress bar, `ed25519-compact` + `SHA256SUMS.txt` verification, and silent self-relaunch.
+- **Export Formats (`PNG | JPEG | WebP`) & Command Undo:** 50-step zero-clone Undo/Redo, parallel multi-format Windows clipboard (`RGB8` PNG + zero-copy `CF_DIB`), atomic file saving, and non-blocking async export (`Cmd/Ctrl + C` / `Cmd/Ctrl + S`).
+- **Flexible Hotkeys, Autostart & System Fonts:** Custom shortcuts including bare `PrintScreen` / `F1–F12`, **Launch at startup** toggle, `fc-match` system font discovery on Linux, JSON settings with automatic `.conf` migration, single-instance guard, and panic crash logging.
 - **10 Languages & Custom Theme:** Full UI localization (`English`, `Українська`, `Español`, `Français`, `Deutsch`, `Polski`, `Italiano`, `Português`, `Türkçe`, `Nederlands`), Material 3 spring UI, and horizontal/vertical toolbar.
 
 ---
