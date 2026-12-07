@@ -30,10 +30,10 @@ Pick your platform for a direct 1-click installer (or view [all releases](https:
 
 ## What's New in `v0.7.3`
 
-- **Smaller Binaries & Packages (~2 MB):** Switched Windows/macOS updater TLS to native OS Schannel / Security.framework (`native-tls-no-default`), replaced `ed25519-dalek` with `ed25519-compact`, removed `chrono` and `fontdb` (`fc-match` on Linux), subset bundled `Roboto-Medium.ttf` from 500 KB to 68 KB, enabled `release_max_level_off` for `log`/`tracing`, MSVC `/OPT:REF /OPT:ICF`, `ULMO` DMG, `dpkg-deb -Zxz -z9` + SVG icon, and `ubuntu-22.04` Linux builds.
+- **Smaller Binaries & Packages (~2 MB):** Switched Windows/macOS updater TLS to native OS Schannel / Security.framework (`native-tls-no-default`), replaced `ed25519-dalek` with `ed25519-compact`, removed `chrono` and `fontdb` (`fc-match` on Linux), subset bundled `Roboto-Medium.ttf` from 500 KB to 68 KB, enabled `release_max_level_off` for `log`/`tracing`, MSVC `/OPT:REF /OPT:ICF`, `ULMO` DMG, and `dpkg-deb -Zxz -z9` + SVG icon.
 - **GPU, VRAM & Event Loop Efficiency:** Zero-copy OpenGL screenshot textures (`upload_rgba_texture`), `R8` marker coverage FBO, depth/stencil-free GL surfaces, VSync-paced DirectComposition (`FLIP_DISCARD` without per-frame `Commit()`), refresh-rate-capped overlay springs, 30 FPS hotkey recording, vectorized Step icon (no font atlas thrashing), and a dedicated GTK thread for 0 Hz idle CPU on Linux.
 - **Instant Async Copy & Save:** Overlay hides immediately on Copy/Save while annotation rendering, `RGB8` PNG (`FilterType::Adaptive` / `Up`) & WebP encoding, direct `JpegEncoder::encode_image`, and parallel Windows `CF_DIB` + PNG clipboard run off the UI thread; multi-monitor cropping copies rows directly and crops before resizing.
-- **Faster Annotations, Blur & Undo:** Row-major integer `u8`/`u32` 2-pass blur with corner-only SDF, Ramer-Douglas-Peucker freehand simplification, $O(N)$ text wrapping with `TextLayout` caching, reused tessellation scratch buffers with clip culling, and zero-clone swap-based Undo/Redo.
+- **Faster Annotations, Blur & Undo:** Row-major integer `u8`/`u32` 2-pass blur with corner-only SDF, Ramer-Douglas-Peucker freehand simplification, $O(N)$ text wrapping with `TextLayout` caching, reused tessellation scratch buffers with clip culling, zero-clone swap-based Undo/Redo, plus a re-check updates button next to **Update** in Settings.
 
 > [!NOTE]
 > **macOS first launch:** Unsigned GitHub builds trigger macOS Gatekeeper. After moving **ShotCraft.app** to Applications, run once in Terminal:

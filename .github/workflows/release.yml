@@ -124,7 +124,7 @@ jobs:
           path: dist/ShotCraft-v*-arm64-Setup.exe
 
   build-linux:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -212,6 +212,7 @@ jobs:
           fi
 
           (cd release_assets && sha256sum * > SHA256SUMS.txt)
+          AVG_MB="$(python3 -c 'import pathlib; files=[p for p in pathlib.Path("release_assets").iterdir() if p.is_file() and not p.name.startswith("SHA256SUMS")]; avg=(sum(p.stat().st_size for p in files)/len(files))/(1024*1024) if files else 2.0; print(f"{avg:.1f}")')"
           if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
             KEY_FILE="$(mktemp)"
             printf '%s\n' "${RELEASE_SIGNING_KEY}" > "${KEY_FILE}"
@@ -223,7 +224,7 @@ jobs:
           printf '%s\n' \
             "## ShotCraft ${TAG}" \
             "" \
-            "Ultra-fast, lightweight (~1-3 MB) cross-platform screenshot & annotation app written in Rust." \
+            "Ultra-fast, lightweight (~${AVG_MB} MB avg) cross-platform screenshot & annotation app written in Rust." \
             "" \
             "### Direct Downloads" \
             "- **macOS (Apple Silicon):** \`ShotCraft-v${APP_VERSION}.dmg\`" \
@@ -236,7 +237,7 @@ jobs:
             "### Highlights" \
             "- Native platform & DXGI Desktop Duplication capture pipeline with zero-delay \`WDA_EXCLUDEFROMCAPTURE\` on Windows, multi-monitor lazy region cropping, and multi-format PNG + \`CF_DIB\` clipboard" \
             "- DirectComposition + \`WGL_NV_DX_interop2\` transparent GPU presentation on Windows with automatic \`UpdateLayeredWindow\` fallback" \
-            "- Native OS TLS (\`native-tls\` / Schannel & Security.framework) on Windows/macOS, \`ed25519-compact\` updater verification, and \`fc-match\` system font discovery on Linux" \
+            "- Native OS TLS (\`native-tls\` / Schannel & Security.framework) on Windows/macOS, \`ed25519-compact\` updater verification, \`fc-match\` system font discovery on Linux, and a re-check updates button next to **Update** in Settings" \
             "- Zero-copy OpenGL screenshot textures, \`R8\` marker scratch FBO, depth/stencil-free surfaces, and VSync-paced DirectComposition presentation" \
             "- Non-blocking async Copy/Save with \`RGB8\` PNG/WebP encoding, parallel \`CF_DIB\`+PNG Windows clipboard, and zero-polling Linux idle tray" \
             "- \`pyftsubset\` Roboto font (~68 KB), row-major integer blur, RDP freehand simplification, zero-clone Undo/Redo, and \`ULMO\`/\`xz -z9\`/SVG packaging" \

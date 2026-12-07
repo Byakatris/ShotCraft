@@ -1295,6 +1295,19 @@ impl SettingsUiState {
                                         let _ = proxy.send_event(AppEvent::TriggerUpdateInstall);
                                     }
                                 }
+                                ui.add_space(6.0);
+                                if m3_icon_pill_btn(
+                                    ui,
+                                    30.0,
+                                    icons::draw_tray_update_icon,
+                                    t.update_check,
+                                    theme,
+                                ) {
+                                    self.update_state = UpdateState::Checking;
+                                    if let Some(proxy) = &self.event_proxy {
+                                        let _ = proxy.send_event(AppEvent::TriggerUpdateCheck);
+                                    }
+                                }
                             }
                             _ => {
                                 let btn_text = if matches!(
@@ -1957,6 +1970,41 @@ fn m3_sized_pill_btn(
         fg,
     );
     enabled && resp.clicked()
+}
+
+fn m3_icon_pill_btn(
+    ui: &mut egui::Ui,
+    width: f32,
+    draw_icon: fn(&egui::Painter, Rect, egui::Color32),
+    tooltip: &str,
+    theme: &ThemeColors,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let stroke = Stroke::new(
+        1.0_f32,
+        if hovered { theme.accent } else { theme.outline },
+    );
+    let draw_rect = draw_morph_pill(
+        ui,
+        rect,
+        &resp,
+        false,
+        hovered,
+        pressed,
+        theme.surface_container_high,
+        Some(stroke),
+    );
+    let icon_col = if hovered { theme.accent } else { theme.on_surface };
+    draw_icon(
+        ui.painter(),
+        Rect::from_center_size(draw_rect.center(), Vec2::splat(16.0)),
+        icon_col,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+        .clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
