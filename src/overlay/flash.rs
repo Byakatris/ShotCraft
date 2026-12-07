@@ -1,6 +1,7 @@
+use std::sync::Arc;
 use std::time::Instant;
 
-use egui::{Color32, ColorImage, Pos2, Rect, Stroke, Vec2};
+use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use image::RgbaImage;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -61,8 +62,8 @@ pub fn compute_flash_frame(elapsed_secs: f32, logical_size: Vec2) -> Option<Flas
 
 pub struct CaptureFlashWindow {
     gl_win: GlEguiWindow,
-    tex: egui::TextureHandle,
-    bg_tex: Option<egui::TextureHandle>,
+    tex_id: egui::TextureId,
+    bg_tex_id: Option<egui::TextureId>,
     logical_size: Vec2,
     accent: Color32,
     badge: Option<String>,
@@ -72,8 +73,9 @@ pub struct CaptureFlashWindow {
 impl CaptureFlashWindow {
     pub fn open(
         event_loop: &ActiveEventLoop,
-        screen: CapturedScreen,
-        bg_image: Option<RgbaImage>,
+        screen: &CapturedScreen,
+        shot_image: &RgbaImage,
+        bg_image: Option<&Arc<RgbaImage>>,
         accent: Color32,
         badge: Option<String>,
     ) -> Result<Self, String> {
@@ -113,7 +115,7 @@ impl CaptureFlashWindow {
             screen.physical_width.max(1),
             screen.physical_height.max(1),
         ));
-        let gl_win = GlEguiWindow::open(
+        let mut gl_win = GlEguiWindow::open(
             event_loop,
             win_attrs,
             WindowChrome::Overlay {
@@ -125,29 +127,16 @@ impl CaptureFlashWindow {
         )?;
         let _ = gl_win.window.set_cursor_hittest(false);
 
-        let to_color_img = |img: &RgbaImage| -> ColorImage {
-            if img.width() == 0 || img.height() == 0 {
-                ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 255])
-            } else {
-                let img_size = [img.width() as usize, img.height() as usize];
-                ColorImage::from_rgba_unmultiplied(img_size, img.as_raw())
-            }
+        let tex_id = gl_win.upload_rgba_texture(shot_image)?;
+        let bg_tex_id = match bg_image {
+            Some(bg) => Some(gl_win.upload_rgba_texture(bg)?),
+            None => None,
         };
-        let tex = gl_win.egui_ctx.load_texture(
-            "flash_shot",
-            to_color_img(&screen.image),
-            egui::TextureOptions::LINEAR,
-        );
-        let bg_tex = bg_image.map(|bg| {
-            gl_win
-                .egui_ctx
-                .load_texture("flash_bg", to_color_img(&bg), egui::TextureOptions::LINEAR)
-        });
 
         let mut flash = Self {
             gl_win,
-            tex,
-            bg_tex,
+            tex_id,
+            bg_tex_id,
             logical_size: Vec2::new(screen.logical_width.max(1.0), screen.logical_height.max(1.0)),
             accent,
             badge,
@@ -188,11 +177,8 @@ impl CaptureFlashWindow {
             frame.alpha,
         );
 
-        let card_tex_id = self.tex.id();
-        let bg_tex_id = self
-            .bg_tex
-            .as_ref()
-            .map_or(card_tex_id, egui::TextureHandle::id);
+        let card_tex_id = self.tex_id;
+        let bg_tex_id = self.bg_tex_id.unwrap_or(card_tex_id);
         let full_output = self.gl_win.egui_ctx.run(raw_input, |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
             painter.image(

@@ -5,8 +5,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-use chrono::Local;
-
 const MAX_LOG_BYTES: u64 = 256 * 1024;
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
@@ -69,8 +67,12 @@ fn append_log_entry(path: &Path, level: &str, context: &str, msg: &str) {
         .open(path);
 
     if let Ok(mut f) = file {
-        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-        let _ = writeln!(f, "[{ts}] {level} [{context}]: {msg}");
+        let ts = crate::platform::LocalDateTime::now();
+        let _ = writeln!(
+            f,
+            "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}] {level} [{context}]: {msg}",
+            ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second
+        );
     }
 }
 

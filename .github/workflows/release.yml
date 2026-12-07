@@ -124,7 +124,7 @@ jobs:
           path: dist/ShotCraft-v*-arm64-Setup.exe
 
   build-linux:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -236,10 +236,10 @@ jobs:
             "### Highlights" \
             "- Native platform & DXGI Desktop Duplication capture pipeline with zero-delay \`WDA_EXCLUDEFROMCAPTURE\` on Windows, multi-monitor lazy region cropping, and multi-format PNG + \`CF_DIB\` clipboard" \
             "- DirectComposition + \`WGL_NV_DX_interop2\` transparent GPU presentation on Windows with automatic \`UpdateLayeredWindow\` fallback" \
-            "- Pure-Rust \`ureq\` (\`rustls\`) Auto-Updater with ETag caching, live streaming progress bar, SHA-256 verification, and zero-script NSIS relaunch" \
-            "- JSON settings (\`settings.json\`) with automatic legacy \`settings.conf\` migration, **Export Format** selector (\`PNG | JPEG | WebP\`), and **Launch at startup** toggle" \
-            "- Expanded hotkeys (\`PrintScreen\`, \`F1–F12\`, \`Insert/Home/End/PgUp/PgDn\`, \`Numpad0–9\`) with conflict/occupied registration warnings" \
-            "- Command-based 50-step Undo/Redo, \`fontdb\` system font discovery, single-instance guard, and panic crash logging" \
+            "- Native OS TLS (\`native-tls\` / Schannel & Security.framework) on Windows/macOS, \`ed25519-compact\` updater verification, and \`fc-match\` system font discovery on Linux" \
+            "- Zero-copy OpenGL screenshot textures, \`R8\` marker scratch FBO, depth/stencil-free surfaces, and VSync-paced DirectComposition presentation" \
+            "- Non-blocking async Copy/Save with \`RGB8\` PNG/WebP encoding, parallel \`CF_DIB\`+PNG Windows clipboard, and zero-polling Linux idle tray" \
+            "- \`pyftsubset\` Roboto font (~68 KB), row-major integer blur, RDP freehand simplification, zero-clone Undo/Redo, and \`ULMO\`/\`xz -z9\`/SVG packaging" \
             > RELEASE_NOTES.md
 
           if gh release view "${TAG}" >/dev/null 2>&1; then

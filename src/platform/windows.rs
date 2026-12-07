@@ -632,59 +632,102 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), Str
         return Err("Cannot copy empty image".to_string());
     }
 
-    // Encode PNG stream in memory for alpha-preserving clipboard consumers (Figma, Discord, browsers)
-    let mut png_bytes = Vec::new();
-    let encoder = PngEncoder::new_with_quality(
-        Cursor::new(&mut png_bytes),
-        CompressionType::Fast,
-        FilterType::Sub,
-    );
-    if let Err(e) = encoder.write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8) {
-        return Err(format!("PNG clipboard encode failed: {e}"));
-    }
-
-    // Build 32-bit bottom-up DIB for legacy Win32/Paint/Office consumers
     let hdr_size = size_of::<BITMAPINFOHEADER>();
     let row_bytes = (w as usize) * 4;
-    let mut dib = vec![0u8; hdr_size + row_bytes * (h as usize)];
-    let hdr = BITMAPINFOHEADER {
-        biSize: hdr_size as u32,
-        biWidth: w as i32,
-        biHeight: h as i32, // positive = bottom-up
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: (row_bytes * (h as usize)) as u32,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
-    };
-    // SAFETY: `dib` starts with exact `size_of::<BITMAPINFOHEADER>()` aligned copy bytes.
-    unsafe {
-        copy_nonoverlapping(
-            (&hdr as *const BITMAPINFOHEADER).cast::<u8>(),
-            dib.as_mut_ptr(),
-            hdr_size,
-        );
-    }
-    let src = img.as_raw();
-    for y in 0..(h as usize) {
-        let src_y = (h as usize) - 1 - y;
-        let src_row = &src[src_y * row_bytes..(src_y + 1) * row_bytes];
-        let dst_row = &mut dib[hdr_size + y * row_bytes..hdr_size + (y + 1) * row_bytes];
-        for (s, d) in src_row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-        {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
+    let dib_len = hdr_size
+        .checked_add(
+            row_bytes
+                .checked_mul(h as usize)
+                .ok_or_else(|| "Clipboard DIB size overflow".to_string())?,
+        )
+        .ok_or_else(|| "Clipboard DIB size overflow".to_string())?;
+
+    // Encode RGB8 PNG in parallel with zero-copy GlobalAlloc DIB construction.
+    let mut png_res: Result<Vec<u8>, String> = Err("PNG worker panicked".to_string());
+    let mut dib_res: Result<HGLOBAL, String> = Err("DIB not built".to_string());
+
+    std::thread::scope(|scope| {
+        let png_handle = scope.spawn(|| {
+            let rgb = crate::export::rgba_to_rgb(img.as_raw());
+            let mut png_bytes = Vec::new();
+            let encoder = PngEncoder::new_with_quality(
+                Cursor::new(&mut png_bytes),
+                CompressionType::Fast,
+                FilterType::Up,
+            );
+            encoder
+                .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
+                .map_err(|e| format!("PNG clipboard encode failed: {e}"))?;
+            Ok(png_bytes)
+        });
+
+        dib_res = (|| unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, dib_len)
+                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                return Err("GlobalLock returned null".to_string());
+            }
+            let hdr = BITMAPINFOHEADER {
+                biSize: hdr_size as u32,
+                biWidth: w as i32,
+                biHeight: h as i32, // positive = bottom-up
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: (row_bytes * (h as usize)) as u32,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+            copy_nonoverlapping(
+                (&hdr as *const BITMAPINFOHEADER).cast::<u8>(),
+                ptr,
+                hdr_size,
+            );
+            let dib_pixels = std::slice::from_raw_parts_mut(ptr.add(hdr_size), row_bytes * (h as usize));
+            let src = img.as_raw();
+            for y in 0..(h as usize) {
+                let src_y = (h as usize) - 1 - y;
+                let src_row = &src[src_y * row_bytes..(src_y + 1) * row_bytes];
+                let dst_row = &mut dib_pixels[y * row_bytes..(y + 1) * row_bytes];
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+            }
+            let _ = GlobalUnlock(hmem);
+            Ok(hmem)
+        })();
+
+        if let Ok(r) = png_handle.join() {
+            png_res = r;
         }
-    }
+    });
+
+    let h_dib = match dib_res {
+        Ok(h) => h,
+        Err(e) => return Err(e),
+    };
+    let png_bytes = match png_res {
+        Ok(b) => b,
+        Err(e) => {
+            // SAFETY: `h_dib` was allocated above and not yet handed to `SetClipboardData`.
+            unsafe {
+                let _ = GlobalFree(Some(h_dib));
+            }
+            return Err(e);
+        }
+    };
 
     // Open clipboard with retry in case another app/clipboard history briefly holds the lock
     let mut opened = false;
@@ -699,28 +742,25 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), Str
         }
     }
     if !opened {
+        // SAFETY: `h_dib` was not handed to `SetClipboardData`.
+        unsafe {
+            let _ = GlobalFree(Some(h_dib));
+        }
         return Err("Clipboard is busy (OpenClipboard failed after retries)".to_string());
     }
 
     // SAFETY: Clipboard is exclusively open on this thread and closed in all paths below.
     unsafe {
         if let Err(e) = EmptyClipboard() {
+            let _ = GlobalFree(Some(h_dib));
             let _ = CloseClipboard();
             return Err(format!("EmptyClipboard failed: {e}"));
         }
 
-        match alloc_global_bytes(&dib) {
-            Ok(h_dib) => {
-                if let Err(e) = SetClipboardData(CF_DIB_FORMAT, Some(HANDLE(h_dib.0))) {
-                    let _ = GlobalFree(Some(h_dib));
-                    let _ = CloseClipboard();
-                    return Err(format!("SetClipboardData(CF_DIB) failed: {e}"));
-                }
-            }
-            Err(e) => {
-                let _ = CloseClipboard();
-                return Err(e);
-            }
+        if let Err(e) = SetClipboardData(CF_DIB_FORMAT, Some(HANDLE(h_dib.0))) {
+            let _ = GlobalFree(Some(h_dib));
+            let _ = CloseClipboard();
+            return Err(format!("SetClipboardData(CF_DIB) failed: {e}"));
         }
 
         let png_fmt = RegisterClipboardFormatW(w!("PNG"));

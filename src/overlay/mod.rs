@@ -3,7 +3,6 @@ pub mod input;
 pub mod toolbar;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,7 +27,6 @@ use crate::capture::{
     take_composite_virtual_screen, CapturedScreen, WindowCandidate,
 };
 use crate::diagnostics;
-use crate::export::{copy_to_clipboard, save_to_dir_async, ExportFormat};
 use crate::material::{
     color_from_slider, draw_m3_panel, draw_m3_selection_frame, spring_animate, spring_reset,
     ThemeColors,
@@ -44,10 +42,6 @@ pub struct OverlayConfig {
     pub windows: Vec<WindowCandidate>,
     pub window_select_mode: bool,
     pub live_draw: bool,
-    pub save_dir: PathBuf,
-    pub export_format: ExportFormat,
-    pub jpeg_quality: u8,
-    pub filename_template: String,
     pub lang: Language,
     pub theme: ThemeColors,
     pub initial_color_pos: f32,
@@ -64,9 +58,45 @@ pub struct OverlayConfig {
 pub enum OverlayOutcome {
     KeepOpen,
     Close,
+    CopyAndClose,
+    SaveAndClose,
     LiveCopy,
     LiveSave,
     CaptureLiveBlurBackground,
+}
+
+pub struct OverlayExportJob {
+    virtual_screen: CapturedScreen,
+    export_screens: Vec<CapturedScreen>,
+    selection: Rect,
+    annotations: Vec<Annotation>,
+    pub lang: Language,
+}
+
+impl OverlayExportJob {
+    pub fn render(&self) -> RgbaImage {
+        if !self.export_screens.is_empty() && self.virtual_screen.image.width() <= 2 {
+            let (cropped, local_sel, shifted) = cropped_region_and_shifted(
+                &self.export_screens,
+                &self.virtual_screen,
+                self.selection,
+                &self.annotations,
+            );
+            render_export(
+                &cropped,
+                local_sel,
+                self.virtual_screen.scale_factor,
+                &shifted,
+            )
+        } else {
+            render_export(
+                &self.virtual_screen.image,
+                self.selection,
+                self.virtual_screen.scale_factor,
+                &self.annotations,
+            )
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -165,10 +195,6 @@ pub(super) struct OverlayShared {
     pub(super) live_draw: bool,
     pub(super) windows: Vec<WindowCandidate>,
     pub(super) hovered_window_label: Option<String>,
-    pub(super) save_dir: PathBuf,
-    pub(super) export_format: ExportFormat,
-    pub(super) jpeg_quality: u8,
-    pub(super) filename_template: String,
     pub(super) lang: Language,
     pub(super) theme: ThemeColors,
     pub(super) snap_angle_deg: u16,
@@ -194,9 +220,11 @@ struct OverlayPane {
     use_shared_virtual_image: bool,
     mon_offset: Vec2,
     mon_scale: f32,
-    sharp_tex: Option<egui::TextureHandle>,
+    sharp_tex_id: Option<egui::TextureId>,
     pending_text_blur: Option<PendingTextBlurCache>,
     win_sel_anim_active: bool,
+    frame_interval: Duration,
+    next_repaint_at: Option<Instant>,
     uploaded_blur_revs: HashMap<usize, u64>,
     blur_textures: HashMap<usize, egui::TextureHandle>,
     blur_tex_ids: HashMap<usize, egui::TextureId>,
@@ -262,10 +290,6 @@ impl OverlayWindow {
             live_draw: config.live_draw,
             windows: config.windows,
             hovered_window_label: None,
-            save_dir: config.save_dir,
-            export_format: config.export_format,
-            jpeg_quality: config.jpeg_quality.clamp(60, 100),
-            filename_template: config.filename_template,
             lang: config.lang,
             theme: config.theme,
             snap_angle_deg: config.snap_angle_deg.clamp(1, 90),
@@ -389,11 +413,69 @@ impl OverlayWindow {
         )
     }
 
+    pub fn set_error(&mut self, msg: String) {
+        self.shared.set_error(msg);
+        self.request_all_redraws();
+    }
+
+    pub fn take_export_job(&mut self) -> Option<OverlayExportJob> {
+        let sel = self.shared.prepare_export_selection()?;
+        let dummy_screen = CapturedScreen {
+            image: RgbaImage::new(1, 1),
+            x: 0,
+            y: 0,
+            logical_width: 1.0,
+            logical_height: 1.0,
+            scale_factor: 1.0,
+            physical_width: 1,
+            physical_height: 1,
+            physical_coords: false,
+        };
+        let virtual_screen = std::mem::replace(&mut self.shared.virtual_screen, dummy_screen);
+        let export_screens = std::mem::take(&mut self.shared.export_screens);
+        let annotations = std::mem::take(&mut self.shared.annotations);
+        Some(OverlayExportJob {
+            virtual_screen,
+            export_screens,
+            selection: sel,
+            annotations,
+            lang: self.shared.lang,
+        })
+    }
+
     pub fn next_wakeup_at(&self) -> Option<Instant> {
-        self.shared
+        let mut earliest = self
+            .shared
             .status_error
             .as_ref()
-            .map(|(_, ts)| *ts + Duration::from_secs(5))
+            .map(|(_, ts)| *ts + Duration::from_secs(5));
+        for p in &self.panes {
+            if let Some(t) = p.next_repaint_at {
+                earliest = Some(earliest.map_or(t, |e| e.min(t)));
+            }
+        }
+        earliest
+    }
+
+    pub fn on_wakeup_tick(&mut self, now: Instant) {
+        let err_expired = self
+            .shared
+            .status_error
+            .as_ref()
+            .is_some_and(|(_, ts)| now >= *ts + Duration::from_secs(5));
+        if err_expired {
+            self.request_all_redraws();
+            for p in &mut self.panes {
+                p.next_repaint_at = None;
+            }
+            return;
+        }
+        for p in &mut self.panes {
+            if p.next_repaint_at.is_some_and(|t| now >= t) {
+                p.next_repaint_at = None;
+                p.gl_win.window.request_redraw();
+            }
+        }
     }
 
     pub fn request_all_redraws(&self) {
@@ -416,6 +498,7 @@ impl OverlayWindow {
             self.request_all_redraws();
         }
 
+        let mut cursor_dirty = false;
         if let WindowEvent::CursorMoved { position, .. } = event {
             let pane = &self.panes[pane_idx];
             let sf = pane.gl_win.window.scale_factor() as f32;
@@ -424,7 +507,7 @@ impl OverlayWindow {
             if self.shared.input.drag_action.is_some()
                 || self.shared.input.mode != Mode::Annotating
             {
-                self.request_all_redraws();
+                cursor_dirty = true;
             }
         }
 
@@ -453,8 +536,8 @@ impl OverlayWindow {
                         if self.shared.live_draw {
                             return OverlayOutcome::LiveCopy;
                         }
-                        if self.shared.export_and_copy() {
-                            return OverlayOutcome::Close;
+                        if self.shared.prepare_export_selection().is_some() {
+                            return OverlayOutcome::CopyAndClose;
                         }
                         self.request_all_redraws();
                         return OverlayOutcome::KeepOpen;
@@ -463,8 +546,8 @@ impl OverlayWindow {
                         if self.shared.live_draw {
                             return OverlayOutcome::LiveSave;
                         }
-                        if self.shared.export_and_save() {
-                            return OverlayOutcome::Close;
+                        if self.shared.prepare_export_selection().is_some() {
+                            return OverlayOutcome::SaveAndClose;
                         }
                         self.request_all_redraws();
                         return OverlayOutcome::KeepOpen;
@@ -520,7 +603,7 @@ impl OverlayWindow {
         }
 
         let repaint = self.panes[pane_idx].gl_win.on_window_event(event);
-        if repaint {
+        if repaint || cursor_dirty {
             if self.shared.input.drag_action.is_some()
                 || self.shared.input.mode != Mode::Annotating
                 || self.shared.input.pending_text.is_some()
@@ -563,6 +646,27 @@ fn toolbar_pane_index_for(panes: &[OverlayPane], selection: Option<Rect>) -> usi
     0
 }
 
+fn cropped_region_and_shifted(
+    export_screens: &[CapturedScreen],
+    virtual_screen: &CapturedScreen,
+    region: Rect,
+    prior: &[Annotation],
+) -> (RgbaImage, Rect, Vec<Annotation>) {
+    let vw = virtual_screen.physical_width.max(1) as i32;
+    let vh = virtual_screen.physical_height.max(1) as i32;
+    let sf = virtual_screen.scale_factor;
+    let x0 = ((region.min.x * sf).round() as i32).clamp(0, vw - 1);
+    let y0 = ((region.min.y * sf).round() as i32).clamp(0, vh - 1);
+    let origin = Vec2::new(x0 as f32 / sf, y0 as f32 / sf);
+    let local_rect = Rect::from_min_max(region.min - origin, region.max - origin);
+    let cropped = crop_monitors_region(export_screens, virtual_screen, region);
+    let mut shifted = prior.to_vec();
+    for ann in &mut shifted {
+        ann.translate(-origin);
+    }
+    (cropped, local_rect, shifted)
+}
+
 impl OverlayShared {
     pub(super) fn text_font_size(&self) -> f32 {
         text_font_size_for_thickness(self.tools.thickness)
@@ -592,10 +696,10 @@ impl OverlayShared {
 
     pub(super) fn commit_slider_undo(&mut self) {
         if let Some((idx, old)) = self.tools.slider_orig.take()
-            && let Some(new) = self.annotations.get(idx).cloned()
-            && old != new
+            && let Some(cur) = self.annotations.get(idx)
+            && &old != cur
         {
-            self.push_undo_cmd(AnnotationCommand::Replace { idx, old, new });
+            self.push_undo_cmd(AnnotationCommand::Replace { idx, swapped: old });
         }
     }
 
@@ -604,19 +708,7 @@ impl OverlayShared {
         region: Rect,
         prior: &[Annotation],
     ) -> (RgbaImage, Rect, Vec<Annotation>) {
-        let vw = self.virtual_screen.physical_width.max(1) as i32;
-        let vh = self.virtual_screen.physical_height.max(1) as i32;
-        let sf = self.virtual_screen.scale_factor;
-        let x0 = ((region.min.x * sf).round() as i32).clamp(0, vw - 1);
-        let y0 = ((region.min.y * sf).round() as i32).clamp(0, vh - 1);
-        let origin = Vec2::new(x0 as f32 / sf, y0 as f32 / sf);
-        let local_rect = Rect::from_min_max(region.min - origin, region.max - origin);
-        let cropped = crop_monitors_region(&self.export_screens, &self.virtual_screen, region);
-        let mut shifted = prior.to_vec();
-        for ann in &mut shifted {
-            ann.translate(-origin);
-        }
-        (cropped, local_rect, shifted)
+        cropped_region_and_shifted(&self.export_screens, &self.virtual_screen, region, prior)
     }
 
     fn bake_patch(
@@ -777,7 +869,7 @@ impl OverlayShared {
                     if trimmed.is_empty() {
                         self.push_undo_cmd(AnnotationCommand::Remove {
                             idx: insert_at,
-                            ann: orig_ann,
+                            ann: Some(orig_ann),
                         });
                         self.rebake_blurs_from(insert_at);
                         return;
@@ -809,8 +901,7 @@ impl OverlayShared {
                         if changed {
                             self.push_undo_cmd(AnnotationCommand::Replace {
                                 idx: insert_at,
-                                old: orig_ann,
-                                new: new_ann.clone(),
+                                swapped: orig_ann,
                             });
                         }
                         self.annotations.insert(insert_at, new_ann);
@@ -832,13 +923,13 @@ impl OverlayShared {
                         box_size: None,
                     };
                     let step = self.tools.step_counter;
+                    let insert_at = self.annotations.len();
+                    self.annotations.push(new_ann);
                     self.push_undo_cmd(AnnotationCommand::Push {
-                        ann: new_ann.clone(),
+                        ann: None,
                         prev_step: step,
                         next_step: step,
                     });
-                    let insert_at = self.annotations.len();
-                    self.annotations.push(new_ann);
                     self.input.last_edited_idx = Some(insert_at);
                     self.input.selected_annotation = None;
                     self.rebake_blurs_from(insert_at);
@@ -892,64 +983,9 @@ impl OverlayShared {
         }
     }
 
-    fn render_selected_export(&self, sel: Rect) -> RgbaImage {
-        if !self.export_screens.is_empty() && self.virtual_screen.image.width() <= 2 {
-            let (cropped, local_sel, shifted) = self.cropped_region_and_shifted(sel, &self.annotations);
-            render_export(
-                &cropped,
-                local_sel,
-                self.virtual_screen.scale_factor,
-                &shifted,
-            )
-        } else {
-            render_export(
-                &self.virtual_screen.image,
-                sel,
-                self.virtual_screen.scale_factor,
-                &self.annotations,
-            )
-        }
-    }
-
-    pub(super) fn export_and_copy(&mut self) -> bool {
+    pub(super) fn prepare_export_selection(&mut self) -> Option<Rect> {
         self.commit_pending_text();
-        let Some(sel) = self.input.selection else {
-            return false;
-        };
-        let img = self.render_selected_export(sel);
-        match copy_to_clipboard(&img) {
-            Ok(()) => true,
-            Err(e) => {
-                let prefix = Strings::for_lang(self.lang).err_copy_failed;
-                self.set_error(format!("{prefix}: {e}"));
-                false
-            }
-        }
-    }
-
-    pub(super) fn export_and_save(&mut self) -> bool {
-        self.commit_pending_text();
-        let Some(sel) = self.input.selection else {
-            return false;
-        };
-        let img = self.render_selected_export(sel);
-        match save_to_dir_async(
-            img,
-            &self.save_dir,
-            self.export_format,
-            self.jpeg_quality,
-            &self.filename_template,
-        ) {
-            Ok(path) => {
-                println!("Saved screenshot: {}", path.display());
-                true
-            }
-            Err(e) => {
-                let prefix = Strings::for_lang(self.lang).err_save_failed;
-                self.set_error(format!("{prefix}: {e}"));
-                false
-            }
-        }
+        self.input.selection
     }
 }
 
@@ -1018,6 +1054,15 @@ impl OverlayPane {
 
         let mon_offset = pane_virtual_offset(&screen, virtual_screen);
         let mon_scale = pane_virtual_scale(&screen, virtual_screen);
+        let frame_interval = gl_win
+            .window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .filter(|&hz| hz > 0)
+            .map_or(Duration::from_millis(16), |mhz| {
+                Duration::from_micros(1_000_000_000 / u64::from(mhz))
+                    .clamp(Duration::from_millis(1), Duration::from_millis(16))
+            });
 
         Ok(Self {
             gl_win,
@@ -1028,9 +1073,11 @@ impl OverlayPane {
             use_shared_virtual_image,
             mon_offset,
             mon_scale,
-            sharp_tex: None,
+            sharp_tex_id: None,
             pending_text_blur: None,
             win_sel_anim_active: false,
+            frame_interval,
+            next_repaint_at: None,
             uploaded_blur_revs: HashMap::new(),
             blur_textures: HashMap::new(),
             blur_tex_ids: HashMap::new(),
@@ -1074,8 +1121,8 @@ impl OverlayPane {
     }
 
     fn ensure_sharp_texture(&mut self, shared: &OverlayShared) -> egui::TextureId {
-        if let Some(sharp) = &self.sharp_tex {
-            return sharp.id();
+        if let Some(id) = self.sharp_tex_id {
+            return id;
         }
         let img = if self.use_shared_virtual_image {
             &shared.virtual_screen.image
@@ -1086,17 +1133,27 @@ impl OverlayPane {
         } else {
             &shared.virtual_screen.image
         };
-        let sharp_img = ColorImage::from_rgba_unmultiplied(
-            [img.width() as usize, img.height() as usize],
-            img.as_raw(),
-        );
-        let sharp = self
-            .gl_win
-            .egui_ctx
-            .load_texture("mon_sharp", sharp_img, egui::TextureOptions::LINEAR);
-        let id = sharp.id();
-        self.sharp_tex = Some(sharp);
-        id
+        match self.gl_win.upload_rgba_texture(img) {
+            Ok(id) => {
+                self.sharp_tex_id = Some(id);
+                id
+            }
+            Err(_) => {
+                let sharp_img = ColorImage::from_rgba_unmultiplied(
+                    [img.width() as usize, img.height() as usize],
+                    img.as_raw(),
+                );
+                let sharp = self.gl_win.egui_ctx.load_texture(
+                    "mon_sharp",
+                    sharp_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                let id = sharp.id();
+                self.sharp_tex_id = Some(id);
+                std::mem::forget(sharp);
+                id
+            }
+        }
     }
 
     fn sync_pending_text_blur_cache(
@@ -1232,9 +1289,8 @@ impl OverlayPane {
                 } else if !shared.live_draw
                     && shared.input.selection.is_some()
                     && shared.input.mode == Mode::Annotating
-                    && shared.export_and_copy()
                 {
-                    outcome = OverlayOutcome::Close;
+                    outcome = OverlayOutcome::CopyAndClose;
                     return;
                 }
             }
@@ -1243,7 +1299,10 @@ impl OverlayPane {
                 && idx < shared.annotations.len()
             {
                 let ann = shared.annotations.remove(idx);
-                shared.push_undo_cmd(AnnotationCommand::Remove { idx, ann });
+                shared.push_undo_cmd(AnnotationCommand::Remove {
+                    idx,
+                    ann: Some(ann),
+                });
                 shared.input.last_edited_idx = None;
                 shared.rebake_blurs_from(idx);
             }
@@ -1513,7 +1572,10 @@ impl OverlayPane {
             }
         });
 
-        if outcome == OverlayOutcome::Close {
+        if matches!(
+            outcome,
+            OverlayOutcome::Close | OverlayOutcome::CopyAndClose | OverlayOutcome::SaveAndClose
+        ) {
             return outcome;
         }
 
@@ -1525,7 +1587,7 @@ impl OverlayPane {
         } else {
             0.0
         };
-        let needs_repaint = self
+        let repaint_delay = self
             .gl_win
             .paint_frame([0.0, 0.0, 0.0, clear_alpha], full_output);
 
@@ -1534,8 +1596,21 @@ impl OverlayPane {
             return OverlayOutcome::CaptureLiveBlurBackground;
         }
 
-        if needs_repaint {
-            self.gl_win.window.request_redraw();
+        match repaint_delay {
+            Some(delay) if delay.is_zero() => {
+                if shared.input.drag_action.is_some() {
+                    self.next_repaint_at = None;
+                    self.gl_win.window.request_redraw();
+                } else {
+                    self.next_repaint_at = Some(Instant::now() + self.frame_interval);
+                }
+            }
+            Some(delay) => {
+                self.next_repaint_at = Some(Instant::now() + delay);
+            }
+            None => {
+                self.next_repaint_at = None;
+            }
         }
 
         outcome
@@ -1622,10 +1697,6 @@ mod tests {
             export_screens: Vec::new(),
             windows: Vec::new(),
             hovered_window_label: None,
-            save_dir: PathBuf::from("."),
-            export_format: ExportFormat::Png,
-            jpeg_quality: 90,
-            filename_template: "ShotCraft_{timestamp}".to_string(),
             lang: Language::En,
             theme: ThemeColors::from_positions(0.28, 0.56),
             snap_angle_deg: 90,
@@ -1673,10 +1744,10 @@ mod tests {
             color: Color32::WHITE,
             radius: 14.0,
         };
-        s.annotations.push(step.clone());
+        s.annotations.push(step);
         s.tools.step_counter = 2;
         s.push_undo_cmd(AnnotationCommand::Push {
-            ann: step,
+            ann: None,
             prev_step: 1,
             next_step: 2,
         });
@@ -1690,7 +1761,7 @@ mod tests {
         };
         s.annotations.push(line.clone());
         s.push_undo_cmd(AnnotationCommand::Push {
-            ann: line.clone(),
+            ann: None,
             prev_step: 2,
             next_step: 2,
         });
@@ -1709,9 +1780,9 @@ mod tests {
         assert_eq!(s.tools.step_counter, 2);
 
         // New mutation clears redo stack
-        s.annotations.push(line.clone());
+        s.annotations.push(line);
         s.push_undo_cmd(AnnotationCommand::Push {
-            ann: line,
+            ann: None,
             prev_step: 2,
             next_step: 2,
         });
@@ -1733,9 +1804,10 @@ mod tests {
                 color: Color32::WHITE,
                 radius: 12.0,
             };
+            s.annotations.push(step);
             s.tools.step_counter = i as u32 + 1;
             s.push_undo_cmd(AnnotationCommand::Push {
-                ann: step,
+                ann: None,
                 prev_step: i as u32,
                 next_step: i as u32 + 1,
             });
@@ -1787,10 +1859,10 @@ mod tests {
             color: Color32::WHITE,
             radius: 14.0,
         };
-        s.annotations.push(step.clone());
+        s.annotations.push(step);
         s.tools.step_counter = 2;
         s.push_undo_cmd(AnnotationCommand::Push {
-            ann: step,
+            ann: None,
             prev_step: 1,
             next_step: 2,
         });
@@ -1805,9 +1877,9 @@ mod tests {
             font: TextFont::Roboto,
             box_size: None,
         };
-        s.annotations.push(text.clone());
+        s.annotations.push(text);
         s.push_undo_cmd(AnnotationCommand::Push {
-            ann: text,
+            ann: None,
             prev_step: 2,
             next_step: 2,
         });

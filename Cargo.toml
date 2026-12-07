@@ -1,6 +1,6 @@
 [package]
 name = "shotcraft"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2024"
 license = "MIT"
 description = "Lightweight, fast cross-platform screenshot and annotation app in Rust"
@@ -19,12 +19,20 @@ xcap = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 ab_glyph = "0.2"
 dirs = "6.0"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+log = { version = "0.4", features = ["release_max_level_off"] }
+tracing = { version = "0.1", features = ["release_max_level_off"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+ed25519-compact = { version = "2", default-features = false, features = ["opt_size"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+gtk = "0.18"
+rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 arboard = "3.4"
@@ -60,11 +68,6 @@ windows = { version = "0.62", features = [
 objc2 = "0.6"
 rfd = { version = "0.15", default-features = false }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-fontdb = "0.23"
-gtk = "0.18"
-rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
-
 [profile.release]
 opt-level = "z"
 lto = "fat"
@@ -75,10 +78,13 @@ panic = "abort"
 [profile.release.package.png]
 opt-level = 3
 
-[profile.release.package.flate2]
+[profile.release.package.fdeflate]
 opt-level = 3
 
-[profile.release.package.miniz_oxide]
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
 opt-level = 3
 
 [profile.release.package.image]
@@ -88,4 +94,13 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.ab_glyph]
+opt-level = 3
+
+[profile.release.package.epaint]
+opt-level = 3
+
+[profile.release.package.ecolor]
 opt-level = 3

@@ -15,10 +15,10 @@ fn place_step_annotation(shared: &mut OverlayShared, pos: Pos2) {
         color: shared.tools.active_color,
         radius: shared.step_radius(),
     };
-    shared.annotations.push(ann.clone());
+    shared.annotations.push(ann);
     shared.tools.step_counter = prev_step + 1;
     shared.push_undo_cmd(AnnotationCommand::Push {
-        ann,
+        ann: None,
         prev_step,
         next_step: shared.tools.step_counter,
     });
@@ -150,12 +150,12 @@ pub(super) fn handle_canvas_pointer(
             },
         };
         let step = shared.tools.step_counter;
+        shared.annotations.push(ann);
         shared.push_undo_cmd(AnnotationCommand::Push {
-            ann: ann.clone(),
+            ann: None,
             prev_step: step,
             next_step: step,
         });
-        shared.annotations.push(ann);
         shared.input.last_edited_idx = Some(shared.annotations.len() - 1);
         shared.input.selected_annotation = None;
     }
@@ -514,16 +514,24 @@ pub(super) fn handle_canvas_pointer(
                 original: None,
             });
         }
-        if let Some(ann) = shared.input.in_progress.take() {
+        if let Some(mut ann) = shared.input.in_progress.take() {
+            match &mut ann {
+                Annotation::Pen { points, .. } | Annotation::Marker { points, .. }
+                    if points.len() > 4 =>
+                {
+                    *points = crate::annotations::simplify_rdp(points, 0.85);
+                }
+                _ => {}
+            }
             let step = shared.tools.step_counter;
-            shared.push_undo_cmd(AnnotationCommand::Push {
-                ann: ann.clone(),
-                prev_step: step,
-                next_step: step,
-            });
             let is_blur = matches!(ann, Annotation::Blur { .. });
             let new_idx = shared.annotations.len();
             shared.annotations.push(ann);
+            shared.push_undo_cmd(AnnotationCommand::Push {
+                ann: None,
+                prev_step: step,
+                next_step: step,
+            });
             shared.input.last_edited_idx = Some(new_idx);
             shared.input.selected_annotation = if is_blur { Some(new_idx) } else { None };
             if is_blur && shared.live_draw && !shared.has_live_background() {
@@ -537,9 +545,9 @@ pub(super) fn handle_canvas_pointer(
                 | DragAction::EditAnnotationHandle { idx, .. } => {
                     if let Some((orig_idx, old)) = shared.input.drag_orig_ann.take()
                         && orig_idx == idx
-                        && let Some(new) = shared.annotations.get(idx).cloned()
+                        && idx < shared.annotations.len()
                     {
-                        shared.push_undo_cmd(AnnotationCommand::Replace { idx, old, new });
+                        shared.push_undo_cmd(AnnotationCommand::Replace { idx, swapped: old });
                     }
                     shared.blur.clear_deferred();
                     shared.rebake_blurs_from(idx);

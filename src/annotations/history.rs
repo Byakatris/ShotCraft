@@ -7,18 +7,17 @@ pub const MAX_UNDO_STEPS: usize = 50;
 #[derive(Debug, Clone)]
 pub enum AnnotationCommand {
     Push {
-        ann: Annotation,
+        ann: Option<Annotation>,
         prev_step: u32,
         next_step: u32,
     },
     Remove {
         idx: usize,
-        ann: Annotation,
+        ann: Option<Annotation>,
     },
     Replace {
         idx: usize,
-        old: Annotation,
-        new: Annotation,
+        swapped: Annotation,
     },
     TranslateAll {
         delta: Vec2,
@@ -26,20 +25,22 @@ pub enum AnnotationCommand {
 }
 
 impl AnnotationCommand {
-    fn apply(&self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) {
+    fn apply(&mut self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) {
         match self {
             Self::Push { ann, next_step, .. } => {
-                annotations.push(ann.clone());
+                if let Some(a) = ann.take() {
+                    annotations.push(a);
+                }
                 *step_counter = *next_step;
             }
-            Self::Remove { idx, .. } => {
+            Self::Remove { idx, ann } => {
                 if *idx < annotations.len() {
-                    annotations.remove(*idx);
+                    *ann = Some(annotations.remove(*idx));
                 }
             }
-            Self::Replace { idx, new, .. } => {
+            Self::Replace { idx, swapped } => {
                 if let Some(slot) = annotations.get_mut(*idx) {
-                    *slot = new.clone();
+                    std::mem::swap(slot, swapped);
                 }
             }
             Self::TranslateAll { delta } => {
@@ -50,19 +51,21 @@ impl AnnotationCommand {
         }
     }
 
-    fn revert(&self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) {
+    fn revert(&mut self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) {
         match self {
-            Self::Push { prev_step, .. } => {
-                annotations.pop();
+            Self::Push { ann, prev_step, .. } => {
+                *ann = annotations.pop();
                 *step_counter = *prev_step;
             }
             Self::Remove { idx, ann } => {
-                let at = (*idx).min(annotations.len());
-                annotations.insert(at, ann.clone());
+                if let Some(a) = ann.take() {
+                    let at = (*idx).min(annotations.len());
+                    annotations.insert(at, a);
+                }
             }
-            Self::Replace { idx, old, .. } => {
+            Self::Replace { idx, swapped } => {
                 if let Some(slot) = annotations.get_mut(*idx) {
-                    *slot = old.clone();
+                    std::mem::swap(slot, swapped);
                 }
             }
             Self::TranslateAll { delta } => {
@@ -97,7 +100,7 @@ impl UndoHistory {
     }
 
     pub fn undo(&mut self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) -> bool {
-        let Some(cmd) = self.undo_stack.pop() else {
+        let Some(mut cmd) = self.undo_stack.pop() else {
             return false;
         };
         cmd.revert(annotations, step_counter);
@@ -106,7 +109,7 @@ impl UndoHistory {
     }
 
     pub fn redo(&mut self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) -> bool {
-        let Some(cmd) = self.redo_stack.pop() else {
+        let Some(mut cmd) = self.redo_stack.pop() else {
             return false;
         };
         cmd.apply(annotations, step_counter);
@@ -157,10 +160,10 @@ mod tests {
             color: Color32::WHITE,
             radius: 12.0,
         };
-        anns.push(step_ann.clone());
+        anns.push(step_ann);
         let mut step = 2u32;
         h.push_cmd(AnnotationCommand::Push {
-            ann: step_ann,
+            ann: None,
             prev_step,
             next_step: 2,
         });
@@ -169,16 +172,15 @@ mod tests {
         let line2 = sample_line(40.0);
         anns.push(line1.clone());
         h.push_cmd(AnnotationCommand::Push {
-            ann: line1.clone(),
+            ann: None,
             prev_step: 2,
             next_step: 2,
         });
 
-        anns[1] = line2.clone();
+        anns[1] = line2;
         h.push_cmd(AnnotationCommand::Replace {
             idx: 1,
-            old: line1,
-            new: line2,
+            swapped: line1,
         });
 
         for a in &mut anns {
@@ -189,7 +191,10 @@ mod tests {
         });
 
         let removed = anns.remove(0);
-        h.push_cmd(AnnotationCommand::Remove { idx: 0, ann: removed });
+        h.push_cmd(AnnotationCommand::Remove {
+            idx: 0,
+            ann: Some(removed),
+        });
         assert_eq!(anns.len(), 1);
 
         // Undo remove -> 2 items
@@ -221,9 +226,9 @@ mod tests {
         let mut step = 1u32;
         for i in 0..(MAX_UNDO_STEPS + 15) {
             let a = sample_line(i as f32);
-            anns.push(a.clone());
+            anns.push(a);
             h.push_cmd(AnnotationCommand::Push {
-                ann: a,
+                ann: None,
                 prev_step: 1,
                 next_step: 1,
             });
@@ -232,9 +237,9 @@ mod tests {
         assert!(h.undo(&mut anns, &mut step));
         assert!(!h.is_redo_empty());
         let a = sample_line(999.0);
-        anns.push(a.clone());
+        anns.push(a);
         h.push_cmd(AnnotationCommand::Push {
-            ann: a,
+            ann: None,
             prev_step: 1,
             next_step: 1,
         });

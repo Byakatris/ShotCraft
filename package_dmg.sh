@@ -28,6 +28,9 @@ for sz in 16 32 128 256 512; do
   sz2=$((sz * 2))
   sips -z $sz2 $sz2 assets/app_icon.png --out "${ICONSET_DIR}/icon_${sz}x${sz}@2x.png" >/dev/null
 done
+if command -v oxipng >/dev/null 2>&1; then
+  oxipng -o 4 -s "${ICONSET_DIR}"/*.png >/dev/null 2>&1 || true
+fi
 iconutil -c icns "${ICONSET_DIR}" -o "${APP_DIR}/Contents/Resources/AppIcon.icns"
 rm -rf "${ICONSET_DIR}"
 
@@ -71,7 +74,7 @@ codesign --force --sign - "${APP_DIR}"
 echo "==> Creating ${DMG_PATH}..."
 cp -R "${APP_DIR}" "${STAGE_DIR}/"
 ln -s /Applications "${STAGE_DIR}/Applications"
-hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGE_DIR}" -ov -format UDZO "${DMG_PATH}" >/dev/null
+hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGE_DIR}" -ov -format ULMO "${DMG_PATH}" >/dev/null
 rm -rf "${STAGE_DIR}"
 
 ls -lh "${DMG_PATH}"

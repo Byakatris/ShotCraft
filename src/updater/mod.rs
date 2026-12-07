@@ -432,15 +432,23 @@ pub fn parse_github_release_json(
 }
 
 fn build_agent(connect_secs: u64, global_secs: u64) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let builder = ureq::Agent::config_builder()
         .https_only(true)
         .http_status_as_error(false)
         .max_redirects(5)
         .timeout_connect(Some(Duration::from_secs(connect_secs)))
         .timeout_global(Some(Duration::from_secs(global_secs)))
-        .user_agent(format!("ShotCraft/{CURRENT_VERSION}"))
-        .build()
-        .into()
+        .user_agent(format!("ShotCraft/{CURRENT_VERSION}"));
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let builder = builder.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build(),
+    );
+
+    builder.build().into()
 }
 
 fn http_get_text_with_etag(
@@ -524,6 +532,13 @@ fn http_download_file<F: FnMut(u64, Option<u64>)>(
         .and_then(|s| s.parse::<u64>().ok())
         .or(expected_size);
 
+    const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+    if content_len.is_some_and(|len| len > MAX_UPDATE_DOWNLOAD_BYTES) {
+        return Err(UpdaterError::Verification(
+            "Update download exceeds 128 MiB safety limit".to_string(),
+        ));
+    }
+
     let file = fs::File::create(&part_path)
         .map_err(|e| UpdaterError::Io(format!("Cannot create temp update file: {e}")))?;
     let mut writer = BufWriter::new(file);
@@ -544,13 +559,20 @@ fn http_download_file<F: FnMut(u64, Option<u64>)>(
                 return Err(UpdaterError::Network(format!("Download stream failed: {e}")));
             }
         };
+        downloaded += n as u64;
+        if downloaded > MAX_UPDATE_DOWNLOAD_BYTES {
+            drop(writer);
+            let _ = fs::remove_file(&part_path);
+            return Err(UpdaterError::Verification(
+                "Update download exceeded 128 MiB safety limit".to_string(),
+            ));
+        }
         if let Err(e) = writer.write_all(&buf[..n]) {
             drop(writer);
             let _ = fs::remove_file(&part_path);
             return Err(UpdaterError::Io(format!("Failed to write download: {e}")));
         }
         hasher.update(&buf[..n]);
-        downloaded += n as u64;
         if last_notify.elapsed() >= Duration::from_millis(50) {
             on_progress(downloaded, content_len);
             last_notify = Instant::now();
@@ -877,6 +899,7 @@ rm -f "$dmg" 2>/dev/null || true
 
 #[cfg(target_os = "windows")]
 fn install_windows_exe(installer_path: &Path, version: &str) -> Result<InstallAction, String> {
+    crate::export::wait_pending_saves();
     Command::new(installer_path)
         .arg("/S")
         .stdin(Stdio::null())

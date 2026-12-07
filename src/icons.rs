@@ -523,13 +523,10 @@ pub fn draw_step_icon(p: &egui::Painter, r: Rect, c: Color32) {
     let g = IconGrid::new(r);
     let rad = 8.8 * g.u;
     p.circle_stroke(r.center(), rad, Stroke::new(g.sw(2.1), c));
-    p.text(
-        r.center(),
-        egui::Align2::CENTER_CENTER,
-        "1",
-        egui::FontId::proportional((12.0 * g.u).max(10.0)),
-        c,
-    );
+    let sw = g.sw(2.0);
+    stroke_round_segment(p, g.pt(12.2, 7.6), g.pt(12.2, 16.4), sw, c);
+    stroke_round_segment(p, g.pt(9.8, 9.6), g.pt(12.2, 7.6), sw, c);
+    stroke_round_segment(p, g.pt(9.8, 16.4), g.pt(14.6, 16.4), sw, c);
 }
 
 /// Google Material `blur_on` style tapered dot grid, or mosaic grid when `pixelate` is true.

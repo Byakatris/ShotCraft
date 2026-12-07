@@ -616,8 +616,8 @@ fn render_tool_and_action_buttons(
     {
         if shared.live_draw {
             *outcome = Some(OverlayOutcome::LiveCopy);
-        } else if shared.export_and_copy() {
-            *outcome = Some(OverlayOutcome::Close);
+        } else if shared.prepare_export_selection().is_some() {
+            *outcome = Some(OverlayOutcome::CopyAndClose);
         }
     }
     if m3_action_button(ui, btn_sz, false, &tip_save, &shared.theme, icons::draw_save_icon)
@@ -625,8 +625,8 @@ fn render_tool_and_action_buttons(
     {
         if shared.live_draw {
             *outcome = Some(OverlayOutcome::LiveSave);
-        } else if shared.export_and_save() {
-            *outcome = Some(OverlayOutcome::Close);
+        } else if shared.prepare_export_selection().is_some() {
+            *outcome = Some(OverlayOutcome::SaveAndClose);
         }
     }
     if m3_action_button(

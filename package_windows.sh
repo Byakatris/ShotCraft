@@ -110,6 +110,7 @@ InstallDir "\$LOCALAPPDATA\\\${APP_NAME}"
 InstallDirRegKey HKCU "\${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
+SetCompressorDictSize 16
 
 VIProductVersion "\${APP_VER_NUM}.0"
 VIAddVersionKey "ProductName" "\${APP_NAME}"

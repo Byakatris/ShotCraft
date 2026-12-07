@@ -2,7 +2,9 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::GlobalHotKeyManager;
 #[cfg(not(target_os = "windows"))]
 use muda::{Menu, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+#[cfg(not(target_os = "linux"))]
+use tray_icon::TrayIconBuilder;
+use tray_icon::{Icon, TrayIcon};
 
 use crate::diagnostics;
 use crate::settings::{AppSettings, Strings};
@@ -16,8 +18,14 @@ pub const ID_SETTINGS: &str = "settings";
 pub const ID_CHECK_UPDATES: &str = "check_updates";
 pub const ID_QUIT: &str = "quit";
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    static LINUX_TRAY: std::cell::RefCell<Option<TrayIcon>> = const { std::cell::RefCell::new(None) };
+}
+
 pub struct TrayState {
     #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[cfg(not(target_os = "linux"))]
     pub tray: TrayIcon,
     pub hotkey_manager: Option<GlobalHotKeyManager>,
     pub registered_hotkeys: Vec<HotKey>,
@@ -28,13 +36,39 @@ pub struct TrayState {
     pub hk_failed: [bool; 4],
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for TrayState {
+    fn drop(&mut self) {
+        gtk::glib::MainContext::default().invoke(|| {
+            LINUX_TRAY.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            gtk::main_quit();
+        });
+    }
+}
+
 impl TrayState {
     pub fn update_menu(
         &mut self,
         settings: &AppSettings,
         available_version: Option<&str>,
     ) -> Result<(), String> {
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            let settings_clone = settings.clone();
+            let ver_clone = available_version.map(str::to_owned);
+            gtk::glib::MainContext::default().invoke(move || {
+                LINUX_TRAY.with(|cell| {
+                    if let Some(tray) = cell.borrow().as_ref()
+                        && let Ok(menu) = build_menu(&settings_clone, ver_clone.as_deref())
+                    {
+                        tray.set_menu(Some(Box::new(menu)));
+                    }
+                });
+            });
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
         {
             let menu = build_menu(settings, available_version)?;
             self.tray.set_menu(Some(Box::new(menu)));
@@ -107,29 +141,73 @@ pub fn build_tray(
     available_version: Option<&str>,
 ) -> Result<TrayState, String> {
     let icon = make_shotcraft_icon()?;
-    #[allow(unused_mut)]
-    let mut tray_builder = TrayIconBuilder::new()
-        .with_tooltip("ShotCraft")
-        .with_icon(icon);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     {
-        let menu = build_menu(settings, available_version)?;
-        tray_builder = tray_builder
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(true);
+        let settings_clone = settings.clone();
+        let ver_clone = available_version.map(str::to_owned);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        std::thread::Builder::new()
+            .name("shotcraft-gtk".to_string())
+            .spawn(move || {
+                if let Err(e) = gtk::init() {
+                    let _ = tx.send(Err(format!("GTK initialization failed: {e}")));
+                    return;
+                }
+                let res = (|| -> Result<TrayIcon, String> {
+                    let menu = build_menu(&settings_clone, ver_clone.as_deref())?;
+                    tray_icon::TrayIconBuilder::new()
+                        .with_tooltip("ShotCraft")
+                        .with_icon(icon)
+                        .with_menu(Box::new(menu))
+                        .with_menu_on_left_click(true)
+                        .build()
+                        .map_err(|e| format!("Failed to create tray icon: {e}"))
+                })();
+                match res {
+                    Ok(tray) => {
+                        LINUX_TRAY.with(|cell| {
+                            *cell.borrow_mut() = Some(tray);
+                        });
+                        let _ = tx.send(Ok(()));
+                        gtk::main();
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn GTK thread: {e}"))?;
+
+        rx.recv()
+            .map_err(|_| "GTK tray thread exited unexpectedly".to_string())??;
     }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = available_version;
-        tray_builder = tray_builder.with_menu_on_left_click(false);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        tray_builder = tray_builder.with_icon_as_template(true);
-    }
-    let tray = tray_builder
-        .build()
-        .map_err(|e| format!("Failed to create tray icon: {e}"))?;
+
+    #[cfg(not(target_os = "linux"))]
+    let tray = {
+        #[allow(unused_mut)]
+        let mut tray_builder = TrayIconBuilder::new()
+            .with_tooltip("ShotCraft")
+            .with_icon(icon);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let menu = build_menu(settings, available_version)?;
+            tray_builder = tray_builder
+                .with_menu(Box::new(menu))
+                .with_menu_on_left_click(true);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = available_version;
+            tray_builder = tray_builder.with_menu_on_left_click(false);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            tray_builder = tray_builder.with_icon_as_template(true);
+        }
+        tray_builder
+            .build()
+            .map_err(|e| format!("Failed to create tray icon: {e}"))?
+    };
 
     let mut registered_hotkeys = Vec::new();
     let mut ids = [None; 4];
@@ -160,6 +238,7 @@ pub fn build_tray(
     };
 
     Ok(TrayState {
+        #[cfg(not(target_os = "linux"))]
         tray,
         hotkey_manager,
         registered_hotkeys,

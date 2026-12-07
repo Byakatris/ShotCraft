@@ -77,6 +77,9 @@ fn emit_aa_segment(
     core_cov: f32,
     round_start: bool,
     round_end: bool,
+    arc_segs: usize,
+    inner_ring: &mut Vec<Pos2>,
+    outer_ring: &mut Vec<Pos2>,
     verts: &mut Vec<[f32; 3]>,
     indices: &mut Vec<u32>,
     bbox: &mut Rect,
@@ -91,13 +94,12 @@ fn emit_aa_segment(
     let u = d / len;
     let n = Vec2::new(-u.y, u.x);
     let base_angle = n.y.atan2(n.x);
-    let arc_segs = ((r_out * 0.65).ceil() as usize).clamp(8, 24);
     let half_f = 0.5 * feather;
     let start_in_inset = if round_start { 0.0 } else { half_f.min(len * 0.4) };
     let end_in_inset = if round_end { 0.0 } else { half_f.min(len * 0.4) };
 
-    let mut inner_ring: Vec<Pos2> = Vec::with_capacity(arc_segs * 2 + 4);
-    let mut outer_ring: Vec<Pos2> = Vec::with_capacity(arc_segs * 2 + 4);
+    inner_ring.clear();
+    outer_ring.clear();
 
     if round_end {
         for i in 0..=arc_segs {
@@ -137,17 +139,17 @@ fn emit_aa_segment(
     verts.push([mid.x, mid.y, core_cov]);
     bbox.extend_with(mid);
 
-    for &po in &outer_ring {
+    for &po in outer_ring.iter() {
         bbox.extend_with(po);
     }
 
     if r_in > 1e-3 {
         let in_start = verts.len() as u32;
-        for pi in inner_ring {
+        for &pi in inner_ring.iter() {
             verts.push([pi.x, pi.y, core_cov]);
         }
         let out_start = verts.len() as u32;
-        for po in outer_ring {
+        for &po in outer_ring.iter() {
             verts.push([po.x, po.y, 0.0]);
         }
         for i in 0..k {
@@ -160,7 +162,7 @@ fn emit_aa_segment(
         }
     } else {
         let out_start = verts.len() as u32;
-        for po in outer_ring {
+        for &po in outer_ring.iter() {
             verts.push([po.x, po.y, 0.0]);
         }
         for i in 0..k {
@@ -190,6 +192,10 @@ pub(crate) fn tessellate_polylines_aa(
     let mut verts = Vec::new();
     let mut indices = Vec::new();
     let mut bbox = Rect::NOTHING;
+    let mut inner_ring = Vec::with_capacity(48);
+    let mut outer_ring = Vec::with_capacity(48);
+    let cap_arc_segs = ((r_out * 0.65).ceil() as usize).clamp(8, 20);
+    let join_arc_segs = ((r_out * 0.35).ceil() as usize).clamp(4, 10);
 
     for pts in polylines {
         if pts.is_empty() {
@@ -211,6 +217,11 @@ pub(crate) fn tessellate_polylines_aa(
         for (seg_idx, seg) in clean.windows(2).enumerate() {
             let round_start = round_caps || seg_idx > 0;
             let round_end = round_caps || seg_idx < last_seg;
+            let arc_segs = if seg_idx == 0 || seg_idx == last_seg {
+                cap_arc_segs
+            } else {
+                join_arc_segs
+            };
             emit_aa_segment(
                 seg[0],
                 seg[1],
@@ -220,6 +231,9 @@ pub(crate) fn tessellate_polylines_aa(
                 core_cov,
                 round_start,
                 round_end,
+                arc_segs,
+                &mut inner_ring,
+                &mut outer_ring,
                 &mut verts,
                 &mut indices,
                 &mut bbox,
@@ -294,12 +308,16 @@ pub fn paint_annotations(
     };
     let map_rect = |r: Rect| -> Rect { Rect::from_min_max(map_pt(r.min), map_pt(r.max)) };
 
+    let clip_rect = painter.clip_rect();
     for (idx, ann) in annotations.iter().enumerate() {
         let skip_baked = defer_blur_idx == Some(idx);
         let mut cached_text_layout = None;
         match ann {
             Annotation::Blur { rect, pixelate, .. } => {
                 let local_rect = map_rect(*rect);
+                if !local_rect.expand(8.0).intersects(clip_rect) && selected_idx != Some(idx) {
+                    continue;
+                }
                 if !skip_baked
                     && let Some(&patch_tex) = blur_patches.get(&idx)
                 {
@@ -331,8 +349,12 @@ pub fn paint_annotations(
                 thickness,
                 dashed,
             } => {
-                let marker_col = crate::material::with_alpha(*color, MARKER_ALPHA);
                 let width = *thickness * MARKER_WIDTH_MULT * view_scale;
+                let local_bounds = map_rect(ann.bounding_rect()).expand(width + 4.0);
+                if !local_bounds.intersects(clip_rect) && selected_idx != Some(idx) {
+                    continue;
+                }
+                let marker_col = crate::material::with_alpha(*color, MARKER_ALPHA);
                 let smoothed = smooth_chaikin(points);
                 let polylines = if *dashed {
                     let (dash_len, gap_len) = dash_params(*thickness * MARKER_WIDTH_MULT, true);
@@ -400,6 +422,10 @@ pub fn paint_annotations(
                 dashed,
             } => {
                 let lw = *thickness * view_scale;
+                let local_bounds = map_rect(ann.bounding_rect()).expand(lw + 4.0);
+                if !local_bounds.intersects(clip_rect) && selected_idx != Some(idx) {
+                    continue;
+                }
                 let smoothed = smooth_chaikin(points);
                 let polylines = if *dashed {
                     let (dash_len, gap_len) = dash_params(*thickness, false);
@@ -579,26 +605,63 @@ pub fn paint_annotations(
         }
 
         if selected_idx == Some(idx) {
-            let b = map_rect(ann.bounding_rect()).expand(4.0);
-            painter.rect_stroke(
-                b,
-                6.0,
-                Stroke::new(1.4_f32, accent),
-                egui::StrokeKind::Outside,
-            );
-            if let Some(layout) = cached_text_layout.as_ref() {
-                let guide = map_rect(layout.box_rect.expand(4.0));
+            if let Some(layout) = cached_text_layout.as_ref()
+                && let Annotation::Text {
+                    size, arrow_to, ..
+                } = ann
+            {
+                let mut global_b = layout
+                    .box_rect
+                    .union(text_blur_rect(layout.content_rect, *size));
+                if let Some(target) = arrow_to {
+                    global_b.extend_with(super::text_drag_handle(layout.content_rect));
+                    global_b.extend_with(*target);
+                }
+                let b = map_rect(global_b.expand(6.0)).expand(4.0);
+                painter.rect_stroke(
+                    b,
+                    6.0,
+                    Stroke::new(1.4_f32, accent),
+                    egui::StrokeKind::Outside,
+                );
+                let guide_global = layout.box_rect.expand(4.0);
+                let guide = map_rect(guide_global);
                 painter.rect_stroke(
                     guide,
                     6.0,
                     Stroke::new(1.2_f32, crate::material::with_alpha(accent, 160)),
                     egui::StrokeKind::Outside,
                 );
-            }
-            for cp in ann.control_points() {
-                let lcp = map_pt(cp);
-                painter.circle_filled(lcp, 6.0, accent);
-                painter.circle_stroke(lcp, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
+                let cps = [
+                    guide_global.left_top(),
+                    guide_global.right_top(),
+                    guide_global.right_bottom(),
+                    guide_global.left_bottom(),
+                    super::text_drag_handle(layout.content_rect),
+                ];
+                for cp in cps {
+                    let lcp = map_pt(cp);
+                    painter.circle_filled(lcp, 6.0, accent);
+                    painter.circle_stroke(lcp, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
+                }
+                if let Some(target) = arrow_to {
+                    let lcp = map_pt(*target);
+                    painter.circle_filled(lcp, 6.0, accent);
+                    painter.circle_stroke(lcp, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
+                }
+            } else {
+                let b = map_rect(ann.bounding_rect()).expand(4.0);
+                painter.rect_stroke(
+                    b,
+                    6.0,
+                    Stroke::new(1.4_f32, accent),
+                    egui::StrokeKind::Outside,
+                );
+                for cp in ann.control_points() {
+                    let lcp = map_pt(cp);
+                    painter.circle_filled(lcp, 6.0, accent);
+                    painter.circle_stroke(lcp, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
+                }
             }
         }
     }

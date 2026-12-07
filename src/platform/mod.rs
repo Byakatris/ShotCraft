@@ -171,6 +171,17 @@ pub fn configure_transparent_gl_context() {
 }
 
 pub fn pick_folder_dialog() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if gtk::is_initialized() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<PathBuf>>(1);
+        gtk::glib::MainContext::default().invoke(move || {
+            let res = rfd::FileDialog::new()
+                .set_title("Select ShotCraft Save Folder")
+                .pick_folder();
+            let _ = tx.send(res);
+        });
+        return rx.recv().ok().flatten();
+    }
     rfd::FileDialog::new()
         .set_title("Select ShotCraft Save Folder")
         .pick_folder()
@@ -215,9 +226,132 @@ pub fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), String> {
     imp::copy_image_windows_multi_format(img)
 }
 
+/// Lightweight local calendar date-time + Unix timestamp without `chrono`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalDateTime {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub unix_timestamp: i64,
+}
+
+impl LocalDateTime {
+    pub fn now() -> Self {
+        let unix_timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+
+        #[cfg(unix)]
+        {
+            #[repr(C)]
+            struct Tm {
+                tm_sec: i32,
+                tm_min: i32,
+                tm_hour: i32,
+                tm_mday: i32,
+                tm_mon: i32,
+                tm_year: i32,
+                tm_wday: i32,
+                tm_yday: i32,
+                tm_isdst: i32,
+                _pad: [isize; 8],
+            }
+            // SAFETY: Standard POSIX `localtime_r` C FFI taking a valid `time_t` pointer and zero-initialized padded `Tm`.
+            unsafe extern "C" {
+                fn localtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
+            }
+            let t = unix_timestamp as isize;
+            // SAFETY: `tm` is zeroed with extra trailing padding for BSD/GNU `tm_gmtoff`/`tm_zone` fields.
+            let mut tm: Tm = unsafe { std::mem::zeroed() };
+            // SAFETY: `t` and `tm` are valid stack allocations for the synchronous `localtime_r` call.
+            let res = unsafe { localtime_r(&t, &mut tm) };
+            if !res.is_null() {
+                return Self {
+                    year: tm.tm_year + 1900,
+                    month: (tm.tm_mon + 1).clamp(1, 12) as u8,
+                    day: tm.tm_mday.clamp(1, 31) as u8,
+                    hour: tm.tm_hour.clamp(0, 23) as u8,
+                    minute: tm.tm_min.clamp(0, 59) as u8,
+                    second: tm.tm_sec.clamp(0, 60) as u8,
+                    unix_timestamp,
+                };
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            #[repr(C)]
+            struct SystemTimeWin {
+                year: u16,
+                month: u16,
+                dow: u16,
+                day: u16,
+                hour: u16,
+                minute: u16,
+                second: u16,
+                ms: u16,
+            }
+            #[link(name = "kernel32")]
+            // SAFETY: Standard Win32 `GetLocalTime` taking a mutable `SYSTEMTIME` out-pointer.
+            unsafe extern "system" {
+                fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+            }
+            let mut st = SystemTimeWin {
+                year: 0,
+                month: 0,
+                dow: 0,
+                day: 0,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                ms: 0,
+            };
+            // SAFETY: `st` is a valid stack `SYSTEMTIME` struct.
+            unsafe {
+                GetLocalTime(&mut st);
+            }
+            return Self {
+                year: i32::from(st.year),
+                month: st.month.clamp(1, 12) as u8,
+                day: st.day.clamp(1, 31) as u8,
+                hour: st.hour.clamp(0, 23) as u8,
+                minute: st.minute.clamp(0, 59) as u8,
+                second: st.second.clamp(0, 60) as u8,
+                unix_timestamp,
+            };
+        }
+
+        #[allow(unreachable_code)]
+        Self {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            unix_timestamp,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_datetime_now_returns_valid_calendar_and_unix_timestamp() {
+        let now = LocalDateTime::now();
+        assert!(now.year >= 2024);
+        assert!((1..=12).contains(&now.month));
+        assert!((1..=31).contains(&now.day));
+        assert!(now.hour <= 23);
+        assert!(now.minute <= 59);
+        assert!(now.second <= 60);
+        assert!(now.unix_timestamp > 1_700_000_000);
+    }
 
     #[test]
     fn single_instance_guard_blocks_duplicate_and_releases_on_drop() {

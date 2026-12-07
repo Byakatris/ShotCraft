@@ -39,15 +39,24 @@ pub(super) fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
 }
 
 pub(super) fn cursor_position() -> Option<(i32, i32)> {
-    if super::is_wayland_session() {
+    if super::is_wayland_session() || !gtk::is_initialized() {
         return None;
     }
-    use gtk::gdk::prelude::{DeviceExt, SeatExt};
-    let display = gtk::gdk::Display::default()?;
-    let seat = display.default_seat()?;
-    let pointer = seat.pointer()?;
-    let (_, x, y) = pointer.position();
-    Some((x, y))
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<(i32, i32)>>(1);
+    gtk::glib::MainContext::default().invoke(move || {
+        use gtk::gdk::prelude::{DeviceExt, SeatExt};
+        let pos = (|| {
+            let display = gtk::gdk::Display::default()?;
+            let seat = display.default_seat()?;
+            let pointer = seat.pointer()?;
+            let (_, x, y) = pointer.position();
+            Some((x, y))
+        })();
+        let _ = tx.send(pos);
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(250))
+        .ok()
+        .flatten()
 }
 
 pub(super) fn is_shift_key_down() -> bool {

@@ -26,12 +26,14 @@ pub(crate) const MARKER_WIDTH_MULT: f32 = 3.8;
 pub(crate) const TEXT_BG_RADIUS: f32 = 8.0;
 pub(crate) const ARROW_HEAD_HALF_WIDTH_RATIO: f32 = 0.62;
 
+#[derive(Clone)]
 pub struct PositionedLine {
     pub text: String,
     pub origin: Pos2,
     pub width: f32,
 }
 
+#[derive(Clone)]
 pub struct TextLayout {
     pub box_rect: Rect,
     pub content_rect: Rect,
@@ -661,16 +663,69 @@ pub(super) fn smooth_chaikin(pts: &[Pos2]) -> Vec<Pos2> {
     cur
 }
 
+/// Iterative Ramer-Douglas-Peucker polyline simplification preserving endpoints.
+pub(crate) fn simplify_rdp(pts: &[Pos2], epsilon: f32) -> Vec<Pos2> {
+    if pts.len() <= 2 || epsilon <= 0.0 {
+        return pts.to_vec();
+    }
+    let eps2 = epsilon * epsilon;
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    keep[pts.len() - 1] = true;
+
+    let mut stack = Vec::with_capacity(32);
+    stack.push((0usize, pts.len() - 1));
+
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let a = pts[start];
+        let b = pts[end];
+        let ab = b - a;
+        let len2 = ab.length_sq();
+        let mut max_d2 = -1.0_f32;
+        let mut max_idx = start;
+
+        for (i, &p) in pts.iter().enumerate().take(end).skip(start + 1) {
+            let d2 = if len2 < 1e-6 {
+                a.distance_sq(p)
+            } else {
+                let ap = p - a;
+                let t = (ap.x * ab.x + ap.y * ab.y) / len2;
+                let proj = a + ab * t.clamp(0.0, 1.0);
+                proj.distance_sq(p)
+            };
+            if d2 > max_d2 {
+                max_d2 = d2;
+                max_idx = i;
+            }
+        }
+
+        if max_d2 > eps2 {
+            keep[max_idx] = true;
+            stack.push((start, max_idx));
+            stack.push((max_idx, end));
+        }
+    }
+
+    let mut out = Vec::with_capacity(pts.len());
+    for (i, &k) in keep.iter().enumerate() {
+        if k {
+            out.push(pts[i]);
+        }
+    }
+    out
+}
+
 pub(super) fn font_for(tf: TextFont) -> Option<&'static FontArc> {
     static CACHE: [OnceLock<Option<FontArc>>; TextFont::COUNT] =
         [const { OnceLock::new() }; TextFont::COUNT];
     let slot = CACHE.get(tf as usize)?;
-    slot.get_or_init(|| match tf {
-        TextFont::Roboto => FontArc::try_from_slice(ROBOTO_FONT_BYTES).ok(),
-        _ => tf
-            .resolve_font_bytes()
-            .and_then(|b| FontArc::try_from_vec(b).ok())
-            .or_else(|| FontArc::try_from_slice(ROBOTO_FONT_BYTES).ok()),
+    slot.get_or_init(|| {
+        tf.cached_font_bytes()
+            .and_then(|b| FontArc::try_from_slice(b).ok())
+            .or_else(|| FontArc::try_from_slice(ROBOTO_FONT_BYTES).ok())
     })
     .as_ref()
 }
@@ -753,21 +808,97 @@ pub fn text_blur_rect(content_rect: Rect, font_size: f32) -> Rect {
     content_rect.expand2(Vec2::new(pad_x, pad_y))
 }
 
+enum FontMeasurer<'a> {
+    Scaled {
+        font: &'a FontArc,
+        scaled: ab_glyph::PxScaleFont<&'a FontArc>,
+    },
+    Fallback {
+        char_w: f32,
+    },
+}
+
+impl<'a> FontMeasurer<'a> {
+    fn new(size: f32, tf: TextFont) -> Self {
+        if let Some(font) = font_for(tf) {
+            let scaled = font.as_scaled(egui_px_scale(font, size));
+            Self::Scaled { font, scaled }
+        } else {
+            Self::Fallback {
+                char_w: size * 0.72,
+            }
+        }
+    }
+
+    fn measure_str(&self, s: &str) -> f32 {
+        match self {
+            Self::Scaled { font, scaled } => {
+                let mut w = 0.0_f32;
+                let mut prev = None;
+                for ch in s.chars() {
+                    let gid = font.glyph_id(ch);
+                    if let Some(p) = prev {
+                        w += scaled.kern(p, gid);
+                    }
+                    w += scaled.h_advance(gid);
+                    prev = Some(gid);
+                }
+                w
+            }
+            Self::Fallback { char_w } => s.chars().count() as f32 * *char_w,
+        }
+    }
+
+    fn push_char_width(
+        &self,
+        cur_w: &mut f32,
+        prev_gid: &mut Option<ab_glyph::GlyphId>,
+        ch: char,
+    ) -> f32 {
+        match self {
+            Self::Scaled { font, scaled } => {
+                let gid = font.glyph_id(ch);
+                let kern = prev_gid.map_or(0.0, |p| scaled.kern(p, gid));
+                let adv = scaled.h_advance(gid);
+                *prev_gid = Some(gid);
+                let next_w = *cur_w + kern + adv;
+                *cur_w = next_w;
+                next_w
+            }
+            Self::Fallback { char_w } => {
+                *cur_w += *char_w;
+                *cur_w
+            }
+        }
+    }
+}
+
 fn push_wrapped_chunk(
     s: &str,
-    size: f32,
-    tf: TextFont,
+    measurer: &FontMeasurer<'_>,
     limit: f32,
     out_lines: &mut Vec<String>,
 ) -> String {
     let mut chunk = String::new();
+    let mut cur_w = 0.0_f32;
+    let mut prev_gid = None;
     for ch in s.chars() {
         let prev_len = chunk.len();
-        chunk.push(ch);
-        if prev_len > 0 && measure_line_width(&chunk, size, tf) > limit {
-            chunk.truncate(prev_len);
+        let prev_w = cur_w;
+        let prev_id = prev_gid;
+        let next_w = measurer.push_char_width(&mut cur_w, &mut prev_gid, ch);
+        if prev_len > 0 && next_w > limit {
             out_lines.push(std::mem::take(&mut chunk));
             chunk.push(ch);
+            cur_w = 0.0;
+            prev_gid = None;
+            measurer.push_char_width(&mut cur_w, &mut prev_gid, ch);
+        } else {
+            chunk.push(ch);
+            if prev_len == 0 && next_w > limit {
+                // Single char already exceeds limit; keep it as its own char until next char arrives.
+                let _ = (prev_w, prev_id);
+            }
         }
     }
     chunk
@@ -780,6 +911,7 @@ pub fn wrap_text_lines(
     wrap_width: Option<f32>,
 ) -> (Vec<String>, Vec2) {
     let line_height = text_line_height(size, tf);
+    let measurer = FontMeasurer::new(size, tf);
 
     let mut out_lines: Vec<String> = Vec::new();
     let max_w = wrap_width.map(|w| w.max(24.0));
@@ -794,22 +926,73 @@ pub fn wrap_text_lines(
             continue;
         }
         let mut cur = String::new();
+        let mut cur_w = 0.0_f32;
+        let mut cur_last_gid: Option<ab_glyph::GlyphId> = None;
         for word in raw_line.split_inclusive(' ') {
+            let trimmed_word = word.trim_end();
+            let word_trimmed_w = measurer.measure_str(trimmed_word);
             let prev_len = cur.len();
-            cur.push_str(word);
-            if prev_len == 0 || measure_line_width(cur.trim_end(), size, tf) <= limit {
-                if prev_len == 0 && measure_line_width(word.trim_end(), size, tf) > limit {
-                    cur.clear();
-                    cur = push_wrapped_chunk(word, size, tf, limit, &mut out_lines);
-                }
-            } else {
-                cur.truncate(prev_len);
-                out_lines.push(cur.trim_end().to_string());
-                cur.clear();
-                if measure_line_width(word.trim_end(), size, tf) > limit {
-                    cur = push_wrapped_chunk(word, size, tf, limit, &mut out_lines);
+            if prev_len == 0 {
+                if word_trimmed_w > limit {
+                    cur = push_wrapped_chunk(word, &measurer, limit, &mut out_lines);
+                    cur_w = measurer.measure_str(&cur);
+                    cur_last_gid = match &measurer {
+                        FontMeasurer::Scaled { font, .. } => {
+                            cur.chars().last().map(|c| font.glyph_id(c))
+                        }
+                        FontMeasurer::Fallback { .. } => None,
+                    };
                 } else {
                     cur.push_str(word);
+                    cur_w = measurer.measure_str(&cur);
+                    cur_last_gid = match &measurer {
+                        FontMeasurer::Scaled { font, .. } => {
+                            cur.chars().last().map(|c| font.glyph_id(c))
+                        }
+                        FontMeasurer::Fallback { .. } => None,
+                    };
+                }
+            } else {
+                let join_kern = match (&measurer, cur_last_gid, trimmed_word.chars().next()) {
+                    (FontMeasurer::Scaled { font, scaled }, Some(prev_g), Some(first_ch)) => {
+                        scaled.kern(prev_g, font.glyph_id(first_ch))
+                    }
+                    _ => 0.0,
+                };
+                if cur_w + join_kern + word_trimmed_w <= limit {
+                    cur.push_str(word);
+                    if word.len() == trimmed_word.len() {
+                        cur_w += join_kern + word_trimmed_w;
+                        cur_last_gid = match &measurer {
+                            FontMeasurer::Scaled { font, .. } => {
+                                cur.chars().last().map(|c| font.glyph_id(c))
+                            }
+                            FontMeasurer::Fallback { .. } => None,
+                        };
+                    } else {
+                        cur_w = measurer.measure_str(&cur);
+                        cur_last_gid = match &measurer {
+                            FontMeasurer::Scaled { font, .. } => {
+                                cur.chars().last().map(|c| font.glyph_id(c))
+                            }
+                            FontMeasurer::Fallback { .. } => None,
+                        };
+                    }
+                } else {
+                    out_lines.push(cur.trim_end().to_string());
+                    cur.clear();
+                    if word_trimmed_w > limit {
+                        cur = push_wrapped_chunk(word, &measurer, limit, &mut out_lines);
+                    } else {
+                        cur.push_str(word);
+                    }
+                    cur_w = measurer.measure_str(&cur);
+                    cur_last_gid = match &measurer {
+                        FontMeasurer::Scaled { font, .. } => {
+                            cur.chars().last().map(|c| font.glyph_id(c))
+                        }
+                        FontMeasurer::Fallback { .. } => None,
+                    };
                 }
             }
         }
@@ -824,7 +1007,7 @@ pub fn wrap_text_lines(
 
     let content_max_w = out_lines
         .iter()
-        .map(|l| measure_line_width(l, size, tf))
+        .map(|l| measurer.measure_str(l))
         .fold(0.0_f32, f32::max);
     let box_w = match max_w {
         Some(w) => w.max(24.0),
@@ -834,8 +1017,75 @@ pub fn wrap_text_lines(
     (out_lines, Vec2::new(box_w, box_h))
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextLayoutCacheKey {
+    text: String,
+    size_bits: u32,
+    placement: u8,
+    font: u8,
+    box_w_bits: Option<u32>,
+    box_h_bits: Option<u32>,
+}
+
 /// Compute box rect, tight glyph-pixel content rect, exact per-line origins, wrapped lines, and content size in a single pass.
 pub fn text_box_and_content_rects(
+    pos: Pos2,
+    text: &str,
+    size: f32,
+    placement: TextPlacement,
+    tf: TextFont,
+    box_size: Option<Vec2>,
+) -> TextLayout {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LAYOUT_CACHE: RefCell<Vec<(TextLayoutCacheKey, TextLayout)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let key = TextLayoutCacheKey {
+        text: text.to_string(),
+        size_bits: size.to_bits(),
+        placement: placement as u8,
+        font: tf as u8,
+        box_w_bits: box_size.map(|v| v.x.to_bits()),
+        box_h_bits: box_size.map(|v| v.y.to_bits()),
+    };
+
+    if let Some(mut cached) = LAYOUT_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(k, _)| k == &key)
+            .map(|(_, v)| v.clone())
+    }) {
+        let delta = pos.to_vec2();
+        cached.box_rect = cached.box_rect.translate(delta);
+        cached.content_rect = cached.content_rect.translate(delta);
+        for pl in &mut cached.lines {
+            pl.origin += delta;
+        }
+        return cached;
+    }
+
+    let layout_zero = text_box_and_content_rects_uncached(Pos2::ZERO, text, size, placement, tf, box_size);
+    LAYOUT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= 32 {
+            cache.remove(0);
+        }
+        cache.push((key, layout_zero.clone()));
+    });
+
+    let delta = pos.to_vec2();
+    let mut out = layout_zero;
+    out.box_rect = out.box_rect.translate(delta);
+    out.content_rect = out.content_rect.translate(delta);
+    for pl in &mut out.lines {
+        pl.origin += delta;
+    }
+    out
+}
+
+fn text_box_and_content_rects_uncached(
     pos: Pos2,
     text: &str,
     size: f32,

@@ -1,4 +1,4 @@
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_compact::{PublicKey, Signature};
 
 /// Optional compile-time pinned Ed25519 public key (64 hex chars / 32 bytes) for verifying `SHA256SUMS.txt.sig`.
 pub const RELEASE_SIGNING_PUBKEY_HEX: Option<&str> = option_env!("SHOTCRAFT_RELEASE_PUBKEY");
@@ -31,7 +31,7 @@ pub fn verify_ed25519_signature(
     let pk_array: [u8; 32] = pk_bytes
         .try_into()
         .map_err(|_| "Release signing public key must be 32 bytes (64 hex chars)".to_string())?;
-    let verifying_key = VerifyingKey::from_bytes(&pk_array)
+    let verifying_key = PublicKey::from_slice(&pk_array)
         .map_err(|e| format!("Malformed Ed25519 public key: {e}"))?;
 
     let sig_bytes =
@@ -39,7 +39,8 @@ pub fn verify_ed25519_signature(
     let sig_array: [u8; 64] = sig_bytes
         .try_into()
         .map_err(|_| "Release signature must be 64 bytes (128 hex chars)".to_string())?;
-    let signature = Signature::from_bytes(&sig_array);
+    let signature = Signature::from_slice(&sig_array)
+        .map_err(|e| format!("Malformed Ed25519 signature: {e}"))?;
 
     verifying_key
         .verify(message, &signature)
@@ -66,7 +67,7 @@ pub fn verify_checksums_if_configured(
 mod tests {
     use std::fmt::Write as _;
 
-    use ed25519_dalek::{Signer, SigningKey};
+    use ed25519_compact::{KeyPair, Seed, SecretKey};
 
     use super::*;
 
@@ -78,18 +79,18 @@ mod tests {
         s
     }
 
-    fn deterministic_keypair(seed_byte: u8) -> (SigningKey, String) {
-        let signing = SigningKey::from_bytes(&[seed_byte; 32]);
-        let pk_hex = to_hex(signing.verifying_key().as_bytes());
-        (signing, pk_hex)
+    fn deterministic_keypair(seed_byte: u8) -> (SecretKey, String) {
+        let kp = KeyPair::from_seed(Seed::new([seed_byte; 32]));
+        let pk_hex = to_hex(kp.pk.as_ref());
+        (kp.sk, pk_hex)
     }
 
     #[test]
     fn ed25519_signature_roundtrip_and_tamper_rejection() {
-        let (signing, pk_hex) = deterministic_keypair(0x42);
+        let (sk, pk_hex) = deterministic_keypair(0x42);
         let sums = b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ShotCraft-v0.6.2.dmg\n";
-        let sig = signing.sign(sums);
-        let sig_hex = format!("  {}\n", to_hex(&sig.to_bytes()));
+        let sig = sk.sign(sums, None);
+        let sig_hex = format!("  {}\n", to_hex(sig.as_ref()));
 
         assert!(verify_ed25519_signature(sums, &sig_hex, &pk_hex).is_ok());
 
@@ -105,9 +106,9 @@ mod tests {
 
     #[test]
     fn verify_checksums_fails_closed_when_pubkey_configured() {
-        let (signing, pk_hex) = deterministic_keypair(0x7A);
+        let (sk, pk_hex) = deterministic_keypair(0x7A);
         let sums = b"abc  ShotCraft-v0.6.2.dmg\n";
-        let sig_hex = to_hex(&signing.sign(sums).to_bytes());
+        let sig_hex = to_hex(sk.sign(sums, None).as_ref());
 
         assert!(verify_checksums_if_configured(sums, None, None).is_ok());
         assert!(verify_checksums_if_configured(sums, None, Some("")).is_ok());

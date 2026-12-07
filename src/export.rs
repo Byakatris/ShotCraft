@@ -4,24 +4,18 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 #[cfg(not(target_os = "windows"))]
 use std::time::Duration;
 
 #[cfg(not(target_os = "windows"))]
 use arboard::{Clipboard, ImageData};
-use chrono::{DateTime, Local};
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::codecs::webp::WebPEncoder;
-use image::{ImageEncoder, RgbaImage};
-use serde::{Deserialize, Serialize};
-
 use crate::diagnostics;
 #[cfg(target_os = "windows")]
 use crate::platform;
+use crate::platform::LocalDateTime;
 
 static PENDING_SAVES: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 static PENDING_PATHS: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
@@ -54,17 +48,26 @@ impl ExportFormat {
     }
 }
 
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::codecs::webp::WebPEncoder;
+use image::{ImageEncoder, RgbaImage};
+use serde::{Deserialize, Serialize};
+
 /// Render a user filename template (`{date}`, `{time}`, `{timestamp}`) and sanitize illegal path chars.
-pub fn format_filename_stem(template: &str, now: DateTime<Local>) -> String {
+pub fn format_filename_stem(template: &str, now: LocalDateTime) -> String {
     let raw = if template.trim().is_empty() {
         "ShotCraft_{date}_{time}"
     } else {
         template.trim()
     };
+    let date_str = format!("{:04}-{:02}-{:02}", now.year, now.month, now.day);
+    let time_str = format!("{:02}-{:02}-{:02}", now.hour, now.minute, now.second);
+    let ts_str = now.unix_timestamp.to_string();
     let expanded = raw
-        .replace("{date}", &now.format("%Y-%m-%d").to_string())
-        .replace("{time}", &now.format("%H-%M-%S").to_string())
-        .replace("{timestamp}", &now.timestamp().to_string());
+        .replace("{date}", &date_str)
+        .replace("{time}", &time_str)
+        .replace("{timestamp}", &ts_str);
 
     let mut clean: String = expanded
         .chars()
@@ -81,7 +84,7 @@ pub fn format_filename_stem(template: &str, now: DateTime<Local>) -> String {
     }
     let trimmed = clean.trim_matches(|c: char| c == ' ' || c == '.');
     if trimmed.is_empty() {
-        format!("ShotCraft_{}", now.format("%Y-%m-%d_%H-%M-%S"))
+        format!("ShotCraft_{date_str}_{time_str}")
     } else {
         trimmed.to_string()
     }
@@ -139,6 +142,15 @@ pub fn encode_png_fast(img: &RgbaImage, file: File) -> Result<(), String> {
     encode_image(img, ExportFormat::Png, 92, file)
 }
 
+/// Strip alpha channel from opaque `RGBA8` pixels into tightly-packed `RGB8` bytes.
+pub fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    rgb
+}
+
 /// Encode an RGBA image to an open file handle in PNG, JPEG, or WebP format.
 pub fn encode_image(
     img: &RgbaImage,
@@ -146,44 +158,31 @@ pub fn encode_image(
     jpeg_quality: u8,
     file: File,
 ) -> Result<(), String> {
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
     match format {
         ExportFormat::Png => {
-            let encoder =
-                PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, FilterType::Sub);
+            let rgb = rgba_to_rgb(img.as_raw());
+            let encoder = PngEncoder::new_with_quality(
+                &mut writer,
+                CompressionType::Fast,
+                FilterType::Adaptive,
+            );
             encoder
-                .write_image(
-                    img.as_raw(),
-                    img.width(),
-                    img.height(),
-                    image::ExtendedColorType::Rgba8,
-                )
+                .write_image(&rgb, img.width(), img.height(), image::ExtendedColorType::Rgb8)
                 .map_err(|e| format!("Failed to encode PNG: {e}"))?;
         }
         ExportFormat::Jpeg => {
-            let mut rgb = Vec::with_capacity((img.width() as usize) * (img.height() as usize) * 3);
-            for px in img.pixels() {
-                rgb.extend_from_slice(&px.0[..3]);
-            }
-            let encoder = JpegEncoder::new_with_quality(&mut writer, jpeg_quality.clamp(50, 100));
+            let mut encoder =
+                JpegEncoder::new_with_quality(&mut writer, jpeg_quality.clamp(50, 100));
             encoder
-                .write_image(
-                    &rgb,
-                    img.width(),
-                    img.height(),
-                    image::ExtendedColorType::Rgb8,
-                )
+                .encode_image(img)
                 .map_err(|e| format!("Failed to encode JPEG: {e}"))?;
         }
         ExportFormat::Webp => {
+            let rgb = rgba_to_rgb(img.as_raw());
             let encoder = WebPEncoder::new_lossless(&mut writer);
             encoder
-                .write_image(
-                    img.as_raw(),
-                    img.width(),
-                    img.height(),
-                    image::ExtendedColorType::Rgba8,
-                )
+                .write_image(&rgb, img.width(), img.height(), image::ExtendedColorType::Rgb8)
                 .map_err(|e| format!("Failed to encode WebP: {e}"))?;
         }
     }
@@ -193,37 +192,105 @@ pub fn encode_image(
         .map_err(|e| format!("Failed to flush output file: {e}"))
 }
 
+/// Pre-reserved atomic `.part` save slot so UI can validate paths synchronously and encode off-thread.
+pub struct StagedSave {
+    final_path: PathBuf,
+    part_path: PathBuf,
+    part_file: Option<File>,
+    format: ExportFormat,
+    jpeg_quality: u8,
+    committed: bool,
+}
+
+impl StagedSave {
+    pub fn final_path(&self) -> &Path {
+        &self.final_path
+    }
+
+    pub fn finish_with_image(mut self, img: &RgbaImage) -> Result<PathBuf, String> {
+        let Some(part_file) = self.part_file.take() else {
+            return Err("Missing staged temp file".to_string());
+        };
+        let res = encode_image(img, self.format, self.jpeg_quality, part_file).and_then(|()| {
+            fs::rename(&self.part_path, &self.final_path)
+                .map_err(|e| format!("Failed to finalize {}: {e}", self.final_path.display()))
+        });
+        if res.is_err() {
+            let _ = fs::remove_file(&self.part_path);
+        } else {
+            self.committed = true;
+        }
+        let final_path = self.final_path.clone();
+        release_pending_path(&final_path);
+        res.map(|()| final_path)
+    }
+}
+
+impl Drop for StagedSave {
+    fn drop(&mut self) {
+        drop(self.part_file.take());
+        if !self.committed && self.part_path.exists() {
+            let _ = fs::remove_file(&self.part_path);
+        }
+        release_pending_path(&self.final_path);
+    }
+}
+
+/// Reserve a unique output path and `.part` file synchronously before spawning background encoding.
+pub fn reserve_save_slot(
+    dir: &Path,
+    format: ExportFormat,
+    jpeg_quality: u8,
+    filename_template: &str,
+) -> Result<StagedSave, String> {
+    let stem = format_filename_stem(filename_template, LocalDateTime::now());
+    let (final_path, part_path, part_file) =
+        reserve_staged_screenshot_paths(dir, &stem, format.extension())?;
+    Ok(StagedSave {
+        final_path,
+        part_path,
+        part_file: Some(part_file),
+        format,
+        jpeg_quality,
+        committed: false,
+    })
+}
+
+/// Spawn a tracked background export/clipboard worker drained on shutdown and Windows self-update.
+pub fn spawn_background_export(f: impl FnOnce() + Send + 'static) {
+    let handle = std::thread::spawn(f);
+    if let Ok(mut pending) = PENDING_SAVES.lock() {
+        pending.retain(|h| !h.is_finished());
+        pending.push(handle);
+    }
+}
+
 /// Reserve a unique target path, encode into a `.part` file in a background thread, and atomically rename on completion.
 pub fn save_to_dir_async(
-    img: RgbaImage,
+    img: impl Into<Arc<RgbaImage>>,
     dir: &Path,
     format: ExportFormat,
     jpeg_quality: u8,
     filename_template: &str,
 ) -> Result<PathBuf, String> {
-    let stem = format_filename_stem(filename_template, Local::now());
-    let (final_path, part_path, part_file) =
-        reserve_staged_screenshot_paths(dir, &stem, format.extension())?;
-    let final_for_thread = final_path.clone();
-
-    let handle = std::thread::spawn(move || {
-        let res = encode_image(&img, format, jpeg_quality, part_file).and_then(|()| {
-            fs::rename(&part_path, &final_for_thread)
-                .map_err(|e| format!("Failed to finalize {}: {e}", final_for_thread.display()))
-        });
-        if let Err(e) = res {
-            let _ = fs::remove_file(&part_path);
+    let img = img.into();
+    let staged = reserve_save_slot(dir, format, jpeg_quality, filename_template)?;
+    let final_path = staged.final_path().to_path_buf();
+    spawn_background_export(move || {
+        if let Err(e) = staged.finish_with_image(&img) {
             diagnostics::notify_error("ShotCraft Save Failed", &e);
         }
-        release_pending_path(&final_for_thread);
     });
-
-    if let Ok(mut pending) = PENDING_SAVES.lock() {
-        pending.retain(|h| !h.is_finished());
-        pending.push(handle);
-    }
-
     Ok(final_path)
+}
+
+/// Copy an image to the system clipboard on a tracked background thread without blocking UI exit.
+pub fn copy_to_clipboard_async(img: Arc<RgbaImage>, err_prefix: &'static str) {
+    spawn_background_export(move || {
+        if let Err(e) = copy_to_clipboard(&img) {
+            diagnostics::notify_error("ShotCraft", &format!("{err_prefix}: {e}"));
+        }
+    });
 }
 
 /// Wait for any in-flight background saves before exiting the process.
@@ -273,11 +340,18 @@ pub fn copy_to_clipboard(img: &RgbaImage) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn filename_template_expands_tokens_and_sanitizes_unsafe_chars() {
-        let dt = Local.with_ymd_and_hms(2026, 7, 15, 14, 30, 5).unwrap();
+        let dt = LocalDateTime {
+            year: 2026,
+            month: 7,
+            day: 15,
+            hour: 14,
+            minute: 30,
+            second: 5,
+            unix_timestamp: 1_784_115_005,
+        };
         assert_eq!(
             format_filename_stem("Cap_{date}_{time}", dt),
             "Cap_2026-07-15_14-30-05"
@@ -339,6 +413,21 @@ mod tests {
             .collect();
         assert!(left_parts.is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rgba_to_rgb_strips_alpha_and_save_accepts_arc() {
+        let rgba = [10u8, 20, 30, 255, 40, 50, 60, 128];
+        assert_eq!(rgba_to_rgb(&rgba), vec![10, 20, 30, 40, 50, 60]);
+
+        let dir =
+            std::env::temp_dir().join(format!("shotcraft_arc_save_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let img = Arc::new(RgbaImage::from_pixel(12, 12, image::Rgba([90, 180, 240, 255])));
+        let path = save_to_dir_async(img, &dir, ExportFormat::Png, 92, "Arc_{date}_{time}").unwrap();
+        wait_pending_saves();
+        assert!(path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

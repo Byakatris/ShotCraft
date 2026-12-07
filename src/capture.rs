@@ -478,17 +478,48 @@ pub fn crop_monitors_region(
         let src_y = (iy0 - dy) as u32;
 
         if s.image.width() == target_w && s.image.height() == target_h {
-            let sub = image::imageops::crop_imm(&s.image, src_x, src_y, crop_w, crop_h).to_image();
-            image::imageops::overlay(&mut canvas, &sub, dst_x, dst_y);
+            let src_raw = s.image.as_raw();
+            let dst_raw = canvas.as_mut();
+            let src_stride = (s.image.width() as usize) * 4;
+            let dst_stride = (out_w as usize) * 4;
+            let copy_bytes = (crop_w as usize) * 4;
+            for row in 0..(crop_h as usize) {
+                let sy = (src_y as usize) + row;
+                let dy = (dst_y as usize) + row;
+                let s_off = sy * src_stride + (src_x as usize) * 4;
+                let d_off = dy * dst_stride + (dst_x as usize) * 4;
+                dst_raw[d_off..d_off + copy_bytes]
+                    .copy_from_slice(&src_raw[s_off..s_off + copy_bytes]);
+            }
         } else {
+            let img_w = s.image.width().max(1);
+            let img_h = s.image.height().max(1);
+            let rx0 = ((u64::from(src_x) * u64::from(img_w)) / u64::from(target_w.max(1))) as u32;
+            let ry0 = ((u64::from(src_y) * u64::from(img_h)) / u64::from(target_h.max(1))) as u32;
+            let rx1 = ((u64::from(src_x + crop_w) * u64::from(img_w))
+                .div_ceil(u64::from(target_w.max(1))) as u32)
+                .clamp(rx0 + 1, img_w);
+            let ry1 = ((u64::from(src_y + crop_h) * u64::from(img_h))
+                .div_ceil(u64::from(target_h.max(1))) as u32)
+                .clamp(ry0 + 1, img_h);
+            let sub_src = image::imageops::crop_imm(&s.image, rx0, ry0, rx1 - rx0, ry1 - ry0).to_image();
             let resized = image::imageops::resize(
-                &s.image,
-                target_w,
-                target_h,
+                &sub_src,
+                crop_w,
+                crop_h,
                 image::imageops::FilterType::Triangle,
             );
-            let sub = image::imageops::crop_imm(&resized, src_x, src_y, crop_w, crop_h).to_image();
-            image::imageops::overlay(&mut canvas, &sub, dst_x, dst_y);
+            let src_raw = resized.as_raw();
+            let dst_raw = canvas.as_mut();
+            let src_stride = (crop_w as usize) * 4;
+            let dst_stride = (out_w as usize) * 4;
+            for row in 0..(crop_h as usize) {
+                let dy = (dst_y as usize) + row;
+                let s_off = row * src_stride;
+                let d_off = dy * dst_stride + (dst_x as usize) * 4;
+                dst_raw[d_off..d_off + src_stride]
+                    .copy_from_slice(&src_raw[s_off..s_off + src_stride]);
+            }
         }
     }
 

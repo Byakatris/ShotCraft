@@ -94,6 +94,7 @@ pub struct TrayMenuWindow {
     opened_at: Instant,
     has_received_focus: bool,
     selected_idx: Option<usize>,
+    next_repaint_at: Option<Instant>,
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -157,6 +158,7 @@ impl TrayMenuWindow {
             opened_at: Instant::now(),
             has_received_focus: false,
             selected_idx: None,
+            next_repaint_at: None,
         };
 
         let _ = menu.draw_frame();
@@ -173,6 +175,15 @@ impl TrayMenuWindow {
 
     pub fn is_excluded_from_capture(&self) -> bool {
         self.excluded_from_capture
+    }
+
+    pub fn next_wakeup_at(&self) -> Option<Instant> {
+        self.next_repaint_at
+    }
+
+    pub fn on_wakeup_tick(&mut self) {
+        self.next_repaint_at = None;
+        self.gl_win.window.request_redraw();
     }
 
     pub fn handle_window_event(&mut self, event: &WindowEvent) -> TrayMenuOutcome {
@@ -457,9 +468,12 @@ impl TrayMenuWindow {
                 });
         });
 
-        let needs_repaint = self.gl_win.paint_frame([0.0, 0.0, 0.0, 0.0], full_output);
-        if needs_repaint {
+        let repaint_delay = self.gl_win.paint_frame([0.0, 0.0, 0.0, 0.0], full_output);
+        if repaint_delay == Some(Duration::ZERO) {
+            self.next_repaint_at = None;
             self.gl_win.window.request_redraw();
+        } else {
+            self.next_repaint_at = repaint_delay.map(|d| Instant::now() + d);
         }
         outcome
     }

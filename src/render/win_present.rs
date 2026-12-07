@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -114,12 +114,14 @@ pub(super) struct WindowsDCompPresenter {
     d3d_device: ID3D11Device,
     d3d_ctx: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
-    dcomp_device: IDCompositionDevice,
+    _dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
     dx_interop_dev: HANDLE,
     dx_obj_handle: HANDLE,
     shared_tex: ID3D11Texture2D,
+    sync_interval: u32,
+    interop_attached: bool,
     width: u32,
     height: u32,
 }
@@ -161,6 +163,7 @@ impl WindowsDCompPresenter {
         raw_handle: RawWindowHandle,
         width: u32,
         height: u32,
+        disable_vsync: bool,
     ) -> Result<Self, String> {
         let hwnd = match raw_handle {
             RawWindowHandle::Win32(w32) => HWND(w32.hwnd.get() as *mut c_void),
@@ -212,7 +215,7 @@ impl WindowsDCompPresenter {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
@@ -308,12 +311,14 @@ impl WindowsDCompPresenter {
                 d3d_device,
                 d3d_ctx,
                 swap_chain,
-                dcomp_device,
+                _dcomp_device: dcomp_device,
                 _dcomp_target: dcomp_target,
                 _dcomp_visual: dcomp_visual,
                 dx_interop_dev,
                 dx_obj_handle,
                 shared_tex,
+                sync_interval: if disable_vsync { 0 } else { 1 },
+                interop_attached: false,
                 width: w,
                 height: h,
             })
@@ -360,6 +365,7 @@ impl WindowsDCompPresenter {
 
             self.shared_tex = new_tex;
             self.dx_obj_handle = new_obj;
+            self.interop_attached = false;
             self.width = w;
             self.height = h;
         }
@@ -383,12 +389,15 @@ impl WindowsDCompPresenter {
             gl.disable(glow::SCISSOR_TEST);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.render_fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.interop_fbo));
-            gl.framebuffer_renderbuffer(
-                glow::DRAW_FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::RENDERBUFFER,
-                Some(self.interop_rb),
-            );
+            if !self.interop_attached {
+                gl.framebuffer_renderbuffer(
+                    glow::DRAW_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::RENDERBUFFER,
+                    Some(self.interop_rb),
+                );
+                self.interop_attached = true;
+            }
             gl.blit_framebuffer(
                 0,
                 0,
@@ -412,12 +421,9 @@ impl WindowsDCompPresenter {
                 .map_err(|e| format!("SwapChain GetBuffer(0) failed: {e}"))?;
             self.d3d_ctx.CopyResource(&backbuf, &self.shared_tex);
             self.swap_chain
-                .Present(0, Default::default())
+                .Present(self.sync_interval, Default::default())
                 .ok()
                 .map_err(|e| format!("DComp Present failed: {e}"))?;
-            self.dcomp_device
-                .Commit()
-                .map_err(|e| format!("DComp Commit failed: {e}"))?;
         }
         Ok(())
     }

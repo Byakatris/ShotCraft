@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
@@ -15,7 +16,7 @@ use crate::capture::{
     list_monitors_as_blank_screens, list_windows_on_screen, CapturedScreen,
 };
 use crate::diagnostics;
-use crate::export::{copy_to_clipboard, save_to_dir_async};
+use crate::export::{copy_to_clipboard, copy_to_clipboard_async, reserve_save_slot, save_to_dir_async, spawn_background_export};
 use crate::material::ThemeColors;
 use crate::overlay::{CaptureFlashWindow, OverlayConfig, OverlayOutcome, OverlayWindow};
 use crate::platform;
@@ -329,32 +330,36 @@ impl ShotCraftApp {
         let t = Strings::for_lang(self.settings.language);
         match capture_primary_screen() {
             Ok(mut screen) => {
-                let mut clean_bg = None;
-                if let Some((mut anns, live_virt)) = live_state
+                let mut clean_bg: Option<Arc<image::RgbaImage>> = None;
+                let screen_img = if let Some((mut anns, live_virt)) = live_state
                     && !anns.is_empty()
                 {
-                    clean_bg = Some(screen.image.clone());
+                    let bg = Arc::new(std::mem::replace(
+                        &mut screen.image,
+                        image::RgbaImage::new(1, 1),
+                    ));
                     remap_live_annotations(&mut anns, &live_virt, &screen);
                     let sel = egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
                         egui::Vec2::new(screen.logical_width, screen.logical_height),
                     );
-                    screen.image = render_export(&screen.image, sel, screen.scale_factor, &anns);
-                }
-                let mut copied_ok = false;
+                    let rendered = render_export(&bg, sel, screen.scale_factor, &anns);
+                    clean_bg = Some(bg);
+                    Arc::new(rendered)
+                } else {
+                    Arc::new(std::mem::replace(
+                        &mut screen.image,
+                        image::RgbaImage::new(1, 1),
+                    ))
+                };
+
                 if do_copy {
-                    match copy_to_clipboard(&screen.image) {
-                        Ok(()) => copied_ok = true,
-                        Err(e) => diagnostics::notify_error(
-                            "ShotCraft",
-                            &format!("{}: {e}", t.err_copy_failed),
-                        ),
-                    }
+                    copy_to_clipboard_async(Arc::clone(&screen_img), t.err_copy_failed);
                 }
                 let mut saved_ok = false;
                 if do_save {
                     match save_to_dir_async(
-                        screen.image.clone(),
+                        Arc::clone(&screen_img),
                         &self.settings.save_dir,
                         self.settings.export_format,
                         self.settings.jpeg_quality,
@@ -372,7 +377,7 @@ impl ShotCraftApp {
                         }
                     }
                 }
-                let badge = match (copied_ok, saved_ok) {
+                let badge = match (do_copy, saved_ok) {
                     (true, true) => Some(t.flash_copied_saved.to_string()),
                     (true, false) => Some(t.flash_copied.to_string()),
                     (false, true) => Some(t.flash_saved.to_string()),
@@ -382,7 +387,14 @@ impl ShotCraftApp {
                     self.settings.bg_color_pos,
                     self.settings.accent_color_pos,
                 );
-                match CaptureFlashWindow::open(event_loop, screen, clean_bg, theme.accent, badge) {
+                match CaptureFlashWindow::open(
+                    event_loop,
+                    &screen,
+                    &screen_img,
+                    clean_bg.as_ref(),
+                    theme.accent,
+                    badge,
+                ) {
                     Ok(win) => self.flash = Some(win),
                     Err(e) => diagnostics::log_error("CaptureFlashWindow::open", &e),
                 }
@@ -411,10 +423,6 @@ impl ShotCraftApp {
             windows,
             window_select_mode,
             live_draw,
-            save_dir: self.settings.save_dir.clone(),
-            export_format: self.settings.export_format,
-            jpeg_quality: self.settings.jpeg_quality,
-            filename_template: self.settings.filename_template.clone(),
             lang: self.settings.language,
             theme,
             initial_color_pos: self.settings.draw_color_pos,
@@ -840,11 +848,6 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(target_os = "linux")]
-        while gtk::events_pending() {
-            gtk::main_iteration_do(false);
-        }
-
         if let Some((kind, ready_at)) = self.pending_tray_capture {
             if Instant::now() >= ready_at {
                 self.pending_tray_capture = None;
@@ -920,14 +923,14 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
 
         let mut wake_until: Option<Instant> = None;
         let now = Instant::now();
-        if let Some(overlay) = &self.overlay
-            && let Some(err_expiry) = overlay.next_wakeup_at()
+        if let Some(overlay) = &mut self.overlay
+            && let Some(ov_wake) = overlay.next_wakeup_at()
         {
-            let next_tick = if now >= err_expiry {
-                overlay.request_all_redraws();
-                now + Duration::from_millis(16)
+            let next_tick = if now >= ov_wake {
+                overlay.on_wakeup_tick(now);
+                overlay.next_wakeup_at().unwrap_or(now + Duration::from_millis(16))
             } else {
-                err_expiry
+                ov_wake
             };
             wake_until = Some(next_tick);
         }
@@ -942,10 +945,16 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
             };
             wake_until = Some(wake_until.map_or(next_tick, |w| w.min(next_tick)));
         }
-        #[cfg(target_os = "linux")]
+        if let Some(tray_menu) = &mut self.tray_menu
+            && let Some(menu_wake) = tray_menu.next_wakeup_at()
         {
-            let gtk_tick = Instant::now() + Duration::from_millis(120);
-            wake_until = Some(wake_until.map_or(gtk_tick, |w| w.min(gtk_tick)));
+            let next_tick = if now >= menu_wake {
+                tray_menu.on_wakeup_tick();
+                now + Duration::from_millis(16)
+            } else {
+                menu_wake
+            };
+            wake_until = Some(wake_until.map_or(next_tick, |w| w.min(next_tick)));
         }
         if let Some(deadline) = wake_until {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
@@ -997,6 +1006,62 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                     self.pending_live_capture = None;
                     self.save_overlay_tool_prefs();
                     self.overlay = None;
+                }
+                OverlayOutcome::CopyAndClose => {
+                    self.pending_live_capture = None;
+                    self.save_overlay_tool_prefs();
+                    if let Some(mut ov) = self.overlay.take() {
+                        ov.hide_all();
+                        let job = ov.take_export_job();
+                        drop(ov);
+                        if let Some(job) = job {
+                            spawn_background_export(move || {
+                                let img = job.render();
+                                if let Err(e) = copy_to_clipboard(&img) {
+                                    let prefix = Strings::for_lang(job.lang).err_copy_failed;
+                                    diagnostics::notify_error("ShotCraft", &format!("{prefix}: {e}"));
+                                }
+                            });
+                        }
+                    }
+                }
+                OverlayOutcome::SaveAndClose => {
+                    let staged_res = reserve_save_slot(
+                        &self.settings.save_dir,
+                        self.settings.export_format,
+                        self.settings.jpeg_quality,
+                        &self.settings.filename_template,
+                    );
+                    match staged_res {
+                        Ok(staged) => {
+                            println!("Saved screenshot: {}", staged.final_path().display());
+                            self.pending_live_capture = None;
+                            self.save_overlay_tool_prefs();
+                            if let Some(mut ov) = self.overlay.take() {
+                                ov.hide_all();
+                                let job = ov.take_export_job();
+                                drop(ov);
+                                if let Some(job) = job {
+                                    spawn_background_export(move || {
+                                        let img = job.render();
+                                        if let Err(e) = staged.finish_with_image(&img) {
+                                            let prefix = Strings::for_lang(job.lang).err_save_failed;
+                                            diagnostics::notify_error(
+                                                "ShotCraft Save Failed",
+                                                &format!("{prefix}: {e}"),
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let prefix = Strings::for_lang(self.settings.language).err_save_failed;
+                            if let Some(ov) = &mut self.overlay {
+                                ov.set_error(format!("{prefix}: {e}"));
+                            }
+                        }
+                    }
                 }
                 OverlayOutcome::LiveCopy => {
                     self.schedule_live_draw_capture(PendingCaptureKind::Fullscreen {

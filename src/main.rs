@@ -162,12 +162,6 @@ fn main() {
 
     updater::cleanup_old_updates();
 
-    #[cfg(target_os = "linux")]
-    if let Err(e) = gtk::init() {
-        diagnostics::notify_error("ShotCraft", &format!("GTK initialization failed: {e}"));
-        return;
-    }
-
     let mut builder = EventLoop::<AppEvent>::with_user_event();
     #[cfg(target_os = "macos")]
     builder.with_activation_policy(ActivationPolicy::Accessory);

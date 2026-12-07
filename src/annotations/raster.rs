@@ -52,6 +52,9 @@ pub fn render_export(
     };
 
     for ann in annotations {
+        if !ann.bounding_rect().expand(24.0).intersects(selection) {
+            continue;
+        }
         match ann {
             Annotation::Blur {
                 rect,
@@ -588,6 +591,8 @@ pub fn pixelate_region(
         return;
     }
     let bs = block_size.clamp(4, 64);
+    let stride = (w as usize) * 4;
+    let raw = img.as_mut();
 
     let mut by = y0;
     while by < y1 {
@@ -598,23 +603,25 @@ pub fn pixelate_region(
             let mut rs = 0u64;
             let mut gs = 0u64;
             let mut bs_sum = 0u64;
-            let mut cnt = 0u64;
+            let cnt = u64::from((ey - by) as u32) * u64::from((ex - bx) as u32);
             for py in by..ey {
+                let row_off = (py as usize) * stride;
                 for px in bx..ex {
-                    let p = img.get_pixel(px as u32, py as u32);
-                    rs += p[0] as u64;
-                    gs += p[1] as u64;
-                    bs_sum += p[2] as u64;
-                    cnt += 1;
+                    let off = row_off + (px as usize) * 4;
+                    rs += u64::from(raw[off]);
+                    gs += u64::from(raw[off + 1]);
+                    bs_sum += u64::from(raw[off + 2]);
                 }
             }
             if let (Some(r), Some(g), Some(b)) =
                 (rs.checked_div(cnt), gs.checked_div(cnt), bs_sum.checked_div(cnt))
             {
-                let col = Rgba([r as u8, g as u8, b as u8, 255]);
+                let col = [r as u8, g as u8, b as u8, 255];
                 for py in by..ey {
+                    let row_off = (py as usize) * stride;
                     for px in bx..ex {
-                        img.put_pixel(px as u32, py as u32, col);
+                        let off = row_off + (px as usize) * 4;
+                        raw[off..off + 4].copy_from_slice(&col);
                     }
                 }
             }
@@ -641,81 +648,101 @@ fn rounded_box_sdf(
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - cr
 }
 
-/// Shared O(W * H) separable box blur over a linearized `[f32; 3]` RGB buffer.
-fn separable_box_blur_rgb(
-    buf: &mut [[f32; 3]],
+/// Row-major O(W * H) integer separable box blur over a packed `[R, G, B]` buffer.
+fn separable_box_blur_rgb_u8(
+    buf: &mut [u8],
     w: usize,
     h: usize,
     radius: usize,
     passes: usize,
 ) {
-    if w == 0 || h == 0 || radius == 0 || passes == 0 || buf.len() < w * h {
+    if w == 0 || h == 0 || radius == 0 || passes == 0 || buf.len() < w * h * 3 {
         return;
     }
-    let mut tmp = vec![[0f32; 3]; w * h];
+    let row_bytes = w * 3;
+    let mut tmp = vec![0u8; row_bytes * h];
+    let mut col_sum = vec![[0u32; 3]; w];
+
     for _ in 0..passes {
         for y in 0..h {
-            let row = y * w;
-            let mut rs = 0.0;
-            let mut gs = 0.0;
-            let mut bs = 0.0;
-            let mut cnt = 0.0;
+            let row = y * row_bytes;
+            let mut rs = 0u32;
+            let mut gs = 0u32;
+            let mut bs = 0u32;
+            let mut cnt = 0u32;
             for nx in 0..=radius.min(w - 1) {
-                let c = buf[row + nx];
-                rs += c[0];
-                gs += c[1];
-                bs += c[2];
-                cnt += 1.0;
+                let off = row + nx * 3;
+                rs += u32::from(buf[off]);
+                gs += u32::from(buf[off + 1]);
+                bs += u32::from(buf[off + 2]);
+                cnt += 1;
             }
             for x in 0..w {
-                tmp[row + x] = [rs / cnt, gs / cnt, bs / cnt];
+                let half = cnt / 2;
+                let dst_off = row + x * 3;
+                tmp[dst_off] = ((rs + half) / cnt) as u8;
+                tmp[dst_off + 1] = ((gs + half) / cnt) as u8;
+                tmp[dst_off + 2] = ((bs + half) / cnt) as u8;
                 let add_x = x + radius + 1;
                 if add_x < w {
-                    let c = buf[row + add_x];
-                    rs += c[0];
-                    gs += c[1];
-                    bs += c[2];
-                    cnt += 1.0;
+                    let off = row + add_x * 3;
+                    rs += u32::from(buf[off]);
+                    gs += u32::from(buf[off + 1]);
+                    bs += u32::from(buf[off + 2]);
+                    cnt += 1;
                 }
                 if x >= radius {
-                    let c = buf[row + x - radius];
-                    rs -= c[0];
-                    gs -= c[1];
-                    bs -= c[2];
-                    cnt -= 1.0;
+                    let off = row + (x - radius) * 3;
+                    rs -= u32::from(buf[off]);
+                    gs -= u32::from(buf[off + 1]);
+                    bs -= u32::from(buf[off + 2]);
+                    cnt -= 1;
                 }
             }
         }
 
-        for x in 0..w {
-            let mut rs = 0.0;
-            let mut gs = 0.0;
-            let mut bs = 0.0;
-            let mut cnt = 0.0;
-            for ny in 0..=radius.min(h - 1) {
-                let c = tmp[ny * w + x];
-                rs += c[0];
-                gs += c[1];
-                bs += c[2];
-                cnt += 1.0;
+        col_sum.fill([0, 0, 0]);
+        let init_rows = radius.min(h - 1);
+        for ny in 0..=init_rows {
+            let row = ny * row_bytes;
+            for (x, cs) in col_sum.iter_mut().enumerate() {
+                let off = row + x * 3;
+                cs[0] += u32::from(tmp[off]);
+                cs[1] += u32::from(tmp[off + 1]);
+                cs[2] += u32::from(tmp[off + 2]);
             }
-            for y in 0..h {
-                buf[y * w + x] = [rs / cnt, gs / cnt, bs / cnt];
-                let add_y = y + radius + 1;
-                if add_y < h {
-                    let c = tmp[add_y * w + x];
-                    rs += c[0];
-                    gs += c[1];
-                    bs += c[2];
-                    cnt += 1.0;
+        }
+        let mut cnt = (init_rows + 1) as u32;
+
+        for y in 0..h {
+            let half = cnt / 2;
+            let dst_row = y * row_bytes;
+            for (x, cs) in col_sum.iter().enumerate() {
+                let off = dst_row + x * 3;
+                buf[off] = ((cs[0] + half) / cnt) as u8;
+                buf[off + 1] = ((cs[1] + half) / cnt) as u8;
+                buf[off + 2] = ((cs[2] + half) / cnt) as u8;
+            }
+            let add_y = y + radius + 1;
+            if add_y < h {
+                let row = add_y * row_bytes;
+                for (x, cs) in col_sum.iter_mut().enumerate() {
+                    let off = row + x * 3;
+                    cs[0] += u32::from(tmp[off]);
+                    cs[1] += u32::from(tmp[off + 1]);
+                    cs[2] += u32::from(tmp[off + 2]);
                 }
-                if y >= radius {
-                    let c = tmp[(y - radius) * w + x];
-                    rs -= c[0];
-                    gs -= c[1];
-                    bs -= c[2];
-                    cnt -= 1.0;
+                cnt += 1;
+            }
+            if y >= radius {
+                let row = (y - radius) * row_bytes;
+                for (x, cs) in col_sum.iter_mut().enumerate() {
+                    let off = row + x * 3;
+                    cs[0] -= u32::from(tmp[off]);
+                    cs[1] -= u32::from(tmp[off + 1]);
+                    cs[2] -= u32::from(tmp[off + 2]);
                 }
+                cnt -= 1;
             }
         }
     }
@@ -754,34 +781,43 @@ pub fn smooth_blur_rounded_region(
         return;
     }
 
-    let mut buf = vec![[0f32; 3]; rw * rh];
-    for y in 0..rh {
-        for x in 0..rw {
-            let p = img.get_pixel((x0 + x as i32) as u32, (y0 + y as i32) as u32);
-            buf[y * rw + x] = [p[0] as f32, p[1] as f32, p[2] as f32];
+    let stride = (w as usize) * 4;
+    let x0u = x0 as usize;
+    let y0u = y0 as usize;
+    let mut buf = vec![0u8; rw * rh * 3];
+    {
+        let raw = img.as_raw();
+        for y in 0..rh {
+            let src_row = (y0u + y) * stride + x0u * 4;
+            let dst_row = y * rw * 3;
+            for x in 0..rw {
+                let s = src_row + x * 4;
+                let d = dst_row + x * 3;
+                buf[d] = raw[s];
+                buf[d + 1] = raw[s + 1];
+                buf[d + 2] = raw[s + 2];
+            }
         }
     }
 
     let r = radius.clamp(2, 22) as usize;
-    separable_box_blur_rgb(&mut buf, rw, rh, r, 2);
+    separable_box_blur_rgb_u8(&mut buf, rw, rh, r, 2);
 
     let cr = corner_radius.max(0.0);
+    let cr_ceil = cr.ceil() as usize;
+    let raw = img.as_mut();
     for y in 0..rh {
+        let dst_row = (y0u + y) * stride + x0u * 4;
+        let src_row = y * rw * 3;
+        let in_y_corner = cr > 0.0 && (y < cr_ceil || y >= rh.saturating_sub(cr_ceil));
         for x in 0..rw {
-            let c = buf[y * rw + x];
-            let ix = (x0 + x as i32) as u32;
-            let iy = (y0 + y as i32) as u32;
-            if cr <= 0.0 {
-                img.put_pixel(
-                    ix,
-                    iy,
-                    Rgba([
-                        c[0].round().clamp(0.0, 255.0) as u8,
-                        c[1].round().clamp(0.0, 255.0) as u8,
-                        c[2].round().clamp(0.0, 255.0) as u8,
-                        255,
-                    ]),
-                );
+            let s = src_row + x * 3;
+            let d = dst_row + x * 4;
+            if !in_y_corner || (x >= cr_ceil && x < rw.saturating_sub(cr_ceil)) {
+                raw[d] = buf[s];
+                raw[d + 1] = buf[s + 1];
+                raw[d + 2] = buf[s + 2];
+                raw[d + 3] = 255;
             } else {
                 let sdf = rounded_box_sdf(
                     x as f32 + 0.5,
@@ -794,18 +830,13 @@ pub fn smooth_blur_rounded_region(
                 );
                 let cov = (0.5 - sdf).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    let orig = *img.get_pixel(ix, iy);
                     let inv = 1.0 - cov;
-                    img.put_pixel(
-                        ix,
-                        iy,
-                        Rgba([
-                            (c[0] * cov + orig[0] as f32 * inv).round().clamp(0.0, 255.0) as u8,
-                            (c[1] * cov + orig[1] as f32 * inv).round().clamp(0.0, 255.0) as u8,
-                            (c[2] * cov + orig[2] as f32 * inv).round().clamp(0.0, 255.0) as u8,
-                            orig[3],
-                        ]),
-                    );
+                    raw[d] = (f32::from(buf[s]) * cov + f32::from(raw[d]) * inv).round() as u8;
+                    raw[d + 1] =
+                        (f32::from(buf[s + 1]) * cov + f32::from(raw[d + 1]) * inv).round() as u8;
+                    raw[d + 2] =
+                        (f32::from(buf[s + 2]) * cov + f32::from(raw[d + 2]) * inv).round() as u8;
+                    raw[d + 3] = 255;
                 }
             }
         }

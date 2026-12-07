@@ -1346,3 +1346,33 @@ fn text_gpu_vs_cpu_parity_across_placements_and_fonts() {
         }
     }
 }
+
+#[test]
+fn simplify_rdp_preserves_corners_and_reduces_collinear_points() {
+    let mut pts = Vec::new();
+    for i in 0..=20 {
+        pts.push(Pos2::new(i as f32 * 5.0, 0.1 * ((i % 2) as f32)));
+    }
+    for i in 1..=20 {
+        pts.push(Pos2::new(100.0, i as f32 * 5.0));
+    }
+    let simplified = super::simplify_rdp(&pts, 0.85);
+    assert_eq!(simplified.first().copied(), Some(pts[0]));
+    assert_eq!(simplified.last().copied(), Some(*pts.last().unwrap()));
+    assert!(simplified.len() <= 5, "expected <=5 pts, got {}", simplified.len());
+    assert!(simplified.iter().any(|p| (p.x - 100.0).abs() < 1.0 && p.y.abs() < 1.0));
+}
+
+#[test]
+fn roboto_subset_covers_all_ui_non_ascii_chars() {
+    use ab_glyph::{Font, FontArc};
+    let font = FontArc::try_from_slice(ROBOTO_FONT_BYTES).expect("Roboto subset loads cleanly");
+    for ch in ['Ї', 'Є', 'І', 'ł', 'ß', 'İ', 'ğ', '×', '•', '—', '…'] {
+        assert_ne!(
+            font.glyph_id(ch).0,
+            0,
+            "Roboto subset missing glyph for '{ch}' (U+{:04X})",
+            ch as u32
+        );
+    }
+}

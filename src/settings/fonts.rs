@@ -258,7 +258,7 @@ impl TextFont {
     }
 
     #[cfg(target_os = "linux")]
-    fn fontdb_families(self) -> &'static [&'static str] {
+    fn fc_match_families(self) -> &'static [&'static str] {
         match self {
             Self::Roboto | Self::GostTypeAU => &[],
             Self::TimesNewRoman => &["Times New Roman", "Liberation Serif", "DejaVu Serif"],
@@ -278,30 +278,28 @@ impl TextFont {
     }
 
     #[cfg(target_os = "linux")]
-    fn resolve_via_fontdb(self) -> Option<Vec<u8>> {
-        let wanted = self.fontdb_families();
-        if wanted.is_empty() {
-            return None;
+    fn resolve_via_fc_match(self) -> Option<Vec<u8>> {
+        for &family in self.fc_match_families() {
+            let Ok(out) = std::process::Command::new("fc-match")
+                .args(["-f", "%{file}\n", &format!("{family}:style=Regular")])
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty()
+                && let Ok(bytes) = fs::read(path)
+            {
+                return Some(bytes);
+            }
         }
-        static DB: OnceLock<fontdb::Database> = OnceLock::new();
-        let db = DB.get_or_init(|| {
-            let mut db = fontdb::Database::new();
-            db.load_system_fonts();
-            db
-        });
-        let families: Vec<fontdb::Family<'_>> =
-            wanted.iter().map(|&name| fontdb::Family::Name(name)).collect();
-        let query = fontdb::Query {
-            families: &families,
-            weight: fontdb::Weight::NORMAL,
-            stretch: fontdb::Stretch::Normal,
-            style: fontdb::Style::Normal,
-        };
-        let id = db.query(&query)?;
-        db.with_face_data(id, |data, _| data.to_vec())
+        None
     }
 
-    /// Read the first available system font file for this variant (direct paths first, `fontdb` fallback on Linux).
+    /// Read the first available system font file for this variant (direct paths first, `fc-match` fallback on Linux).
     pub fn resolve_font_bytes(self) -> Option<Vec<u8>> {
         if let Some(bytes) = self
             .system_paths()
@@ -312,12 +310,26 @@ impl TextFont {
         }
         #[cfg(target_os = "linux")]
         {
-            self.resolve_via_fontdb()
+            self.resolve_via_fc_match()
         }
         #[cfg(not(target_os = "linux"))]
         {
             None
         }
+    }
+
+    /// Process-wide cached static font byte slice shared between `egui` and `ab_glyph`.
+    pub fn cached_font_bytes(self) -> Option<&'static [u8]> {
+        if self == Self::Roboto {
+            return Some(crate::annotations::ROBOTO_FONT_BYTES);
+        }
+        static BYTES_CACHE: [OnceLock<Option<&'static [u8]>>; TextFont::COUNT] =
+            [const { OnceLock::new() }; TextFont::COUNT];
+        let slot = BYTES_CACHE.get(self as usize)?;
+        *slot.get_or_init(|| {
+            self.resolve_font_bytes()
+                .map(|bytes| -> &'static [u8] { Box::leak(bytes.into_boxed_slice()) })
+        })
     }
 
     /// Process-wide cached `egui::FontData` per `TextFont` so overlay windows never re-read font files from disk.
@@ -326,8 +338,8 @@ impl TextFont {
             [const { OnceLock::new() }; TextFont::COUNT];
         let slot = CACHE.get(self as usize)?;
         slot.get_or_init(|| {
-            self.resolve_font_bytes()
-                .map(|bytes| Arc::new(egui::FontData::from_owned(bytes)))
+            self.cached_font_bytes()
+                .map(|bytes| Arc::new(egui::FontData::from_static(bytes)))
         })
         .clone()
     }

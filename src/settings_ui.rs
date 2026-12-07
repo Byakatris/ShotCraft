@@ -59,6 +59,7 @@ pub struct SettingsWindow {
     slot_anim_settled: bool,
     measured_extra_h: f32,
     applied_win_h: f32,
+    next_repaint_at: Option<Instant>,
 }
 
 struct SettingsUiState {
@@ -252,6 +253,7 @@ impl SettingsWindow {
             slot_anim_settled: true,
             measured_extra_h: 0.0,
             applied_win_h: initial_h,
+            next_repaint_at: None,
         })
     }
 
@@ -286,13 +288,19 @@ impl SettingsWindow {
     }
 
     pub fn next_wakeup_at(&self) -> Option<Instant> {
-        self.ui
+        let warn_exp = self
+            .ui
             .hotkey_warning
             .as_ref()
-            .map(|(_, ts)| *ts + Duration::from_secs(4))
+            .map(|(_, ts)| *ts + Duration::from_secs(4));
+        match (warn_exp, self.next_repaint_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub fn on_wakeup_tick(&mut self) {
+        self.next_repaint_at = None;
         self.gl_win.window.request_redraw();
     }
 
@@ -519,7 +527,7 @@ impl SettingsWindow {
         }
 
         let clear_col = TITLEBAR_BG;
-        let needs_repaint = self.gl_win.paint_frame(
+        let repaint_delay = self.gl_win.paint_frame(
             [
                 clear_col.r() as f32 / 255.0,
                 clear_col.g() as f32 / 255.0,
@@ -531,13 +539,21 @@ impl SettingsWindow {
 
         if slot_animating
             || outcome != SettingsOutcome::KeepOpen
-            || self.ui.recording.is_some()
-            || needs_repaint
             || need_size_sync
+            || repaint_delay == Some(Duration::ZERO)
         {
             // Driven by native VSync (`SwapInterval::Wait(1)`) and analytical wall-clock spring
             // physics so animations run smoothly at full monitor refresh rate (60..520+ Hz).
+            self.next_repaint_at = None;
             self.gl_win.window.request_redraw();
+        } else {
+            let now = Instant::now();
+            let mut next = repaint_delay.map(|d| now + d);
+            if self.ui.recording.is_some() {
+                let rec_tick = now + Duration::from_millis(33);
+                next = Some(next.map_or(rec_tick, |n| n.min(rec_tick)));
+            }
+            self.next_repaint_at = next;
         }
 
         outcome

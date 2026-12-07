@@ -15,9 +15,13 @@ pub struct MarkerGlState {
     scratch_tex: Option<glow::Texture>,
     tex_w: u32,
     tex_h: u32,
-    byte_buf: Vec<u8>,
-    idx_buf: Vec<u8>,
     failed: bool,
+}
+
+/// Reinterpret a packed slice of `f32`/`u32` (no padding or uninitialized bytes) as `&[u8]` for GL upload.
+unsafe fn as_u8_slice<T: Copy>(s: &[T]) -> &[u8] {
+    // SAFETY: Callers pass `&[f32]` or `&[u32]`, which have no padding bytes and are tightly packed.
+    unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
 }
 
 impl MarkerGlState {
@@ -36,8 +40,6 @@ impl MarkerGlState {
             scratch_tex: None,
             tex_w: 0,
             tex_h: 0,
-            byte_buf: Vec::new(),
-            idx_buf: Vec::new(),
             failed: false,
         }
     }
@@ -235,11 +237,11 @@ impl MarkerGlState {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                glow::R8 as i32,
                 w as i32,
                 h as i32,
                 0,
-                glow::RGBA,
+                glow::RED,
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(None),
             );
@@ -251,7 +253,21 @@ impl MarkerGlState {
                 Some(tex),
                 0,
             );
-            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            let mut status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            }
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.bind_framebuffer(glow::FRAMEBUFFER, self.target_fbo);
             if status != glow::FRAMEBUFFER_COMPLETE {
@@ -326,17 +342,6 @@ impl MarkerGlState {
             return;
         };
 
-        self.byte_buf.clear();
-        self.byte_buf.reserve(vertices.len() * 4);
-        for &v in vertices {
-            self.byte_buf.extend_from_slice(&v.to_ne_bytes());
-        }
-        self.idx_buf.clear();
-        self.idx_buf.reserve(indices.len() * 4);
-        for &i in indices {
-            self.idx_buf.extend_from_slice(&i.to_ne_bytes());
-        }
-
         use glow::HasContext;
         // SAFETY: Current GL context is active during `egui_glow` callback; all handles, buffer sizes, and attribute strides match our packed `[f32; 3]` and `[f32; 4]` arrays, and `target_fbo` is restored before returning.
         unsafe {
@@ -361,9 +366,13 @@ impl MarkerGlState {
             );
 
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &self.byte_buf, glow::STREAM_DRAW);
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_u8_slice(vertices), glow::STREAM_DRAW);
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &self.idx_buf, glow::STREAM_DRAW);
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                as_u8_slice(indices),
+                glow::STREAM_DRAW,
+            );
 
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 12, 0);
@@ -406,16 +415,12 @@ impl MarkerGlState {
                 nx0, ny0, u0, v0, nx1, ny0, u1, v0, nx1, ny1, u1, v1, nx0, ny1, u0, v1,
             ];
             let quad_idx: [u32; 6] = [0, 1, 2, 0, 2, 3];
-            self.byte_buf.clear();
-            for q in quad {
-                self.byte_buf.extend_from_slice(&q.to_ne_bytes());
-            }
-            self.idx_buf.clear();
-            for qi in quad_idx {
-                self.idx_buf.extend_from_slice(&qi.to_ne_bytes());
-            }
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &self.byte_buf, glow::STREAM_DRAW);
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &self.idx_buf, glow::STREAM_DRAW);
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_u8_slice(&quad), glow::STREAM_DRAW);
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                as_u8_slice(&quad_idx),
+                glow::STREAM_DRAW,
+            );
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 16, 0);
             gl.enable_vertex_attrib_array(1);

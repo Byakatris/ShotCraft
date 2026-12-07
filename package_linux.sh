@@ -21,13 +21,13 @@ mkdir -p \
   "${DEB_STAGE}/DEBIAN" \
   "${DEB_STAGE}/usr/bin" \
   "${DEB_STAGE}/usr/share/applications" \
-  "${DEB_STAGE}/usr/share/icons/hicolor/512x512/apps" \
+  "${DEB_STAGE}/usr/share/icons/hicolor/scalable/apps" \
   "${TAR_STAGE}"
 
 cp "target/release/shotcraft" "${DEB_STAGE}/usr/bin/${PKG_NAME}"
 chmod 755 "${DEB_STAGE}/usr/bin/${PKG_NAME}"
 
-cp "assets/app_icon.png" "${DEB_STAGE}/usr/share/icons/hicolor/512x512/apps/${PKG_NAME}.png"
+cp "assets/app_icon.svg" "${DEB_STAGE}/usr/share/icons/hicolor/scalable/apps/${PKG_NAME}.svg"
 
 cat > "${DEB_STAGE}/usr/share/applications/${PKG_NAME}.desktop" <<DESKTOP
 [Desktop Entry]
@@ -57,22 +57,22 @@ Description: ShotCraft - Lightweight screenshot and live screen-annotation app
 CONTROL
 
 echo "==> Building ${DEB_PATH}..."
-dpkg-deb --root-owner-group --build "${DEB_STAGE}" "${DEB_PATH}"
+dpkg-deb -Zxz -z9 --root-owner-group --build "${DEB_STAGE}" "${DEB_PATH}"
 
 echo "==> Building ${TAR_PATH}..."
 cp "target/release/shotcraft" "${TAR_STAGE}/${APP_NAME}"
 chmod 755 "${TAR_STAGE}/${APP_NAME}"
-cp "assets/app_icon.png" "${TAR_STAGE}/${PKG_NAME}.png"
+cp "assets/app_icon.svg" "${TAR_STAGE}/${PKG_NAME}.svg"
 cat > "${TAR_STAGE}/install.sh" <<'INSTALL'
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
 TARGET_BIN="${SHOTCRAFT_INSTALL_BIN:-$HOME/.local/bin/shotcraft}"
 TARGET_DIR="$(dirname "$TARGET_BIN")"
-mkdir -p "$TARGET_DIR" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/512x512/apps"
+mkdir -p "$TARGET_DIR" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
 install -m 755 ShotCraft "${TARGET_BIN}.tmp"
 mv -f "${TARGET_BIN}.tmp" "$TARGET_BIN"
-install -m 644 shotcraft.png "$HOME/.local/share/icons/hicolor/512x512/apps/shotcraft.png"
+install -m 644 shotcraft.svg "$HOME/.local/share/icons/hicolor/scalable/apps/shotcraft.svg"
 cat > "$HOME/.local/share/applications/shotcraft.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application

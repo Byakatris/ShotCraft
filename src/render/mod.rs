@@ -208,6 +208,8 @@ impl GlEguiWindow {
 
         let gl_transparent = transparent && !cfg!(target_os = "windows");
         let mut template = ConfigTemplateBuilder::new()
+            .with_depth_size(0)
+            .with_stencil_size(0)
             .with_single_buffering(false)
             .prefer_hardware_accelerated(Some(true));
         if gl_transparent {
@@ -331,6 +333,7 @@ impl GlEguiWindow {
                     raw_handle,
                     size.width.max(1),
                     size.height.max(1),
+                    disable_vsync,
                 )?;
                 Some(win_present::WindowsTransparentPresenter::DComp(dcomp))
             } else {
@@ -429,6 +432,79 @@ impl GlEguiWindow {
         let _ = self.gl_context.make_current(&self.gl_surface);
     }
 
+    /// Upload an `RgbaImage` directly to an OpenGL texture without `egui::ColorImage` copying.
+    pub fn upload_rgba_texture(&mut self, img: &image::RgbaImage) -> Result<egui::TextureId, String> {
+        use glow::HasContext;
+
+        self.make_current();
+        let (w, h, raw): (i32, i32, &[u8]) = if img.width() == 0 || img.height() == 0 {
+            (1, 1, &[0, 0, 0, 255])
+        } else {
+            (
+                img.width().min(i32::MAX as u32) as i32,
+                img.height().min(i32::MAX as u32) as i32,
+                img.as_raw(),
+            )
+        };
+
+        let sv = egui_glow::ShaderVersion::get(&self.gl);
+        let srgb_textures = sv == egui_glow::ShaderVersion::Es300
+            || self
+                .gl
+                .supported_extensions()
+                .iter()
+                .any(|ext| ext.contains("sRGB"));
+        let internal_format = if srgb_textures {
+            glow::SRGB8_ALPHA8 as i32
+        } else {
+            glow::RGBA8 as i32
+        };
+
+        // SAFETY: `self.gl_context` is current; `raw` has exact `w * h * 4` tightly-packed RGBA8 bytes.
+        let tex = unsafe {
+            let tex = self
+                .gl
+                .create_texture()
+                .map_err(|e| format!("gl.create_texture failed: {e}"))?;
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                internal_format,
+                w,
+                h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(raw)),
+            );
+            self.gl.bind_texture(glow::TEXTURE_2D, None);
+            tex
+        };
+        Ok(self.egui_painter.register_native_texture(tex))
+    }
+
     pub fn handle_resize(&mut self, width: u32, height: u32) {
         self.resize_surface_inner(width, height, true);
     }
@@ -516,9 +592,20 @@ impl GlEguiWindow {
         self.egui_state.take_egui_input(&self.window)
     }
 
-    pub fn paint_frame(&mut self, clear_rgba: [f32; 4], full_output: egui::FullOutput) -> bool {
+    pub fn paint_frame(
+        &mut self,
+        clear_rgba: [f32; 4],
+        full_output: egui::FullOutput,
+    ) -> Option<std::time::Duration> {
         self.egui_state
             .handle_platform_output(&self.window, full_output.platform_output);
+
+        let repaint_delay = full_output
+            .viewport_output
+            .values()
+            .map(|v| v.repaint_delay)
+            .filter(|d| *d < std::time::Duration::from_secs(3600))
+            .min();
 
         let clipped = self
             .egui_ctx
@@ -574,10 +661,7 @@ impl GlEguiWindow {
                 }
             }
 
-            return full_output
-                .viewport_output
-                .values()
-                .any(|v| v.repaint_delay.is_zero());
+            return repaint_delay;
         }
 
         // SAFETY: `self.gl_context` was made current for this window before `paint_frame`.
@@ -607,10 +691,7 @@ impl GlEguiWindow {
             diagnostics::log_error("render.swap_buffers", &format!("{e}"));
         }
 
-        full_output
-            .viewport_output
-            .values()
-            .any(|v| v.repaint_delay.is_zero())
+        repaint_delay
     }
 }
 
