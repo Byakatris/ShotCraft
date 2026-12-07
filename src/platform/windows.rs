@@ -714,10 +714,7 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), Str
         }
     });
 
-    let h_dib = match dib_res {
-        Ok(h) => h,
-        Err(e) => return Err(e),
-    };
+    let h_dib = dib_res?;
     let png_bytes = match png_res {
         Ok(b) => b,
         Err(e) => {
