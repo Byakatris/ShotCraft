@@ -569,7 +569,7 @@ impl WindowsLayeredPresenter {
     fn ensure_size(&mut self, gl: &glow::Context, width: u32, height: u32) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        if self.width == w && self.height == h {
+        if self.width == w && self.height == h && !self.dib_bmp.is_invalid() {
             return Ok(());
         }
         let (new_bmp, new_bits) = create_dib_section(self.mem_dc, w, h)?;

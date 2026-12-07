@@ -160,7 +160,7 @@ mod tests {
         anns.push(step_ann.clone());
         let mut step = 2u32;
         h.push_cmd(AnnotationCommand::Push {
-            ann: step_ann.clone(),
+            ann: step_ann,
             prev_step,
             next_step: 2,
         });
@@ -177,8 +177,8 @@ mod tests {
         anns[1] = line2.clone();
         h.push_cmd(AnnotationCommand::Replace {
             idx: 1,
-            old: line1.clone(),
-            new: line2.clone(),
+            old: line1,
+            new: line2,
         });
 
         for a in &mut anns {

@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use egui::{Color32, ColorImage, Pos2, Rect, Stroke, Vec2};
 use image::RgbaImage;
@@ -12,7 +12,6 @@ use crate::material::draw_rounded_texture_uv;
 use crate::render::{cached_base_font_definitions, GlEguiWindow, WindowChrome};
 
 const FLASH_DURATION_SECS: f32 = 0.68;
-const MIN_FLASH_FRAME_INTERVAL: Duration = Duration::from_micros(1500);
 
 #[derive(Debug, Clone, Copy)]
 pub struct FlashFrame {
@@ -68,7 +67,6 @@ pub struct CaptureFlashWindow {
     accent: Color32,
     badge: Option<String>,
     started_at: Option<Instant>,
-    next_frame_at: Instant,
 }
 
 impl CaptureFlashWindow {
@@ -154,7 +152,6 @@ impl CaptureFlashWindow {
             accent,
             badge,
             started_at: None,
-            next_frame_at: Instant::now(),
         };
         if let Some(initial) = compute_flash_frame(0.0, flash.logical_size) {
             flash.paint_flash_frame(initial);
@@ -168,14 +165,6 @@ impl CaptureFlashWindow {
 
     pub fn window_id(&self) -> WindowId {
         self.gl_win.window_id()
-    }
-
-    pub fn next_frame_at(&self) -> Instant {
-        self.next_frame_at
-    }
-
-    pub fn request_redraw(&self) {
-        self.gl_win.window.request_redraw();
     }
 
     fn sync_logical_size(&mut self) {
@@ -200,7 +189,10 @@ impl CaptureFlashWindow {
         );
 
         let card_tex_id = self.tex.id();
-        let bg_tex_id = self.bg_tex.as_ref().map_or(card_tex_id, |t| t.id());
+        let bg_tex_id = self
+            .bg_tex
+            .as_ref()
+            .map_or(card_tex_id, egui::TextureHandle::id);
         let full_output = self.gl_win.egui_ctx.run(raw_input, |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
             painter.image(
@@ -293,7 +285,9 @@ impl CaptureFlashWindow {
         };
 
         self.paint_flash_frame(frame);
-        self.next_frame_at = Instant::now() + MIN_FLASH_FRAME_INTERVAL;
+        // VSync (`SwapInterval::Wait(1)`) paces every animation frame at native display Hz (60..520+ Hz)
+        // using pure wall-clock elapsed time without OS timer quantization.
+        self.gl_win.window.request_redraw();
         false
     }
 }

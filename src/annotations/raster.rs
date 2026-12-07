@@ -5,10 +5,10 @@ use image::{Rgba, RgbaImage};
 use crate::settings::TextFont;
 
 use super::{
-    callout_anchor, compute_arrow_geometry, contrasting_fg, dash_params, ellipse_points, font_for,
-    measure_line_width, rect_corner_radius, sample_dashed_polyline, smooth_chaikin,
-    text_box_and_content_rects, to_rgba, Annotation, MARKER_ALPHA, MARKER_WIDTH_MULT,
-    TEXT_BG_EXPAND, TEXT_BG_RADIUS,
+    callout_anchor, compute_arrow_geometry, contrasting_fg, dash_params, egui_px_scale,
+    ellipse_points, font_for, rect_corner_radius, sample_dashed_polyline, smooth_chaikin,
+    text_blur_rect, text_box_and_content_rects, to_rgba, Annotation, MARKER_ALPHA,
+    MARKER_WIDTH_MULT, TEXT_BG_RADIUS,
 };
 
 /// Crop the captured screenshot to `selection` and rasterize all annotations in exact Z-order.
@@ -167,11 +167,8 @@ pub fn render_export(
             } => {
                 let layout =
                     text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size);
-                let box_r = layout.box_rect;
                 let text_only_r = layout.content_rect;
-                let wrapped_lines = layout.wrapped_lines;
-                let content_sz = layout.measured_size;
-                let bg = text_only_r.expand(TEXT_BG_EXPAND);
+                let bg = text_blur_rect(text_only_r, *size);
                 let (bx0, by0) = to_px(bg.min);
                 let (bx1, by1) = to_px(bg.max);
                 smooth_blur_rounded_region(
@@ -198,31 +195,13 @@ pub fn render_export(
                         scale_factor,
                     );
                 }
-                let h_frac = placement.h_align_frac();
-                let v_frac = placement.v_align_frac();
-                let text_top_logical =
-                    box_r.top() + (box_r.height() - content_sz.y).max(0.0) * v_frac;
-                let line_step_logical = content_sz.y / wrapped_lines.len().max(1) as f32;
-                let shadow_px = scale_factor.max(1.0);
-                for (li, line) in wrapped_lines.iter().enumerate() {
-                    let lw = measure_line_width(line, *size, *font);
-                    let lx = box_r.left() + (box_r.width() - lw).max(0.0) * h_frac;
-                    let ly = text_top_logical + li as f32 * line_step_logical;
-                    let (tx, ty) = to_px(Pos2::new(lx, ly));
-                    raster_text(
-                        &mut out,
-                        tx + shadow_px,
-                        ty + shadow_px,
-                        line,
-                        size * scale_factor,
-                        Rgba([0, 0, 0, 110]),
-                        *font,
-                    );
+                for pl in &layout.lines {
+                    let (tx, ty) = to_px(pl.origin);
                     raster_text(
                         &mut out,
                         tx,
                         ty,
-                        line,
+                        &pl.text,
                         size * scale_factor,
                         to_rgba(*color, 255),
                         *font,
@@ -327,7 +306,7 @@ fn raster_text(
     tf: TextFont,
 ) {
     let Some(font) = font_for(tf) else { return };
-    let scale = PxScale::from(px_size * 1.15);
+    let scale = egui_px_scale(font, px_size);
     let scaled = font.as_scaled(scale);
     let line_height = scaled.height() + scaled.line_gap();
     let ascent = scaled.ascent();

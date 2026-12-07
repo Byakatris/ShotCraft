@@ -625,11 +625,11 @@ pub(super) fn resize_window_anchored_top(
     false
 }
 
-pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Option<Result<(), String>> {
+pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), String> {
     let w = img.width();
     let h = img.height();
     if w == 0 || h == 0 {
-        return Some(Err("Cannot copy empty image".to_string()));
+        return Err("Cannot copy empty image".to_string());
     }
 
     // Encode PNG stream in memory for alpha-preserving clipboard consumers (Figma, Discord, browsers)
@@ -640,7 +640,7 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Option<Result<
         FilterType::Sub,
     );
     if let Err(e) = encoder.write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8) {
-        return Some(Err(format!("PNG clipboard encode failed: {e}")));
+        return Err(format!("PNG clipboard encode failed: {e}"));
     }
 
     // Build 32-bit bottom-up DIB for legacy Win32/Paint/Office consumers
@@ -699,14 +699,14 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Option<Result<
         }
     }
     if !opened {
-        return Some(Err("Clipboard is busy (OpenClipboard failed after retries)".to_string()));
+        return Err("Clipboard is busy (OpenClipboard failed after retries)".to_string());
     }
 
     // SAFETY: Clipboard is exclusively open on this thread and closed in all paths below.
-    let res = unsafe {
+    unsafe {
         if let Err(e) = EmptyClipboard() {
             let _ = CloseClipboard();
-            return Some(Err(format!("EmptyClipboard failed: {e}")));
+            return Err(format!("EmptyClipboard failed: {e}"));
         }
 
         match alloc_global_bytes(&dib) {
@@ -714,12 +714,12 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Option<Result<
                 if let Err(e) = SetClipboardData(CF_DIB_FORMAT, Some(HANDLE(h_dib.0))) {
                     let _ = GlobalFree(Some(h_dib));
                     let _ = CloseClipboard();
-                    return Some(Err(format!("SetClipboardData(CF_DIB) failed: {e}")));
+                    return Err(format!("SetClipboardData(CF_DIB) failed: {e}"));
                 }
             }
             Err(e) => {
                 let _ = CloseClipboard();
-                return Some(Err(e));
+                return Err(e);
             }
         }
 
@@ -733,6 +733,5 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Option<Result<
 
         let _ = CloseClipboard();
         Ok(())
-    };
-    Some(res)
+    }
 }

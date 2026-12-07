@@ -57,7 +57,6 @@ pub struct SettingsWindow {
     slot_anim_v: f32,
     slot_anim_t: Instant,
     slot_anim_settled: bool,
-    next_anim_frame: Option<Instant>,
     measured_extra_h: f32,
     applied_win_h: f32,
 }
@@ -251,7 +250,6 @@ impl SettingsWindow {
             slot_anim_v: 0.0,
             slot_anim_t: Instant::now(),
             slot_anim_settled: true,
-            next_anim_frame: None,
             measured_extra_h: 0.0,
             applied_win_h: initial_h,
         })
@@ -288,20 +286,13 @@ impl SettingsWindow {
     }
 
     pub fn next_wakeup_at(&self) -> Option<Instant> {
-        let warn_at = self
-            .ui
+        self.ui
             .hotkey_warning
             .as_ref()
-            .map(|(_, ts)| *ts + Duration::from_secs(4));
-        match (self.next_anim_frame, warn_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, b) => b,
-        }
+            .map(|(_, ts)| *ts + Duration::from_secs(4))
     }
 
     pub fn on_wakeup_tick(&mut self) {
-        self.next_anim_frame = None;
         self.gl_win.window.request_redraw();
     }
 
@@ -407,16 +398,7 @@ impl SettingsWindow {
         }
 
         if self.gl_win.on_window_event(event) {
-            let defer_for_anim = self.next_anim_frame.is_some()
-                && matches!(
-                    event,
-                    WindowEvent::Resized(_)
-                        | WindowEvent::Moved(_)
-                        | WindowEvent::CursorMoved { .. }
-                );
-            if !defer_for_anim {
-                self.gl_win.window.request_redraw();
-            }
+            self.gl_win.window.request_redraw();
         }
 
         if matches!(event, WindowEvent::RedrawRequested) {
@@ -428,7 +410,6 @@ impl SettingsWindow {
 
     fn draw_frame(&mut self, settings: &mut AppSettings) -> SettingsOutcome {
         let frame_start = Instant::now();
-        self.next_anim_frame = None;
         self.gl_win.make_current();
         if let Some((_, ts)) = &self.ui.hotkey_warning
             && ts.elapsed() > Duration::from_secs(4)
@@ -548,21 +529,14 @@ impl SettingsWindow {
             full_output,
         );
 
-        if slot_animating {
-            let target_next = frame_start + Duration::from_millis(16);
-            if need_size_sync {
-                self.gl_win.window.request_redraw();
-            } else {
-                // Always yield back to the OS run loop (at least 4 ms) so CoreAnimation
-                // commits every resized frame instead of coalescing rapid setFrame calls.
-                self.next_anim_frame =
-                    Some(target_next.max(Instant::now() + Duration::from_millis(4)));
-            }
-        } else if outcome != SettingsOutcome::KeepOpen
+        if slot_animating
+            || outcome != SettingsOutcome::KeepOpen
             || self.ui.recording.is_some()
             || needs_repaint
             || need_size_sync
         {
+            // Driven by native VSync (`SwapInterval::Wait(1)`) and analytical wall-clock spring
+            // physics so animations run smoothly at full monitor refresh rate (60..520+ Hz).
             self.gl_win.window.request_redraw();
         }
 
@@ -1771,8 +1745,7 @@ fn step_angle_preset(cur: u16, steps: isize) -> u16 {
         .iter()
         .enumerate()
         .min_by_key(|(_, p)| p.abs_diff(cur))
-        .map(|(i, _)| i as isize)
-        .unwrap_or(8);
+        .map_or(8, |(i, _)| i as isize);
     let next_idx = (cur_idx + steps).clamp(0, (PRESETS.len() - 1) as isize) as usize;
     PRESETS[next_idx]
 }

@@ -311,7 +311,3 @@ pub(super) fn list_platform_windows(_screen: &CapturedScreen) -> Option<Vec<Wind
 pub(super) fn capture_monitor_fast(_x: i32, _y: i32, _w: u32, _h: u32) -> Option<RgbaImage> {
     None
 }
-
-pub(super) fn copy_image_windows_multi_format(_img: &RgbaImage) -> Option<Result<(), String>> {
-    None
-}

@@ -210,7 +210,8 @@ pub fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<RgbaImage>
     imp::capture_monitor_fast(x, y, w, h)
 }
 
-pub fn copy_image_windows_multi_format(img: &RgbaImage) -> Option<Result<(), String>> {
+#[cfg(target_os = "windows")]
+pub fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), String> {
     imp::copy_image_windows_multi_format(img)
 }
 

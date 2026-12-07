@@ -874,10 +874,10 @@ fn paint_annotations_headless_emits_dashed_segments_and_callout_handles() {
         });
     });
 
-    // At least: dashed segments (>2), text pill + arrow + shadow + text, selection rect + 2x2 handle circles
+    // At least: dashed segments (>2), text pill + arrow + text, selection rect + 2x2 handle circles
     assert!(
-        full_output.shapes.len() >= 12,
-        "expected >= 12 GPU shapes, got {}",
+        full_output.shapes.len() >= 11,
+        "expected >= 11 GPU shapes, got {}",
         full_output.shapes.len()
     );
 }
@@ -1097,4 +1097,252 @@ fn bake_text_blur_patch_crops_and_smooths_only_target_region() {
     assert_eq!(patch.size, [40, 24]);
     let center = patch.pixels[patch.size[0] * 12 + 20];
     assert!((center.r() as i32 - 100).abs() <= 15, "got {center:?}");
+}
+
+#[test]
+fn text_renders_clean_without_drop_shadow() {
+    let white = Rgba([255, 255, 255, 255]);
+    let src = RgbaImage::from_pixel(320, 120, white);
+    let anns = vec![Annotation::Text {
+        pos: Pos2::new(40.0, 30.0),
+        text: "ось тут".to_string(),
+        color: Color32::from_rgb(0, 120, 255),
+        size: 36.0,
+        arrow_to: None,
+        thickness: 8.0,
+        placement: TextPlacement::LeftTop,
+        font: TextFont::Roboto,
+        box_size: None,
+    }];
+    let out = render_export(
+        &src,
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 120.0)),
+        1.0,
+        &anns,
+    );
+
+    let mut tinted = 0usize;
+    for y in 0..120u32 {
+        for x in 0..320u32 {
+            let p = *out.get_pixel(x, y);
+            if p != white {
+                tinted += 1;
+                // Pure white-to-blue blend always keeps B == 255 and R <= G <= B;
+                // any dark/gray drop shadow would pull B below 255.
+                assert_eq!(
+                    p[2], 255,
+                    "unexpected dark shadow pixel at ({x},{y}): {p:?}"
+                );
+                assert!(
+                    p[0] <= p[1] && p[1] <= p[2],
+                    "non-blue pixel at ({x},{y}): {p:?}"
+                );
+            }
+        }
+    }
+    assert!(tinted > 100, "expected rendered text pixels, got {tinted}");
+}
+
+#[test]
+fn text_blur_tightly_wraps_glyph_pixels_for_all_placements_and_fonts() {
+    let placements = [
+        TextPlacement::LeftTop,
+        TextPlacement::CenterTop,
+        TextPlacement::RightTop,
+        TextPlacement::RightCenter,
+        TextPlacement::RightBottom,
+        TextPlacement::CenterBottom,
+        TextPlacement::LeftBottom,
+        TextPlacement::LeftCenter,
+    ];
+    let mut checker = RgbaImage::new(640, 260);
+    for y in 0..260u32 {
+        for x in 0..640u32 {
+            let v = if (x + y) % 2 == 0 { 20u8 } else { 220u8 };
+            checker.put_pixel(x, y, Rgba([v, v, v, 255]));
+        }
+    }
+    let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 260.0));
+    let text_color = Color32::from_rgb(0, 255, 0);
+
+    for font in TextFont::ALL {
+        for &placement in &placements {
+            let size = 34.0_f32;
+            let ann = Annotation::Text {
+                pos: Pos2::new(320.0, 130.0),
+                text: "ілшумишушоиш".to_string(),
+                color: text_color,
+                size,
+                arrow_to: None,
+                thickness: 9.0,
+                placement,
+                font,
+                box_size: None,
+            };
+            let out = render_export(&checker, bounds, 1.0, std::slice::from_ref(&ann));
+
+            let mut text_bbox = Rect::NOTHING;
+            let mut blur_bbox = Rect::NOTHING;
+            for y in 0..260u32 {
+                for x in 0..640u32 {
+                    let p = *out.get_pixel(x, y);
+                    let s = *checker.get_pixel(x, y);
+                    if p != s {
+                        let pt = Pos2::new(x as f32, y as f32);
+                        blur_bbox.extend_with(pt);
+                        // Green text pixels have G clearly above R and B; grayscale blur has R == G == B.
+                        if p[1] as i32 - p[0] as i32 > 15 {
+                            text_bbox.extend_with(pt);
+                        }
+                    }
+                }
+            }
+            assert!(
+                text_bbox.is_positive() && blur_bbox.is_positive(),
+                "font={font:?} placement={placement:?}: missing text or blur"
+            );
+
+            let pad_x = (size * 0.22).clamp(6.0, 12.0);
+            let pad_y = (size * 0.18).clamp(5.0, 10.0);
+            let left_m = text_bbox.min.x - blur_bbox.min.x;
+            let right_m = blur_bbox.max.x - text_bbox.max.x;
+            let top_m = text_bbox.min.y - blur_bbox.min.y;
+            let bot_m = blur_bbox.max.y - text_bbox.max.y;
+
+            assert!(
+                (left_m - pad_x).abs() <= 2.5 && (right_m - pad_x).abs() <= 2.5,
+                "font={font:?} placement={placement:?}: horizontal margins ({left_m:.1}, {right_m:.1}) drifted from expected pad_x={pad_x:.1}"
+            );
+            assert!(
+                (top_m - pad_y).abs() <= 2.5 && (bot_m - pad_y).abs() <= 2.5,
+                "font={font:?} placement={placement:?}: vertical margins ({top_m:.1}, {bot_m:.1}) drifted from expected pad_y={pad_y:.1}"
+            );
+        }
+    }
+}
+
+#[test]
+fn text_gpu_vs_cpu_parity_across_placements_and_fonts() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let placements = [
+        TextPlacement::LeftTop,
+        TextPlacement::CenterTop,
+        TextPlacement::RightTop,
+        TextPlacement::RightCenter,
+        TextPlacement::RightBottom,
+        TextPlacement::CenterBottom,
+        TextPlacement::LeftBottom,
+        TextPlacement::LeftCenter,
+    ];
+    let fonts_to_test = [
+        TextFont::Roboto,
+        TextFont::Arial,
+        TextFont::TimesNewRoman,
+        TextFont::SanFrancisco,
+        TextFont::CourierNew,
+        TextFont::GostTypeAU,
+    ];
+
+    let ctx = egui::Context::default();
+    let mut font_defs = egui::FontDefinitions::default();
+    font_defs.font_data.insert(
+        "roboto_m3".to_owned(),
+        Arc::new(egui::FontData::from_static(ROBOTO_FONT_BYTES)),
+    );
+    for tf in fonts_to_test {
+        let fam = egui::FontFamily::Name(tf.egui_family().into());
+        if tf == TextFont::Roboto {
+            font_defs
+                .families
+                .entry(fam)
+                .or_default()
+                .push("roboto_m3".to_owned());
+        } else if let Some(fd) = tf.cached_egui_font_data() {
+            let key = tf.egui_family().to_owned();
+            font_defs.font_data.insert(key.clone(), fd);
+            font_defs.families.entry(fam).or_default().push(key);
+        } else {
+            font_defs
+                .families
+                .entry(fam)
+                .or_default()
+                .push("roboto_m3".to_owned());
+        }
+    }
+    ctx.set_fonts(font_defs);
+
+    let mut checker = RgbaImage::new(640, 260);
+    for y in 0..260u32 {
+        for x in 0..640u32 {
+            let v = if (x / 4 + y / 4) % 2 == 0 { 25u8 } else { 85u8 };
+            checker.put_pixel(x, y, Rgba([v, v, v, 255]));
+        }
+    }
+    let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 260.0));
+    let empty_blurs = HashMap::new();
+
+    for tf in fonts_to_test {
+        for &placement in &placements {
+            let ann = Annotation::Text {
+                pos: Pos2::new(320.0, 130.0),
+                text: "ілшумишушоиш\nДругий рядок".to_string(),
+                color: Color32::WHITE,
+                size: 28.0,
+                arrow_to: None,
+                thickness: 6.0,
+                placement,
+                font: tf,
+                box_size: None,
+            };
+            let single = [ann];
+            let raw_input = egui::RawInput {
+                screen_rect: Some(bounds),
+                ..Default::default()
+            };
+            let full_output = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        paint_annotations(
+                            ui.painter(),
+                            &single,
+                            None,
+                            None,
+                            Vec2::ZERO,
+                            1.0,
+                            &empty_blurs,
+                            Color32::from_rgb(94, 234, 212),
+                            None,
+                        );
+                    });
+            });
+            let clipped = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+            let mut gpu_bbox = Rect::NOTHING;
+            for prim in clipped {
+                if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+                    for v in &mesh.vertices {
+                        gpu_bbox.extend_with(v.pos);
+                    }
+                }
+            }
+            let out = render_export(&checker, bounds, 1.0, &single);
+            let mut cpu_bbox = Rect::NOTHING;
+            for y in 0..260u32 {
+                for x in 0..640u32 {
+                    if out.get_pixel(x, y) != checker.get_pixel(x, y) {
+                        cpu_bbox.extend_with(Pos2::new(x as f32, y as f32));
+                    }
+                }
+            }
+            assert!(
+                (gpu_bbox.min.x - cpu_bbox.min.x).abs() <= 3.0
+                    && (gpu_bbox.min.y - cpu_bbox.min.y).abs() <= 3.0
+                    && (gpu_bbox.max.x - cpu_bbox.max.x).abs() <= 3.0
+                    && (gpu_bbox.max.y - cpu_bbox.max.y).abs() <= 3.0,
+                "font={tf:?} placement={placement:?}: GPU {gpu_bbox:?} vs CPU {cpu_bbox:?}"
+            );
+        }
+    }
 }

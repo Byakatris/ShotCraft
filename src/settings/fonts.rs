@@ -198,6 +198,9 @@ impl TextFont {
             };
             if !file.is_empty() {
                 paths.push(windows_fonts_dir().join(file));
+                if let Some(local) = dirs::data_local_dir() {
+                    paths.push(local.join("Microsoft\\Windows\\Fonts").join(file));
+                }
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -254,6 +257,7 @@ impl TextFont {
         paths
     }
 
+    #[cfg(target_os = "linux")]
     fn fontdb_families(self) -> &'static [&'static str] {
         match self {
             Self::Roboto | Self::GostTypeAU => &[],
@@ -273,6 +277,7 @@ impl TextFont {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn resolve_via_fontdb(self) -> Option<Vec<u8>> {
         let wanted = self.fontdb_families();
         if wanted.is_empty() {
@@ -296,7 +301,7 @@ impl TextFont {
         db.with_face_data(id, |data, _| data.to_vec())
     }
 
-    /// Read the first available system font file for this variant (direct paths first, `fontdb` fallback).
+    /// Read the first available system font file for this variant (direct paths first, `fontdb` fallback on Linux).
     pub fn resolve_font_bytes(self) -> Option<Vec<u8>> {
         if let Some(bytes) = self
             .system_paths()
@@ -305,7 +310,14 @@ impl TextFont {
         {
             return Some(bytes);
         }
-        self.resolve_via_fontdb()
+        #[cfg(target_os = "linux")]
+        {
+            self.resolve_via_fontdb()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
 
     /// Process-wide cached `egui::FontData` per `TextFont` so overlay windows never re-read font files from disk.
@@ -325,7 +337,6 @@ impl TextFont {
 fn windows_fonts_dir() -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     root.join("Fonts")
 }

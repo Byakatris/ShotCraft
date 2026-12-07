@@ -23,15 +23,19 @@ pub const ROBOTO_FONT_BYTES: &[u8] = include_bytes!("../../assets/Roboto-Medium.
 /// Shared visual constants used by both live GPU preview (`paint.rs`) and CPU export (`raster.rs`).
 pub(crate) const MARKER_ALPHA: u8 = 105;
 pub(crate) const MARKER_WIDTH_MULT: f32 = 3.8;
-pub(crate) const TEXT_BG_EXPAND: f32 = 6.0;
 pub(crate) const TEXT_BG_RADIUS: f32 = 8.0;
 pub(crate) const ARROW_HEAD_HALF_WIDTH_RATIO: f32 = 0.62;
+
+pub struct PositionedLine {
+    pub text: String,
+    pub origin: Pos2,
+    pub width: f32,
+}
 
 pub struct TextLayout {
     pub box_rect: Rect,
     pub content_rect: Rect,
-    pub wrapped_lines: Vec<String>,
-    pub measured_size: Vec2,
+    pub lines: Vec<PositionedLine>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -290,7 +294,9 @@ impl Annotation {
             } => {
                 let layout =
                     text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size);
-                let mut r = layout.box_rect.union(layout.content_rect);
+                let mut r = layout
+                    .box_rect
+                    .union(text_blur_rect(layout.content_rect, *size));
                 if let Some(target) = arrow_to {
                     r.extend_with(text_drag_handle(layout.content_rect));
                     r.extend_with(*target);
@@ -340,7 +346,9 @@ impl Annotation {
                 let layout =
                     text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size);
                 if layout.box_rect.expand(6.0).contains(p)
-                    || layout.content_rect.expand(8.0).contains(p)
+                    || text_blur_rect(layout.content_rect, *size)
+                        .expand(4.0)
+                        .contains(p)
                 {
                     return true;
                 }
@@ -667,9 +675,29 @@ pub(super) fn font_for(tf: TextFont) -> Option<&'static FontArc> {
     .as_ref()
 }
 
+/// Match `epaint`'s exact `ab_glyph` pixel-scale conversion (`height_unscaled / units_per_em`)
+/// so GPU preview (`egui`), blur baking, and CPU export (`raster_text`) share identical font metrics
+/// across all system fonts.
+pub(super) fn egui_px_scale(font: &FontArc, size: f32) -> PxScale {
+    let scaling = font
+        .units_per_em()
+        .filter(|&u| u > 0.0)
+        .map_or(1.15, |u| font.height_unscaled() / u);
+    PxScale::from(size * scaling)
+}
+
+pub(super) fn text_line_height(size: f32, tf: TextFont) -> f32 {
+    if let Some(font) = font_for(tf) {
+        let scaled = font.as_scaled(egui_px_scale(font, size));
+        (scaled.height() + scaled.line_gap()).max(size)
+    } else {
+        size * 1.25
+    }
+}
+
 pub(super) fn measure_line_width(line: &str, size: f32, tf: TextFont) -> f32 {
     if let Some(font) = font_for(tf) {
-        let scale = PxScale::from(size * 1.15);
+        let scale = egui_px_scale(font, size);
         let scaled = font.as_scaled(scale);
         let mut w = 0.0_f32;
         let mut prev_id = None;
@@ -684,6 +712,45 @@ pub(super) fn measure_line_width(line: &str, size: f32, tf: TextFont) -> f32 {
         return w;
     }
     line.chars().count() as f32 * size * 0.72
+}
+
+/// Tight pixel/ink bounding box of all outlined glyphs across `lines`.
+fn compute_glyph_ink_rect(lines: &[PositionedLine], size: f32, tf: TextFont) -> Option<Rect> {
+    let font = font_for(tf)?;
+    let scale = egui_px_scale(font, size);
+    let scaled = font.as_scaled(scale);
+    let ascent = scaled.ascent();
+
+    let mut ink = Rect::NOTHING;
+    for pl in lines {
+        let mut cursor_x = pl.origin.x;
+        let baseline_y = pl.origin.y + ascent;
+        let mut prev_id = None;
+        for ch in pl.text.chars() {
+            let gid = font.glyph_id(ch);
+            if let Some(prev) = prev_id {
+                cursor_x += scaled.kern(prev, gid);
+            }
+            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bb = outlined.px_bounds();
+                if bb.width() > 0.0 && bb.height() > 0.0 {
+                    ink.extend_with(Pos2::new(bb.min.x, bb.min.y));
+                    ink.extend_with(Pos2::new(bb.max.x, bb.max.y));
+                }
+            }
+            cursor_x += scaled.h_advance(gid);
+            prev_id = Some(gid);
+        }
+    }
+    ink.is_positive().then_some(ink)
+}
+
+/// Backdrop blur pill rect derived directly from the tight glyph ink bounds with symmetric padding.
+pub fn text_blur_rect(content_rect: Rect, font_size: f32) -> Rect {
+    let pad_x = (font_size * 0.22).clamp(6.0, 12.0);
+    let pad_y = (font_size * 0.18).clamp(5.0, 10.0);
+    content_rect.expand2(Vec2::new(pad_x, pad_y))
 }
 
 fn push_wrapped_chunk(
@@ -712,12 +779,7 @@ pub fn wrap_text_lines(
     tf: TextFont,
     wrap_width: Option<f32>,
 ) -> (Vec<String>, Vec2) {
-    let line_height = if let Some(font) = font_for(tf) {
-        let scaled = font.as_scaled(PxScale::from(size * 1.15));
-        (scaled.height() + scaled.line_gap()).max(size * 1.25)
-    } else {
-        size * 1.25
-    };
+    let line_height = text_line_height(size, tf);
 
     let mut out_lines: Vec<String> = Vec::new();
     let max_w = wrap_width.map(|w| w.max(24.0));
@@ -768,11 +830,11 @@ pub fn wrap_text_lines(
         Some(w) => w.max(24.0),
         None => content_max_w.max(24.0),
     };
-    let box_h = out_lines.len() as f32 * line_height + 4.0;
+    let box_h = (out_lines.len() as f32 * line_height).max(size);
     (out_lines, Vec2::new(box_w, box_h))
 }
 
-/// Compute box rect, tight text-content rect, wrapped lines, and content size in a single pass.
+/// Compute box rect, tight glyph-pixel content rect, exact per-line origins, wrapped lines, and content size in a single pass.
 pub fn text_box_and_content_rects(
     pos: Pos2,
     text: &str,
@@ -783,28 +845,42 @@ pub fn text_box_and_content_rects(
 ) -> TextLayout {
     let wrap_w = box_size.map(|s| s.x);
     let (lines, measured_sz) = wrap_text_lines(text, size, tf, wrap_w);
+    let line_height = text_line_height(size, tf);
+    let total_h = (lines.len().max(1) as f32 * line_height).max(size);
     let final_w = box_size.map_or(measured_sz.x, |s| s.x.max(24.0));
-    let final_h = box_size.map_or(measured_sz.y, |s| s.y.max(measured_sz.y));
+    let final_h = box_size.map_or(total_h, |s| s.y.max(total_h));
     let box_r = placement.box_rect(pos, final_w, final_h);
 
-    let content_w = if box_size.is_some() {
-        lines
-            .iter()
-            .map(|l| measure_line_width(l, size, tf))
-            .fold(0.0_f32, f32::max)
-            .max(20.0)
-    } else {
-        measured_sz.x.max(20.0)
-    };
-    let content_h = measured_sz.y.max(size * 1.25);
-    let left = box_r.left() + (box_r.width() - content_w).max(0.0) * placement.h_align_frac();
-    let top = box_r.top() + (box_r.height() - content_h).max(0.0) * placement.v_align_frac();
-    let content_r = Rect::from_min_size(Pos2::new(left, top), Vec2::new(content_w, content_h));
+    let h_frac = placement.h_align_frac();
+    let v_frac = placement.v_align_frac();
+    let text_top = box_r.top() + (box_r.height() - total_h) * v_frac;
+
+    let mut positioned = Vec::with_capacity(lines.len());
+    let mut max_line_w = 0.0_f32;
+    for (li, line) in lines.iter().enumerate() {
+        let lw = measure_line_width(line, size, tf);
+        max_line_w = max_line_w.max(lw);
+        let lx = box_r.left() + (box_r.width() - lw) * h_frac;
+        let ly = text_top + li as f32 * line_height;
+        positioned.push(PositionedLine {
+            text: line.clone(),
+            origin: Pos2::new(lx, ly),
+            width: lw,
+        });
+    }
+
+    let fallback_w = max_line_w.max(20.0);
+    let fallback_left = box_r.left() + (box_r.width() - fallback_w) * h_frac;
+    let fallback_r = Rect::from_min_size(
+        Pos2::new(fallback_left, text_top),
+        Vec2::new(fallback_w, total_h),
+    );
+    let content_r = compute_glyph_ink_rect(&positioned, size, tf).unwrap_or(fallback_r);
+
     TextLayout {
         box_rect: box_r,
         content_rect: content_r,
-        wrapped_lines: lines,
-        measured_size: Vec2::new(content_w, content_h),
+        lines: positioned,
     }
 }
 

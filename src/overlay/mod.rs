@@ -20,7 +20,7 @@ use crate::annotations::history::{AnnotationCommand, UndoHistory};
 use crate::annotations::history::MAX_UNDO_STEPS;
 use crate::annotations::{
     bake_blur_patch, blur_radius_for_thickness, paint_annotations, render_export,
-    step_radius_for_thickness, text_blur_radius_for_thickness, text_content_rect,
+    step_radius_for_thickness, text_blur_radius_for_thickness, text_blur_rect, text_content_rect,
     text_font_size_for_thickness, Annotation, TextPlacement, Tool,
 };
 use crate::capture::{
@@ -699,7 +699,7 @@ impl OverlayShared {
                     ..
                 } if !self.live_draw => {
                     let text_r = text_content_rect(*pos, text, *size, *placement, *font, *box_size);
-                    let bg = text_r.expand(6.0);
+                    let bg = text_blur_rect(text_r, *size);
                     let radius = text_blur_radius_for_thickness(*thickness);
                     if let Some(img) = self.bake_patch(bg, radius, false, &self.annotations[..idx])
                     {
@@ -1099,18 +1099,19 @@ impl OverlayPane {
         id
     }
 
-    fn sync_pending_text_blur(
-        &mut self,
+    fn sync_pending_text_blur_cache(
+        ctx: &egui::Context,
+        cache: &mut Option<PendingTextBlurCache>,
         shared: &OverlayShared,
         live_box: Option<Rect>,
     ) -> Option<(Rect, egui::TextureId)> {
         let has_live_bg = !shared.live_draw || shared.has_live_background();
         if !has_live_bg {
-            self.pending_text_blur = None;
+            *cache = None;
             return None;
         }
         let Some(live_box) = live_box else {
-            self.pending_text_blur = None;
+            *cache = None;
             return None;
         };
         let key = (
@@ -1120,7 +1121,7 @@ impl OverlayPane {
             live_box.max.y.round() as i32,
             shared.blur.revision,
         );
-        if let Some((cached_key, cached_rect, ref tex)) = self.pending_text_blur
+        if let Some((cached_key, cached_rect, ref tex)) = *cache
             && cached_key == key
         {
             return Some((cached_rect, tex.id()));
@@ -1130,13 +1131,13 @@ impl OverlayPane {
             _ => shared.tools.thickness,
         };
         let img = shared.bake_text_blur_for_rect(live_box, thick)?;
-        let tex = self.gl_win.egui_ctx.load_texture(
+        let tex = ctx.load_texture(
             "pending_text_blur",
             egui::ImageData::Color(img),
             egui::TextureOptions::LINEAR,
         );
         let id = tex.id();
-        self.pending_text_blur = Some((key, live_box, tex));
+        *cache = Some((key, live_box, tex));
         Some((live_box, id))
     }
 
@@ -1170,10 +1171,6 @@ impl OverlayPane {
         } else {
             Some(self.ensure_sharp_texture(shared))
         };
-        let editor_metrics =
-            toolbar::compute_pending_editor_metrics(&self.gl_win.egui_ctx, shared);
-        let pending_blur_tex =
-            self.sync_pending_text_blur(shared, editor_metrics.as_ref().map(|(_, b)| *b));
         self.sync_blur_textures(shared);
 
         let raw_input = self.gl_win.take_egui_input();
@@ -1198,6 +1195,7 @@ impl OverlayPane {
         }
 
         let blur_patch_ids = &self.blur_tex_ids;
+        let pending_text_blur = &mut self.pending_text_blur;
         let win_sel_anim_active = &mut self.win_sel_anim_active;
         let global_to_local = |global: Pos2| -> Pos2 {
             let shifted = global - mon_offset;
@@ -1249,6 +1247,20 @@ impl OverlayPane {
                 shared.input.last_edited_idx = None;
                 shared.rebake_blurs_from(idx);
             }
+
+            let editor_metrics = toolbar::compute_pending_editor_metrics(
+                ctx,
+                shared,
+                local_rect,
+                offset,
+                view_scale,
+            );
+            let pending_blur_tex = Self::sync_pending_text_blur_cache(
+                ctx,
+                pending_text_blur,
+                shared,
+                editor_metrics.as_ref().map(|(_, b)| *b),
+            );
 
             // 1. Canvas + selection + annotations + pointer handling
             egui::CentralPanel::default()
@@ -1449,6 +1461,7 @@ impl OverlayPane {
                         painter,
                         shared,
                         editor_metrics.as_ref().map(|(m, _)| m),
+                        local_rect,
                         offset,
                         view_scale,
                         pending_blur_tex,
@@ -1833,5 +1846,141 @@ mod tests {
         s.status_error = Some(("err".into(), ts));
         let expiry = s.status_error.as_ref().map(|(_, t)| *t + Duration::from_secs(5));
         assert_eq!(expiry, Some(ts + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn inline_text_editor_resizes_in_same_frame_without_wrap_jitter() {
+        let local_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        for placement in [
+            TextPlacement::LeftTop,
+            TextPlacement::CenterTop,
+            TextPlacement::RightBottom,
+        ] {
+            let ctx = egui::Context::default();
+            configure_m3_style(&ctx, TextFont::Roboto);
+            let mut s = test_shared();
+            s.tools.thickness = 20.0; // max 57px font size — widest possible glyphs
+            s.input.pending_text = Some(PendingText {
+                pos: Pos2::new(600.0, 400.0),
+                arrow_to: None,
+                placement,
+                buf: String::new(),
+                just_opened: true,
+                original: None,
+            });
+
+            // Frame 0: open & focus editor
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(local_rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let metrics = toolbar::compute_pending_editor_metrics(
+                        ctx,
+                        &s,
+                        local_rect,
+                        Vec2::ZERO,
+                        1.0,
+                    );
+                    toolbar::draw_inline_text_editor(
+                        ctx,
+                        &mut s,
+                        metrics.as_ref().map(|(m, _)| m),
+                        local_rect,
+                        Vec2::ZERO,
+                        1.0,
+                    );
+                },
+            );
+            let initial_h = toolbar::compute_pending_editor_metrics(
+                &ctx,
+                &s,
+                local_rect,
+                Vec2::ZERO,
+                1.0,
+            )
+            .unwrap()
+            .0
+            .box_h;
+
+            // Type wide Cyrillic characters one by one and verify:
+            // 1) 2-pass same-frame resize completes within the single `ctx.run`
+            // 2) Height NEVER jumps to 2 lines (no false wrapping)
+            // 3) Width strictly increases and anchor edge stays locked
+            let mut prev_w = 0.0_f32;
+            for ch in ["ш", "щ", "м", "ю"] {
+                let mut final_rect = Rect::NOTHING;
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(local_rect),
+                        events: vec![egui::Event::Text(ch.to_string())],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let metrics = toolbar::compute_pending_editor_metrics(
+                            ctx,
+                            &s,
+                            local_rect,
+                            Vec2::ZERO,
+                            1.0,
+                        );
+                        if let (Some(p), Some((m, _))) = (&s.input.pending_text, &metrics) {
+                            final_rect = toolbar::pending_editor_local_rect(
+                                p,
+                                m,
+                                local_rect,
+                                Vec2::ZERO,
+                                1.0,
+                            );
+                        }
+                        toolbar::draw_inline_text_editor(
+                            ctx,
+                            &mut s,
+                            metrics.as_ref().map(|(m, _)| m),
+                            local_rect,
+                            Vec2::ZERO,
+                            1.0,
+                        );
+                    },
+                );
+                assert_eq!(
+                    out.platform_output.num_completed_passes, 2,
+                    "placement={placement:?} ch={ch}: expected 2-pass same-frame relayout"
+                );
+                let after = toolbar::compute_pending_editor_metrics(
+                    &ctx,
+                    &s,
+                    local_rect,
+                    Vec2::ZERO,
+                    1.0,
+                )
+                .unwrap()
+                .0;
+                assert!(
+                    (after.box_h - initial_h).abs() < 1.0,
+                    "placement={placement:?} ch={ch}: height bounced from {initial_h} to {}",
+                    after.box_h
+                );
+                assert!(
+                    after.box_w > prev_w,
+                    "placement={placement:?} ch={ch}: expected width growth ({} > {prev_w})",
+                    after.box_w
+                );
+                prev_w = after.box_w;
+                assert!(final_rect.is_positive());
+                match placement {
+                    TextPlacement::LeftTop => assert!((final_rect.left() - 600.0).abs() <= 1.0),
+                    TextPlacement::CenterTop => {
+                        assert!((final_rect.center().x - 600.0).abs() <= 1.0)
+                    }
+                    TextPlacement::RightBottom => {
+                        assert!((final_rect.right() - 600.0).abs() <= 1.0);
+                        assert!((final_rect.bottom() - 400.0).abs() <= 1.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }

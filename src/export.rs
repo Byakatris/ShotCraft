@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "windows"))]
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -6,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
+#[cfg(not(target_os = "windows"))]
 use std::time::Duration;
 
+#[cfg(not(target_os = "windows"))]
 use arboard::{Clipboard, ImageData};
 use chrono::{DateTime, Local};
 use image::codecs::jpeg::JpegEncoder;
@@ -16,7 +19,9 @@ use image::codecs::webp::WebPEncoder;
 use image::{ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 
-use crate::{diagnostics, platform};
+use crate::diagnostics;
+#[cfg(target_os = "windows")]
+use crate::platform;
 
 static PENDING_SAVES: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 static PENDING_PATHS: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
@@ -98,7 +103,9 @@ fn reserve_staged_screenshot_paths(
         .open(&part_path)
         .map_err(|e| format!("Failed to create temp file in {}: {e}", dir.display()))?;
 
-    let mut guard = PENDING_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = PENDING_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let set = guard.get_or_insert_with(HashSet::new);
     for idx in 0..10_000u32 {
         let filename = if idx == 0 {
@@ -119,7 +126,9 @@ fn reserve_staged_screenshot_paths(
 }
 
 fn release_pending_path(path: &Path) {
-    let mut guard = PENDING_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = PENDING_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(set) = guard.as_mut() {
         set.remove(path);
     }
@@ -231,31 +240,34 @@ pub fn wait_pending_saves() {
 
 /// Copy an RGBA image to the system clipboard with busy-clipboard retries and multi-format support on Windows.
 pub fn copy_to_clipboard(img: &RgbaImage) -> Result<(), String> {
-    if let Some(win_res) = platform::copy_image_windows_multi_format(img) {
-        return win_res;
+    #[cfg(target_os = "windows")]
+    {
+        platform::copy_image_windows_multi_format(img)
     }
-
-    let mut last_err = String::new();
-    for attempt in 0..5 {
-        match Clipboard::new() {
-            Ok(mut clipboard) => {
-                let data = ImageData {
-                    width: img.width() as usize,
-                    height: img.height() as usize,
-                    bytes: Cow::Borrowed(img.as_raw()),
-                };
-                match clipboard.set_image(data) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => last_err = format!("Failed to copy image: {e}"),
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut last_err = String::new();
+        for attempt in 0..5 {
+            match Clipboard::new() {
+                Ok(mut clipboard) => {
+                    let data = ImageData {
+                        width: img.width() as usize,
+                        height: img.height() as usize,
+                        bytes: Cow::Borrowed(img.as_raw()),
+                    };
+                    match clipboard.set_image(data) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => last_err = format!("Failed to copy image: {e}"),
+                    }
                 }
+                Err(e) => last_err = format!("Clipboard error: {e}"),
             }
-            Err(e) => last_err = format!("Clipboard error: {e}"),
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
         }
-        if attempt < 4 {
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        Err(last_err)
     }
-    Err(last_err)
 }
 
 #[cfg(test)]

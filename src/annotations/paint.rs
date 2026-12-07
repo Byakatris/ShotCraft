@@ -9,8 +9,8 @@ use crate::render::MarkerGlState;
 
 use super::{
     callout_anchor, compute_arrow_geometry, contrasting_fg, dash_params, ellipse_points,
-    rect_corner_radius, sample_dashed_polyline, smooth_chaikin, text_box_and_content_rects,
-    Annotation, TextPlacement, MARKER_ALPHA, MARKER_WIDTH_MULT, TEXT_BG_EXPAND, TEXT_BG_RADIUS,
+    rect_corner_radius, sample_dashed_polyline, smooth_chaikin, text_blur_rect,
+    text_box_and_content_rects, Annotation, MARKER_ALPHA, MARKER_WIDTH_MULT, TEXT_BG_RADIUS,
 };
 
 fn emit_aa_disc(
@@ -470,27 +470,8 @@ pub fn paint_annotations(
                 );
                 let layout =
                     text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size);
-                let box_r = layout.box_rect;
                 let content_r = layout.content_rect;
-                let wrapped_lines = layout.wrapped_lines.clone();
-                let measured_sz = layout.measured_size;
-                cached_text_layout = Some(layout);
-                let display_text = wrapped_lines.join("\n");
-                let unscaled_font =
-                    egui::FontId::new(*size, egui::FontFamily::Name(font.egui_family().into()));
-                let galley = painter.layout_no_wrap(display_text, unscaled_font, *color);
-                let actual_w = galley.size().x.max(measured_sz.x).max(20.0);
-                let content_h = galley.size().y.max(measured_sz.y).max(*size * 1.25);
-
-                let h_frac = placement.h_align_frac();
-                let v_frac = placement.v_align_frac();
-                let text_left = box_r.left() + (box_r.width() - actual_w).max(0.0) * h_frac;
-                let text_top = box_r.top() + (box_r.height() - content_h).max(0.0) * v_frac;
-                let galley_r = Rect::from_min_size(
-                    Pos2::new(text_left, text_top),
-                    Vec2::new(actual_w, content_h),
-                );
-                let bg_global = content_r.union(galley_r).expand(TEXT_BG_EXPAND);
+                let bg_global = text_blur_rect(content_r, *size);
                 let bg_local = map_rect(bg_global);
 
                 if !skip_baked && let Some(&patch_tex) = blur_patches.get(&idx) {
@@ -529,35 +510,17 @@ pub fn paint_annotations(
                         view_scale,
                     );
                 }
-                let local_box = map_rect(box_r);
-                let align = match placement {
-                    TextPlacement::LeftTop
-                    | TextPlacement::LeftCenter
-                    | TextPlacement::LeftBottom => egui::Align2::LEFT_TOP,
-                    TextPlacement::CenterTop | TextPlacement::CenterBottom => {
-                        egui::Align2::CENTER_TOP
-                    }
-                    TextPlacement::RightTop
-                    | TextPlacement::RightCenter
-                    | TextPlacement::RightBottom => egui::Align2::RIGHT_TOP,
-                };
-                let anchor_x = local_box.left() + local_box.width() * h_frac;
-                let local_content_h = content_h * view_scale;
-                let anchor_y =
-                    local_box.top() + (local_box.height() - local_content_h).max(0.0) * v_frac;
-                let line_step = local_content_h / wrapped_lines.len().max(1) as f32;
-                let shadow_px = view_scale.max(1.0);
-                for (li, line) in wrapped_lines.iter().enumerate() {
-                    let tp = Pos2::new(anchor_x, anchor_y + li as f32 * line_step);
+                for pl in &layout.lines {
+                    let center_top = map_pt(Pos2::new(pl.origin.x + pl.width * 0.5, pl.origin.y));
                     painter.text(
-                        Pos2::new(tp.x + shadow_px, tp.y + shadow_px),
-                        align,
-                        line,
+                        center_top,
+                        egui::Align2::CENTER_TOP,
+                        &pl.text,
                         font_id.clone(),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                        *color,
                     );
-                    painter.text(tp, align, line, font_id.clone(), *color);
                 }
+                cached_text_layout = Some(layout);
             }
             Annotation::Ellipse {
                 rect,

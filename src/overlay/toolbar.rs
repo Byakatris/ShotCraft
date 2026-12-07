@@ -21,6 +21,37 @@ pub(super) struct PendingEditorMetrics {
     pub(super) orig_wrap: Option<f32>,
 }
 
+const EDITOR_PAD_X: f32 = 6.0;
+const EDITOR_PAD_Y: f32 = 4.0;
+const EDITOR_MAX_WRAP_W: f32 = 640.0;
+
+/// Exact screen-local frame rect shared by both the live blur pill and the `egui::Area` editor,
+/// snapped to whole logical pixels so typing never causes sub-pixel shimmer or frame/blur drift.
+pub(super) fn pending_editor_local_rect(
+    pending: &super::PendingText,
+    m: &PendingEditorMetrics,
+    local_rect: Rect,
+    offset: Vec2,
+    view_scale: f32,
+) -> Rect {
+    let shifted = pending.pos + offset;
+    let local_pt = Pos2::new(shifted.x * view_scale, shifted.y * view_scale);
+    let frame_w = (m.box_w * view_scale).ceil() + EDITOR_PAD_X * 2.0;
+    let frame_h = (m.box_h * view_scale).ceil() + EDITOR_PAD_Y * 2.0;
+    let raw = pending.placement.box_rect(local_pt, frame_w, frame_h);
+    let min_x = raw
+        .min
+        .x
+        .clamp(8.0, (local_rect.max.x - frame_w - 8.0).max(8.0))
+        .round();
+    let min_y = raw
+        .min
+        .y
+        .clamp(8.0, (local_rect.max.y - frame_h - 8.0).max(8.0))
+        .round();
+    Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(frame_w, frame_h))
+}
+
 #[derive(Clone, Copy)]
 enum ToolIconKind {
     Static(fn(&egui::Painter, Rect, Color32)),
@@ -32,6 +63,7 @@ pub(super) fn draw_text_callout_preview(
     painter: &egui::Painter,
     shared: &OverlayShared,
     metrics: Option<&PendingEditorMetrics>,
+    local_rect: Rect,
     offset: Vec2,
     view_scale: f32,
     pending_blur_tex: Option<(Rect, TextureId)>,
@@ -69,10 +101,7 @@ pub(super) fn draw_text_callout_preview(
             );
         }
     } else if let (Some(pending), Some(m)) = (&shared.input.pending_text, metrics) {
-        let frame_w = m.box_w + 12.0;
-        let frame_h = m.box_h + 8.0;
-        let live_box = pending.placement.box_rect(pending.pos, frame_w, frame_h);
-        let bg_local = map_rect(live_box);
+        let bg_local = pending_editor_local_rect(pending, m, local_rect, offset, view_scale);
         if let Some((patch_rect, tex)) = pending_blur_tex {
             draw_rounded_texture_uv(
                 painter,
@@ -80,23 +109,28 @@ pub(super) fn draw_text_callout_preview(
                 patch_rect.size(),
                 Rect::from_min_size(Pos2::ZERO, patch_rect.size()),
                 bg_local,
-                8.0 * view_scale,
+                8.0,
                 Color32::WHITE,
             );
         } else {
             painter.rect_filled(
                 bg_local,
-                8.0 * view_scale,
+                8.0,
                 Color32::from_rgba_unmultiplied(14, 18, 28, 210),
             );
             painter.rect_stroke(
                 bg_local,
-                8.0 * view_scale,
+                8.0,
                 Stroke::new(1.0_f32, Color32::from_white_alpha(38)),
                 egui::StrokeKind::Middle,
             );
         }
         if let Some(target) = pending.arrow_to {
+            let inv_scale = 1.0 / view_scale.max(0.1);
+            let live_box = Rect::from_min_max(
+                Pos2::new(bg_local.min.x * inv_scale, bg_local.min.y * inv_scale) - offset,
+                Pos2::new(bg_local.max.x * inv_scale, bg_local.max.y * inv_scale) - offset,
+            );
             let anchor = callout_anchor(live_box, target);
             let (arrow_thick, arrow_col) = match &pending.original {
                 Some((_, Annotation::Text { thickness, color, .. })) => (*thickness, *color),
@@ -133,26 +167,13 @@ pub(super) fn draw_inline_text_editor(
     if !local_rect.expand(40.0).contains(local_pt) {
         return;
     }
-    let box_w = m.box_w;
-    let box_h = m.box_h;
     let font_size = m.font_size;
     let edit_font = m.edit_font;
     let orig_wrap = m.orig_wrap;
-    let scaled_w = box_w * view_scale;
-    let scaled_h = box_h * view_scale;
-    let frame_w = scaled_w + 12.0;
-    let frame_h = scaled_h + 8.0;
-    let editor_rect = pending.placement.box_rect(local_pt, frame_w, frame_h);
-    let editor_pos = Pos2::new(
-        editor_rect
-            .min
-            .x
-            .clamp(8.0, (local_rect.max.x - frame_w - 8.0).max(8.0)),
-        editor_rect
-            .min
-            .y
-            .clamp(8.0, (local_rect.max.y - frame_h - 8.0).max(8.0)),
-    );
+    let scaled_w = (m.box_w * view_scale).ceil();
+    let scaled_h = (m.box_h * view_scale).ceil();
+    let editor_rect = pending_editor_local_rect(pending, m, local_rect, offset, view_scale);
+    let editor_pos = editor_rect.min;
     let edit_color = match &pending.original {
         Some((_, Annotation::Text { color, .. })) => *color,
         _ => active_color,
@@ -161,8 +182,16 @@ pub(super) fn draw_inline_text_editor(
     let just_opened = pending.just_opened;
     pending.just_opened = false;
 
+    let edit_font_id = egui::FontId::new(
+        font_size * view_scale,
+        egui::FontFamily::Name(edit_font.egui_family().into()),
+    );
+    let wrap_limit = orig_wrap.unwrap_or(EDITOR_MAX_WRAP_W).max(24.0) * view_scale;
+
+    let mut text_changed = false;
     egui::Area::new(egui::Id::new("inline_text_editor"))
         .fixed_pos(editor_pos)
+        .constrain(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::NONE
@@ -174,26 +203,40 @@ pub(super) fn draw_inline_text_editor(
                 ))
                 .stroke(Stroke::new(1.4_f32, shared.theme.accent))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(6, 4))
+                .inner_margin(egui::Margin::symmetric(EDITOR_PAD_X as i8, EDITOR_PAD_Y as i8))
                 .show(ui, |ui| {
-                    ui.set_min_width(scaled_w);
+                    ui.set_min_size(Vec2::new(scaled_w, scaled_h));
                     ui.set_max_width(scaled_w);
+                    let mut layouter = |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+                        let job = egui::text::LayoutJob::simple(
+                            text.to_owned(),
+                            edit_font_id.clone(),
+                            edit_color,
+                            wrap_limit,
+                        );
+                        ui.fonts(|f| f.layout_job(job))
+                    };
                     let edit = egui::TextEdit::multiline(&mut pending.buf)
-                        .desired_width(orig_wrap.map_or(f32::INFINITY, |w| w * view_scale))
+                        .desired_width(scaled_w)
                         .desired_rows(1)
-                        .font(egui::FontId::new(
-                            font_size * view_scale,
-                            egui::FontFamily::Name(edit_font.egui_family().into()),
-                        ))
+                        .margin(egui::Margin::ZERO)
+                        .layouter(&mut layouter)
+                        .font(edit_font_id.clone())
                         .horizontal_align(h_align)
                         .text_color(edit_color)
                         .frame(false);
                     let resp = ui.add(edit);
+                    text_changed = resp.changed();
                     if just_opened {
                         resp.request_focus();
                     }
                 });
         });
+
+    if text_changed {
+        // Re-run layout & blur baking in the same frame so the box grows smoothly without 1-frame jitter.
+        ctx.request_discard("pending_text_changed");
+    }
 }
 
 pub(super) fn draw_floating_toolbar(
@@ -663,6 +706,9 @@ fn m3_divider(ui: &mut egui::Ui, theme: &ThemeColors, vertical_bar: bool) {
 pub(super) fn compute_pending_editor_metrics(
     ctx: &egui::Context,
     shared: &OverlayShared,
+    local_rect: Rect,
+    offset: Vec2,
+    view_scale: f32,
 ) -> Option<(PendingEditorMetrics, Rect)> {
     let pending = shared.input.pending_text.as_ref()?;
     let (font_size, edit_font, orig_wrap) = match &pending.original {
@@ -676,34 +722,35 @@ pub(super) fn compute_pending_editor_metrics(
         ),
     };
     let font_id = egui::FontId::new(font_size, egui::FontFamily::Name(edit_font.egui_family().into()));
-    let galley_sz = ctx.fonts(|f| {
-        if let Some(w) = orig_wrap {
-            f.layout(pending.buf.clone(), font_id, Color32::WHITE, w.max(24.0))
-                .size()
-        } else {
-            f.layout_no_wrap(pending.buf.clone(), font_id, Color32::WHITE)
-                .size()
-        }
+    let wrap_limit = orig_wrap.unwrap_or(EDITOR_MAX_WRAP_W).max(24.0);
+    let (galley_sz, row_h) = ctx.fonts(|f| {
+        let job = egui::text::LayoutJob::simple(
+            pending.buf.clone(),
+            font_id.clone(),
+            Color32::WHITE,
+            wrap_limit,
+        );
+        let g = f.layout_job(job);
+        (g.size(), f.row_height(&font_id))
     });
     let box_w = if let Some(w) = orig_wrap {
         w.max(24.0)
-    } else if pending.buf.is_empty() {
-        10.0
     } else {
-        (galley_sz.x + 14.0).clamp(10.0, 640.0)
+        (galley_sz.x.ceil() + 8.0).clamp(24.0, EDITOR_MAX_WRAP_W)
     };
-    let box_h = galley_sz.y.max(font_size * 1.25);
-    let live_box = pending
-        .placement
-        .box_rect(pending.pos, box_w + 12.0, box_h + 8.0);
-    Some((
-        PendingEditorMetrics {
-            box_w,
-            box_h,
-            font_size,
-            edit_font,
-            orig_wrap,
-        },
-        live_box,
-    ))
+    let box_h = galley_sz.y.max(row_h).ceil();
+    let metrics = PendingEditorMetrics {
+        box_w,
+        box_h,
+        font_size,
+        edit_font,
+        orig_wrap,
+    };
+    let local_box = pending_editor_local_rect(pending, &metrics, local_rect, offset, view_scale);
+    let inv_scale = 1.0 / view_scale.max(0.1);
+    let live_box = Rect::from_min_max(
+        Pos2::new(local_box.min.x * inv_scale, local_box.min.y * inv_scale) - offset,
+        Pos2::new(local_box.max.x * inv_scale, local_box.max.y * inv_scale) - offset,
+    );
+    Some((metrics, live_box))
 }

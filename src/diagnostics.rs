@@ -32,10 +32,10 @@ pub fn open_log_dir() {
 pub fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "<unknown>".to_string());
+        let loc = info.location().map_or_else(
+            || "<unknown>".to_string(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
         let msg = info
             .payload()
             .downcast_ref::<&str>()
@@ -52,14 +52,14 @@ pub fn install_panic_hook() {
 }
 
 fn append_log_entry(path: &Path, level: &str, context: &str, msg: &str) {
-    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = LOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
 
-    let truncate = fs::metadata(path)
-        .map(|m| m.len() > MAX_LOG_BYTES)
-        .unwrap_or(false);
+    let truncate = fs::metadata(path).is_ok_and(|m| m.len() > MAX_LOG_BYTES);
 
     let file = OpenOptions::new()
         .create(true)

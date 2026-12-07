@@ -240,7 +240,7 @@ impl ShotCraftApp {
     }
 
     fn schedule_live_draw_capture(&mut self, kind: PendingCaptureKind) -> bool {
-        let is_live = self.overlay.as_ref().is_some_and(|o| o.is_live_draw());
+        let is_live = self.overlay.as_ref().is_some_and(OverlayWindow::is_live_draw);
         if !is_live {
             return false;
         }
@@ -249,7 +249,7 @@ impl ShotCraftApp {
         let all_excluded = self
             .overlay
             .as_ref()
-            .is_some_and(|o| o.all_excluded_from_capture());
+            .is_some_and(OverlayWindow::all_excluded_from_capture);
 
         if matches!(kind, PendingCaptureKind::LiveBlurRefresh) {
             if let Some(ov) = self.overlay.as_ref() {
@@ -918,50 +918,39 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
             }
         }
 
-        if let Some(flash) = &self.flash {
-            let now = Instant::now();
-            let next = flash.next_frame_at();
-            if now >= next {
-                flash.request_redraw();
-            }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                next.max(now + Duration::from_millis(1)),
-            ));
-        } else {
-            let mut wake_until: Option<Instant> = None;
-            let now = Instant::now();
-            if let Some(overlay) = &self.overlay
-                && let Some(err_expiry) = overlay.next_wakeup_at()
-            {
-                let next_tick = if now >= err_expiry {
-                    overlay.request_all_redraws();
-                    now + Duration::from_millis(16)
-                } else {
-                    err_expiry
-                };
-                wake_until = Some(next_tick);
-            }
-            if let Some(settings_win) = &mut self.settings_win
-                && let Some(warn_expiry) = settings_win.next_wakeup_at()
-            {
-                let next_tick = if now >= warn_expiry {
-                    settings_win.on_wakeup_tick();
-                    now + Duration::from_millis(16)
-                } else {
-                    warn_expiry
-                };
-                wake_until = Some(wake_until.map_or(next_tick, |w| w.min(next_tick)));
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let gtk_tick = Instant::now() + Duration::from_millis(120);
-                wake_until = Some(wake_until.map_or(gtk_tick, |w| w.min(gtk_tick)));
-            }
-            if let Some(deadline) = wake_until {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        let mut wake_until: Option<Instant> = None;
+        let now = Instant::now();
+        if let Some(overlay) = &self.overlay
+            && let Some(err_expiry) = overlay.next_wakeup_at()
+        {
+            let next_tick = if now >= err_expiry {
+                overlay.request_all_redraws();
+                now + Duration::from_millis(16)
             } else {
-                event_loop.set_control_flow(ControlFlow::Wait);
-            }
+                err_expiry
+            };
+            wake_until = Some(next_tick);
+        }
+        if let Some(settings_win) = &mut self.settings_win
+            && let Some(warn_expiry) = settings_win.next_wakeup_at()
+        {
+            let next_tick = if now >= warn_expiry {
+                settings_win.on_wakeup_tick();
+                now + Duration::from_millis(16)
+            } else {
+                warn_expiry
+            };
+            wake_until = Some(wake_until.map_or(next_tick, |w| w.min(next_tick)));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let gtk_tick = Instant::now() + Duration::from_millis(120);
+            wake_until = Some(wake_until.map_or(gtk_tick, |w| w.min(gtk_tick)));
+        }
+        if let Some(deadline) = wake_until {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 
