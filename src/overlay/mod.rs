@@ -29,7 +29,10 @@ use crate::capture::{
 use crate::diagnostics;
 use crate::material::{
     color_from_slider, draw_m3_panel, draw_m3_selection_frame, spring_animate, spring_reset,
-    ThemeColors,
+    with_alpha, ThemeColors,
+};
+use crate::ocr::{
+    self, extract_selected_text, select_all_range, selection_highlight_rects, OcrLine, TextCursor,
 };
 use crate::platform;
 use crate::render::{cached_base_font_definitions, GlEguiWindow, WindowChrome};
@@ -189,6 +192,30 @@ pub(super) struct InteractionState {
     pub(super) pending_text: Option<PendingText>,
 }
 
+pub(super) struct OcrState {
+    pub(super) scanned_rect: Option<Rect>,
+    pub(super) lines: Vec<OcrLine>,
+    pub(super) pending_rx: Option<std::sync::mpsc::Receiver<Result<Vec<OcrLine>, String>>>,
+    pub(super) error: Option<String>,
+    pub(super) sel_anchor: Option<TextCursor>,
+    pub(super) sel_focus: Option<TextCursor>,
+    pub(super) toast: Option<(String, Instant)>,
+}
+
+impl OcrState {
+    pub(super) fn new() -> Self {
+        Self {
+            scanned_rect: None,
+            lines: Vec::new(),
+            pending_rx: None,
+            error: None,
+            sel_anchor: None,
+            sel_focus: None,
+            toast: None,
+        }
+    }
+}
+
 pub(super) struct OverlayShared {
     pub(super) virtual_screen: CapturedScreen,
     pub(super) export_screens: Vec<CapturedScreen>,
@@ -207,6 +234,7 @@ pub(super) struct OverlayShared {
     pub(super) history: UndoHistory,
     pub(super) blur: BlurCache,
     pub(super) input: InteractionState,
+    pub(super) ocr: OcrState,
 }
 
 type PendingTextBlurCache = ((i32, i32, i32, i32, u64), Rect, egui::TextureHandle);
@@ -307,6 +335,7 @@ impl OverlayWindow {
             },
             history: UndoHistory::new(),
             blur: BlurCache::new(),
+            ocr: OcrState::new(),
             input: InteractionState {
                 modifiers: ModifiersState::empty(),
                 mode,
@@ -449,6 +478,14 @@ impl OverlayWindow {
             .status_error
             .as_ref()
             .map(|(_, ts)| *ts + Duration::from_secs(5));
+        if let Some((_, ts)) = &self.shared.ocr.toast {
+            let t = *ts + Duration::from_secs(2);
+            earliest = Some(earliest.map_or(t, |e| e.min(t)));
+        }
+        if self.shared.ocr.pending_rx.is_some() {
+            let t = Instant::now() + Duration::from_millis(40);
+            earliest = Some(earliest.map_or(t, |e| e.min(t)));
+        }
         for p in &self.panes {
             if let Some(t) = p.next_repaint_at {
                 earliest = Some(earliest.map_or(t, |e| e.min(t)));
@@ -458,16 +495,26 @@ impl OverlayWindow {
     }
 
     pub fn on_wakeup_tick(&mut self, now: Instant) {
+        let ocr_done = self.shared.poll_ocr();
         let err_expired = self
             .shared
             .status_error
             .as_ref()
             .is_some_and(|(_, ts)| now >= *ts + Duration::from_secs(5));
-        if err_expired {
+        let toast_expired = self
+            .shared
+            .ocr
+            .toast
+            .as_ref()
+            .is_some_and(|(_, ts)| now >= *ts + Duration::from_secs(2));
+        if ocr_done || err_expired || toast_expired {
             self.request_all_redraws();
             for p in &mut self.panes {
                 p.next_repaint_at = None;
             }
+            return;
+        }
+        if self.shared.ocr.pending_rx.is_some() {
             return;
         }
         for p in &mut self.panes {
@@ -533,6 +580,12 @@ impl OverlayWindow {
             if key_ev.state == ElementState::Pressed && primary_mod && !editing_text {
                 match key_ev.physical_key {
                     PhysicalKey::Code(KeyCode::KeyC) => {
+                        if self.shared.tools.active_tool == Tool::Ocr
+                            && self.shared.copy_selected_ocr_text()
+                        {
+                            self.request_all_redraws();
+                            return OverlayOutcome::KeepOpen;
+                        }
                         if self.shared.live_draw {
                             return OverlayOutcome::LiveCopy;
                         }
@@ -541,6 +594,17 @@ impl OverlayWindow {
                         }
                         self.request_all_redraws();
                         return OverlayOutcome::KeepOpen;
+                    }
+                    PhysicalKey::Code(KeyCode::KeyA) => {
+                        if self.shared.tools.active_tool == Tool::Ocr
+                            && self.shared.input.mode == Mode::Annotating
+                            && let Some((a, b)) = select_all_range(&self.shared.ocr.lines)
+                        {
+                            self.shared.ocr.sel_anchor = Some(a);
+                            self.shared.ocr.sel_focus = Some(b);
+                            self.request_all_redraws();
+                            return OverlayOutcome::KeepOpen;
+                        }
                     }
                     PhysicalKey::Code(KeyCode::KeyS) => {
                         if self.shared.live_draw {
@@ -586,10 +650,14 @@ impl OverlayWindow {
                     PhysicalKey::Code(KeyCode::Digit8) => Some(Tool::Rect),
                     PhysicalKey::Code(KeyCode::Digit9) => Some(Tool::Step),
                     PhysicalKey::Code(KeyCode::Digit0) => Some(Tool::Blur),
+                    PhysicalKey::Code(KeyCode::Minus) if !self.shared.live_draw => Some(Tool::Ocr),
                     _ => None,
                 };
                 if let Some(tool) = picked {
                     self.shared.tools.active_tool = tool;
+                    if tool == Tool::Ocr {
+                        self.shared.ensure_ocr_started();
+                    }
                     self.request_all_redraws();
                 }
             }
@@ -687,6 +755,91 @@ impl OverlayShared {
     pub(super) fn set_error(&mut self, msg: String) {
         diagnostics::log_error("overlay", &msg);
         self.status_error = Some((msg, Instant::now()));
+    }
+
+    pub(super) fn ensure_ocr_started(&mut self) {
+        if self.live_draw || self.input.mode != Mode::Annotating {
+            return;
+        }
+        let Some(sel) = self.input.selection else {
+            return;
+        };
+        if self.ocr.scanned_rect == Some(sel) {
+            return;
+        }
+        self.ocr.scanned_rect = Some(sel);
+        self.ocr.lines.clear();
+        self.ocr.error = None;
+        self.ocr.sel_anchor = None;
+        self.ocr.sel_focus = None;
+
+        let cropped = if self.virtual_screen.image.width() > 2 {
+            render_export(
+                &self.virtual_screen.image,
+                sel,
+                self.virtual_screen.scale_factor,
+                &[],
+            )
+        } else if !self.export_screens.is_empty() {
+            crop_monitors_region(&self.export_screens, &self.virtual_screen, sel)
+        } else {
+            return;
+        };
+
+        let lang = self.lang;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ocr.pending_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(ocr::recognize_text_in_region(&cropped, sel, lang));
+        });
+    }
+
+    pub(super) fn poll_ocr(&mut self) -> bool {
+        let Some(rx) = &self.ocr.pending_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(lines)) => {
+                self.ocr.lines = lines;
+                self.ocr.pending_rx = None;
+                true
+            }
+            Ok(Err(e)) => {
+                self.ocr.error = Some(e);
+                self.ocr.pending_rx = None;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ocr.pending_rx = None;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    pub(super) fn selected_ocr_text(&self) -> String {
+        match (self.ocr.sel_anchor, self.ocr.sel_focus) {
+            (Some(a), Some(b)) => extract_selected_text(&self.ocr.lines, a, b),
+            _ => String::new(),
+        }
+    }
+
+    pub(super) fn copy_selected_ocr_text(&mut self) -> bool {
+        let text = self.selected_ocr_text();
+        if text.is_empty() {
+            return false;
+        }
+        match platform::copy_text_to_clipboard(&text) {
+            Ok(()) => {
+                let t = Strings::for_lang(self.lang);
+                self.ocr.toast = Some((t.ocr_copied_text.to_string(), Instant::now()));
+                true
+            }
+            Err(e) => {
+                self.set_error(e);
+                false
+            }
+        }
     }
 
     pub(super) fn push_undo_cmd(&mut self, cmd: AnnotationCommand) {
@@ -1250,6 +1403,18 @@ impl OverlayPane {
         {
             shared.status_error = None;
         }
+        if let Some((_, ts)) = &shared.ocr.toast
+            && ts.elapsed() > Duration::from_secs(2)
+        {
+            shared.ocr.toast = None;
+        }
+        shared.poll_ocr();
+        if shared.input.mode == Mode::Annotating
+            && !shared.live_draw
+            && shared.input.drag_action.is_none()
+        {
+            shared.ensure_ocr_started();
+        }
 
         let blur_patch_ids = &self.blur_tex_ids;
         let pending_text_blur = &mut self.pending_text_blur;
@@ -1526,6 +1691,22 @@ impl OverlayPane {
                         pending_blur_tex,
                     );
 
+                    if shared.tools.active_tool == Tool::Ocr
+                        && shared.input.mode == Mode::Annotating
+                        && !shared.live_draw
+                        && let (Some(a), Some(b)) = (shared.ocr.sel_anchor, shared.ocr.sel_focus)
+                    {
+                        let sel_fill = with_alpha(shared.theme.accent, 105);
+                        for hr in selection_highlight_rects(&shared.ocr.lines, a, b) {
+                            let lr = Rect::from_min_max(
+                                global_to_local(hr.min),
+                                global_to_local(hr.max),
+                            )
+                            .expand(1.0);
+                            painter.rect_filled(lr, 2.0, sel_fill);
+                        }
+                    }
+
                     input::handle_canvas_pointer(
                         ctx,
                         ui,
@@ -1566,9 +1747,10 @@ impl OverlayPane {
                 }
             }
 
-            // 4. Visible Error Banner (when save/copy fails)
+            // 4. Visible Error Banner & OCR Floating Pill / Toast
             if draw_toolbar_here {
                 toolbar::draw_error_banner(ctx, shared, local_rect);
+                toolbar::draw_ocr_floating_ui(ctx, shared, local_rect, &global_to_local);
             }
         });
 
@@ -1714,6 +1896,7 @@ mod tests {
             },
             history: UndoHistory::new(),
             blur: BlurCache::new(),
+            ocr: OcrState::new(),
             input: InteractionState {
                 modifiers: ModifiersState::empty(),
                 mode: Mode::Annotating,

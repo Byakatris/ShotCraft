@@ -107,6 +107,67 @@ pub(super) fn handle_canvas_pointer(
     }
 
     // Mode::Annotating
+    if shared.tools.active_tool == Tool::Ocr {
+        let over_text = shared.input.hover_pos.is_some_and(|hp| {
+            shared
+                .ocr
+                .lines
+                .iter()
+                .any(|l| l.rect.expand(4.0).contains(hp))
+        });
+        if shared.ocr.pending_rx.is_some() && shared.ocr.lines.is_empty() {
+            window.set_cursor(CursorIcon::Progress);
+        } else if over_text || resp.dragged() {
+            window.set_cursor(CursorIcon::Text);
+        } else {
+            window.set_cursor(CursorIcon::Default);
+        }
+        if resp.double_clicked()
+            && let Some(pos) = resp.interact_pointer_pos().map(to_global)
+            && let Some(c) = crate::ocr::hit_test_cursor(&shared.ocr.lines, pos)
+        {
+            let flat = crate::ocr::flatten_words(&shared.ocr.lines);
+            if let Some(fw) = flat.get(c.word_idx) {
+                let len = fw.word.text.chars().count();
+                shared.ocr.sel_anchor = Some(crate::ocr::TextCursor {
+                    word_idx: c.word_idx,
+                    char_idx: 0,
+                });
+                shared.ocr.sel_focus = Some(crate::ocr::TextCursor {
+                    word_idx: c.word_idx,
+                    char_idx: len,
+                });
+            }
+        } else if resp.drag_started() {
+            if let Some(start) = ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| resp.interact_pointer_pos())
+                .map(to_global)
+            {
+                if let Some(c) = crate::ocr::hit_test_cursor(&shared.ocr.lines, start) {
+                    shared.ocr.sel_anchor = Some(c);
+                    shared.ocr.sel_focus = Some(c);
+                } else {
+                    shared.ocr.sel_anchor = None;
+                    shared.ocr.sel_focus = None;
+                }
+            }
+        } else if resp.dragged() {
+            if let Some(curr) = resp.interact_pointer_pos().map(to_global)
+                && let Some(c) = crate::ocr::hit_test_cursor(&shared.ocr.lines, curr)
+            {
+                if shared.ocr.sel_anchor.is_none() {
+                    shared.ocr.sel_anchor = Some(c);
+                }
+                shared.ocr.sel_focus = Some(c);
+            }
+        } else if resp.clicked() {
+            shared.ocr.sel_anchor = None;
+            shared.ocr.sel_focus = None;
+        }
+        return;
+    }
+
     if shared.tools.active_tool == Tool::Text
         && resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos().map(to_global)
@@ -294,6 +355,7 @@ pub(super) fn handle_canvas_pointer(
                 Tool::Line | Tool::Arrow | Tool::Ellipse | Tool::Rect => {
                     shared.input.drag_action = Some(DragAction::DrawAnnotation);
                 }
+                Tool::Ocr => {}
             }
         }
     }

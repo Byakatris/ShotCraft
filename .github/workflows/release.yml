@@ -235,6 +235,7 @@ jobs:
             "- **Checksums:** \`SHA256SUMS.txt\` (with optional \`SHA256SUMS.txt.sig\` Ed25519 signature)" \
             "" \
             "### Highlights" \
+            "- **Instant On-Screenshot Text Selection (OCR \`[-]\`):** Native Apple \`Vision.framework\` (macOS) & WinRT \`OcrEngine\` (Windows) with eager background pre-warming, 15 languages (excluding Russian), dark-UI inversion + 3-pass keycap digit rescue, and \`Cmd/Ctrl+A\` / \`Cmd/Ctrl+C\` text copy" \
             "- Native platform & DXGI Desktop Duplication capture pipeline with zero-delay \`WDA_EXCLUDEFROMCAPTURE\` on Windows, multi-monitor lazy region cropping, and multi-format PNG + \`CF_DIB\` clipboard" \
             "- DirectComposition + \`WGL_NV_DX_interop2\` transparent GPU presentation on Windows with automatic \`UpdateLayeredWindow\` fallback" \
             "- Native OS TLS (\`native-tls\` / Schannel & Security.framework) on Windows/macOS, \`ed25519-compact\` updater verification, \`fc-match\` system font discovery on Linux, and a re-check updates button next to **Update** in Settings" \

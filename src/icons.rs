@@ -585,6 +585,30 @@ pub fn draw_blur_icon(p: &egui::Painter, r: Rect, c: Color32, pixelate: bool) {
     }
 }
 
+/// Text recognition / Live Text selection icon: corner scan brackets with text lines.
+pub fn draw_ocr_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let sw = g.sw(2.0);
+    let corner = 4.0_f32;
+    let lo = 4.2_f32;
+    let hi = 19.8_f32;
+    // Top-left, top-right, bottom-left, bottom-right brackets
+    for (cx, cy, dx, dy) in [
+        (lo, lo, 1.0, 1.0),
+        (hi, lo, -1.0, 1.0),
+        (lo, hi, 1.0, -1.0),
+        (hi, hi, -1.0, -1.0),
+    ] {
+        stroke_round_segment(p, g.pt(cx, cy), g.pt(cx + dx * corner, cy), sw, c);
+        stroke_round_segment(p, g.pt(cx, cy), g.pt(cx, cy + dy * corner), sw, c);
+    }
+    // Inner text lines
+    let lsw = g.sw(1.85);
+    stroke_round_segment(p, g.pt(8.0, 9.2), g.pt(16.0, 9.2), lsw, c);
+    stroke_round_segment(p, g.pt(8.0, 12.2), g.pt(16.0, 12.2), lsw, c);
+    stroke_round_segment(p, g.pt(8.0, 15.2), g.pt(13.2, 15.2), lsw, c);
+}
+
 fn draw_history_arrow_icon(p: &egui::Painter, r: Rect, c: Color32, mirrored: bool) {
     let g = IconGrid::new(r);
     let w = g.sw(2.2);

@@ -247,11 +247,12 @@ pub(super) fn draw_floating_toolbar(
     cmd_held: bool,
 ) -> Option<OverlayOutcome> {
     let is_vert = shared.toolbar_layout == ToolbarLayout::Vertical;
+    let has_ocr = !shared.live_draw;
     let grip_pad = 10.0;
     let (bar_w, bar_h) = if is_vert {
-        (96.0, 560.0 + grip_pad)
+        (96.0, if has_ocr { 596.0 } else { 560.0 } + grip_pad)
     } else {
-        (592.0 + grip_pad, 84.0)
+        (if has_ocr { 629.0 } else { 592.0 } + grip_pad, 84.0)
     };
 
     let (default_x, default_y) = if is_vert {
@@ -362,7 +363,7 @@ pub(super) fn draw_floating_toolbar(
             let tip_rect = Strings::with_mod(t.tool_rect);
             let tip_blur = Strings::with_mod(t.tool_blur);
 
-            let tools: [ToolEntry<'_>; 10] = [
+            let mut tools: Vec<ToolEntry<'_>> = vec![
                 (Tool::Move, "t_move", t.tool_move, ToolIconKind::Static(icons::draw_move_icon)),
                 (Tool::Pen, "t_pen", &tip_pen, ToolIconKind::Mod(icons::draw_pen_icon)),
                 (Tool::Marker, "t_marker", &tip_marker, ToolIconKind::Mod(icons::draw_marker_icon)),
@@ -374,6 +375,14 @@ pub(super) fn draw_floating_toolbar(
                 (Tool::Step, "t_step", t.tool_step, ToolIconKind::Static(icons::draw_step_icon)),
                 (Tool::Blur, "t_blur", &tip_blur, ToolIconKind::Mod(icons::draw_blur_icon)),
             ];
+            if has_ocr {
+                tools.push((
+                    Tool::Ocr,
+                    "t_ocr",
+                    t.tool_ocr,
+                    ToolIconKind::Static(icons::draw_ocr_icon),
+                ));
+            }
 
             let prev_color_pos = shared.tools.color_pos;
             let prev_thick = shared.tools.thickness;
@@ -592,6 +601,9 @@ fn render_tool_and_action_buttons(
         if resp.clicked() {
             shared.commit_pending_text();
             shared.tools.active_tool = tool;
+            if tool == Tool::Ocr {
+                shared.ensure_ocr_started();
+            }
         }
     }
 
@@ -673,6 +685,141 @@ pub(super) fn draw_error_banner(
                     );
                 });
         });
+}
+
+pub(super) fn draw_ocr_floating_ui(
+    ctx: &egui::Context,
+    shared: &mut OverlayShared,
+    local_rect: Rect,
+    global_to_local: &dyn Fn(Pos2) -> Pos2,
+) {
+    let t = Strings::for_lang(shared.lang);
+
+    if let Some((msg, _)) = &shared.ocr.toast {
+        let w = (msg.chars().count() as f32 * 7.6 + 32.0)
+            .clamp(160.0, (local_rect.width() - 40.0).max(160.0));
+        let top_y = if shared.status_error.is_some() { 60.0 } else { 18.0 };
+        let pos = Pos2::new((local_rect.center().x - w * 0.5).max(16.0), top_y);
+        egui::Area::new(egui::Id::new("ocr_copied_toast"))
+            .fixed_pos(pos)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                let r = Rect::from_min_size(pos, Vec2::new(w, 34.0));
+                draw_m3_panel(ui.painter(), r, 10.0, &shared.theme);
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    egui::FontId::proportional(13.0),
+                    shared.theme.accent,
+                );
+            });
+    }
+
+    if shared.tools.active_tool != Tool::Ocr
+        || shared.input.mode != super::Mode::Annotating
+        || shared.live_draw
+    {
+        return;
+    }
+
+    let Some(sel_global) = shared.input.selection else {
+        return;
+    };
+    let sel_local = Rect::from_min_max(
+        global_to_local(sel_global.min),
+        global_to_local(sel_global.max),
+    );
+
+    if shared.ocr.pending_rx.is_some() {
+        let msg = t.ocr_scanning;
+        let w = (msg.chars().count() as f32 * 7.4 + 28.0).clamp(140.0, 320.0);
+        let pos = Pos2::new(
+            (sel_local.center().x - w * 0.5).clamp(12.0, (local_rect.max.x - w - 12.0).max(12.0)),
+            (sel_local.top() + 12.0).clamp(12.0, (local_rect.max.y - 44.0).max(12.0)),
+        );
+        egui::Area::new(egui::Id::new("ocr_status_pill"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let r = Rect::from_min_size(pos, Vec2::new(w, 30.0));
+                draw_m3_panel(ui.painter(), r, 9.0, &shared.theme);
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    egui::FontId::proportional(12.5),
+                    shared.theme.on_surface,
+                );
+            });
+        return;
+    }
+
+    if shared.ocr.lines.is_empty() && shared.ocr.scanned_rect.is_some() {
+        let msg = shared.ocr.error.as_deref().unwrap_or(t.ocr_no_text);
+        let w = (msg.chars().count() as f32 * 7.2 + 28.0)
+            .clamp(140.0, (local_rect.width() - 40.0).max(140.0));
+        let pos = Pos2::new(
+            (sel_local.center().x - w * 0.5).clamp(12.0, (local_rect.max.x - w - 12.0).max(12.0)),
+            (sel_local.top() + 12.0).clamp(12.0, (local_rect.max.y - 44.0).max(12.0)),
+        );
+        egui::Area::new(egui::Id::new("ocr_empty_pill"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let r = Rect::from_min_size(pos, Vec2::new(w, 30.0));
+                draw_m3_panel(ui.painter(), r, 9.0, &shared.theme);
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    egui::FontId::proportional(12.5),
+                    with_alpha(shared.theme.on_surface, 185),
+                );
+            });
+        return;
+    }
+
+    let selected = shared.selected_ocr_text();
+    if selected.is_empty() {
+        return;
+    }
+
+    let label = t.ocr_copy_text;
+    let w = (label.chars().count() as f32 * 7.6 + 32.0).clamp(120.0, 260.0);
+    let h = 32.0;
+    let pos = Pos2::new(
+        (sel_local.center().x - w * 0.5).clamp(12.0, (local_rect.max.x - w - 12.0).max(12.0)),
+        (sel_local.bottom() - h - 12.0).clamp(12.0, (local_rect.max.y - h - 12.0).max(12.0)),
+    );
+    let mut clicked = false;
+    egui::Area::new(egui::Id::new("ocr_copy_text_pill"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let r = Rect::from_min_size(pos, Vec2::new(w, h));
+            let resp = ui.interact(r, egui::Id::new("ocr_copy_text_btn"), egui::Sense::click());
+            draw_m3_panel(ui.painter(), r, 10.0, &shared.theme);
+            if resp.hovered() {
+                ui.painter().rect_filled(
+                    r.shrink(1.0),
+                    CornerRadius::same(9),
+                    with_alpha(shared.theme.accent, 36),
+                );
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            ui.painter().text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(13.0),
+                shared.theme.accent,
+            );
+            clicked = resp.clicked();
+        });
+    if clicked {
+        shared.copy_selected_ocr_text();
+    }
 }
 
 fn m3_divider(ui: &mut egui::Ui, theme: &ThemeColors, vertical_bar: bool) {

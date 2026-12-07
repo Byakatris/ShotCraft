@@ -772,3 +772,49 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), Str
         Ok(())
     }
 }
+
+pub(super) fn copy_text_windows(text: &str) -> Result<(), String> {
+    const CF_UNICODETEXT_FORMAT: u32 = 13;
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `utf16` is a contiguous `u16` slice reinterpreted as little-endian bytes for Win32 `CF_UNICODETEXT`.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), utf16.len() * size_of::<u16>())
+    };
+    // SAFETY: `bytes` is a valid slice of null-terminated UTF-16 code units.
+    let h_text = unsafe { alloc_global_bytes(bytes) }?;
+
+    let mut opened = false;
+    for attempt in 0..5 {
+        // SAFETY: `OpenClipboard(None)` opens the Win32 clipboard for the current task.
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    if !opened {
+        // SAFETY: `h_text` was not handed to `SetClipboardData`.
+        unsafe {
+            let _ = GlobalFree(Some(h_text));
+        }
+        return Err("Clipboard is busy (OpenClipboard failed after retries)".to_string());
+    }
+
+    // SAFETY: Clipboard is exclusively open on this thread and closed in all paths below.
+    unsafe {
+        if let Err(e) = EmptyClipboard() {
+            let _ = GlobalFree(Some(h_text));
+            let _ = CloseClipboard();
+            return Err(format!("EmptyClipboard failed: {e}"));
+        }
+        if let Err(e) = SetClipboardData(CF_UNICODETEXT_FORMAT, Some(HANDLE(h_text.0))) {
+            let _ = GlobalFree(Some(h_text));
+            let _ = CloseClipboard();
+            return Err(format!("SetClipboardData(CF_UNICODETEXT) failed: {e}"));
+        }
+        let _ = CloseClipboard();
+        Ok(())
+    }
+}

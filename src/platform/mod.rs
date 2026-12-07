@@ -226,6 +226,19 @@ pub fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), String> {
     imp::copy_image_windows_multi_format(img)
 }
 
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        imp::copy_text_windows(text)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cb = arboard::Clipboard::new().map_err(|e| format!("Clipboard error: {e}"))?;
+        cb.set_text(text.to_string())
+            .map_err(|e| format!("Clipboard write failed: {e}"))
+    }
+}
+
 /// Lightweight local calendar date-time + Unix timestamp without `chrono`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalDateTime {

@@ -10,6 +10,7 @@ mod diagnostics;
 mod export;
 mod icons;
 mod material;
+mod ocr;
 mod overlay;
 mod platform;
 mod render;

@@ -81,6 +81,7 @@ pub enum Tool {
     Rect,
     Step,
     Blur,
+    Ocr,
 }
 
 impl Tool {
@@ -97,6 +98,7 @@ impl Tool {
             Self::Rect => "rect",
             Self::Step => "step",
             Self::Blur => "blur",
+            Self::Ocr => "ocr",
         }
     }
 
@@ -112,6 +114,7 @@ impl Tool {
             "rect" => Self::Rect,
             "step" => Self::Step,
             "blur" => Self::Blur,
+            "ocr" => Self::Ocr,
             _ => Self::Arrow,
         }
     }
