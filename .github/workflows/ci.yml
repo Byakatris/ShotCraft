@@ -40,7 +40,6 @@ jobs:
             pkg-config \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
-            libxdo-dev \
             libxcb1-dev \
             libxcb-shm0-dev \
             libxcb-randr0-dev \

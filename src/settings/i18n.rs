@@ -718,7 +718,7 @@ const STRINGS_PT: Strings = Strings {
     tool_step: "Numeração [9]",
     tool_blur: "Desfoque [0] ({MOD} — pixelizar)",
     tool_ocr: "Selecionar texto [-]",
-    ocr_scanning: "A reconhecer texto…",
+    ocr_scanning: "Reconhecendo texto…",
     ocr_no_text: "Nenhum texto encontrado",
     ocr_copy_text: "Copiar texto",
     ocr_copied_text: "Texto copiado",

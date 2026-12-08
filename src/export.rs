@@ -221,7 +221,6 @@ impl StagedSave {
             self.committed = true;
         }
         let final_path = self.final_path.clone();
-        release_pending_path(&final_path);
         res.map(|()| final_path)
     }
 }
@@ -259,10 +258,9 @@ pub fn reserve_save_slot(
 /// Spawn a tracked background export/clipboard worker drained on shutdown and Windows self-update.
 pub fn spawn_background_export(f: impl FnOnce() + Send + 'static) {
     let handle = std::thread::spawn(f);
-    if let Ok(mut pending) = PENDING_SAVES.lock() {
-        pending.retain(|h| !h.is_finished());
-        pending.push(handle);
-    }
+    let mut pending = PENDING_SAVES.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|h| !h.is_finished());
+    pending.push(handle);
 }
 
 /// Reserve a unique target path, encode into a `.part` file in a background thread, and atomically rename on completion.
@@ -295,10 +293,9 @@ pub fn copy_to_clipboard_async(img: Arc<RgbaImage>, err_prefix: &'static str) {
 
 /// Wait for any in-flight background saves before exiting the process.
 pub fn wait_pending_saves() {
-    let handles = if let Ok(mut pending) = PENDING_SAVES.lock() {
+    let handles = {
+        let mut pending = PENDING_SAVES.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *pending)
-    } else {
-        Vec::new()
     };
     for h in handles {
         let _ = h.join();

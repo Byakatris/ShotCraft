@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::ffi::{c_void, CStr, CString};
+use std::sync::OnceLock;
 
 use image::RgbaImage;
 use objc2::encode::{Encode, Encoding, RefEncode};
@@ -8,9 +10,9 @@ use objc2::{msg_send, sel};
 
 use crate::settings::Language;
 
+use super::icon_filter::filter_icon_hallucinations;
 use super::preprocess::{
-    build_uncovered_keycap_strip, invert_rgba, map_strip_words_to_lines, prepare_grayscale_detail,
-    sampled_mean_luma,
+    invert_rgba, merge_with_consensus, prepare_grayscale_detail, sampled_mean_luma,
 };
 use super::{prioritized_ocr_languages, NormalizedLine, NormalizedWord};
 
@@ -153,6 +155,62 @@ unsafe fn build_ns_lang_array(codes: &[&str]) -> Option<*mut AnyObject> {
     }
 }
 
+fn vision_current_revision() -> usize {
+    static REV: OnceLock<usize> = OnceLock::new();
+    *REV.get_or_init(|| {
+        let Some(req_cls) = AnyClass::get(c"VNRecognizeTextRequest") else {
+            return 2;
+        };
+        let sel = sel!(currentRevision);
+        // SAFETY: `VNRecognizeTextRequest` class method `+currentRevision` returns `NSUInteger`.
+        unsafe {
+            let ok: bool = msg_send![req_cls, respondsToSelector: sel];
+            if ok {
+                msg_send![req_cls, currentRevision]
+            } else {
+                2
+            }
+        }
+    })
+}
+
+fn supported_vision_languages() -> &'static HashSet<String> {
+    static LANGS: OnceLock<HashSet<String>> = OnceLock::new();
+    LANGS.get_or_init(|| {
+        let mut set = HashSet::new();
+        let Some(req_cls) = AnyClass::get(c"VNRecognizeTextRequest") else {
+            return set;
+        };
+        autoreleasepool(|_| unsafe {
+            let req: *mut AnyObject = msg_send![req_cls, alloc];
+            let req: *mut AnyObject = msg_send![req, init];
+            if req.is_null() {
+                return;
+            }
+            let _: () = msg_send![req, setRecognitionLevel: 0isize];
+            let sel = sel!(supportedRecognitionLanguagesAndReturnError:);
+            let supports: bool = msg_send![req, respondsToSelector: sel];
+            if supports {
+                let mut err: *mut AnyObject = std::ptr::null_mut();
+                let arr: *mut AnyObject =
+                    msg_send![req, supportedRecognitionLanguagesAndReturnError: &mut err];
+                if !arr.is_null() {
+                    let count: usize = msg_send![arr, count];
+                    for i in 0..count {
+                        let s: *mut AnyObject = msg_send![arr, objectAtIndex: i];
+                        let code = nsstring_to_rust(s);
+                        if !code.is_empty() {
+                            set.insert(code);
+                        }
+                    }
+                }
+            }
+            let _: () = msg_send![req, release];
+        });
+        set
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_vision_pass_bytes(
     raw: &[u8],
@@ -163,7 +221,7 @@ fn run_vision_pass_bytes(
     min_text_height: f32,
     language_correction: bool,
     auto_detect_lang: bool,
-    split_chars: bool,
+    pass_bit: u8,
 ) -> Result<Vec<NormalizedLine>, String> {
     let bpp = if grayscale { 8 } else { 32 };
     let row_bytes = if grayscale { w } else { w * 4 };
@@ -172,9 +230,9 @@ fn run_vision_pass_bytes(
     }
 
     autoreleasepool(|_| {
-        // RGBA8: kCGBitmapByteOrderDefault (0) | kCGImageAlphaLast (1) = 1
+        // RGBA8: kCGBitmapByteOrderDefault (0) | kCGImageAlphaNoneSkipLast (5) = 5
         // Gray8: kCGImageAlphaNone (0)
-        let bitmap_info: u32 = if grayscale { 0 } else { 1 };
+        let bitmap_info: u32 = if grayscale { 0 } else { 5 };
         const RENDERING_INTENT_DEFAULT: u32 = 0;
 
         // SAFETY: CoreGraphics C FFI calls with valid pixel buffer alive for the duration of `performRequests`.
@@ -305,7 +363,7 @@ fn run_vision_pass_bytes(
                     continue;
                 }
                 let line_bbox: CGRect = msg_send![obs, boundingBox];
-                let top_cands: *mut AnyObject = msg_send![obs, topCandidates: 1usize];
+                let top_cands: *mut AnyObject = msg_send![obs, topCandidates: 2usize];
                 if top_cands.is_null() {
                     continue;
                 }
@@ -318,6 +376,18 @@ fn run_vision_pass_bytes(
                     continue;
                 }
                 let ns_str: *mut AnyObject = msg_send![cand, string];
+                let confidence: f32 = msg_send![cand, confidence];
+                let cand_margin = if cand_count >= 2 {
+                    let cand2: *mut AnyObject = msg_send![top_cands, objectAtIndex: 1usize];
+                    if !cand2.is_null() {
+                        let c2: f32 = msg_send![cand2, confidence];
+                        (confidence - c2).clamp(0.0, 1.0)
+                    } else {
+                        confidence.clamp(0.0, 1.0)
+                    }
+                } else {
+                    confidence.clamp(0.0, 1.0)
+                };
                 let text = nsstring_to_rust(ns_str);
                 if text.trim().is_empty() {
                     continue;
@@ -337,13 +407,10 @@ fn run_vision_pass_bytes(
                         byte_idx += ws_bytes;
                         continue;
                     }
-                    let word_end = if split_chars {
-                        rest.chars().next().map_or(rest.len(), char::len_utf8)
-                    } else {
-                        rest.char_indices()
-                            .find(|&(_, ch)| ch.is_whitespace())
-                            .map_or(rest.len(), |(idx, _)| idx)
-                    };
+                    let word_end = rest
+                        .char_indices()
+                        .find(|&(_, ch)| ch.is_whitespace())
+                        .map_or(rest.len(), |(idx, _)| idx);
                     let word_str = &rest[..word_end];
                     let word_utf16_len = word_str.encode_utf16().count();
                     let ns_range = NSRange {
@@ -362,6 +429,10 @@ fn run_vision_pass_bytes(
                     words.push(NormalizedWord {
                         text: word_str.to_string(),
                         norm_rect: word_norm,
+                        confidence,
+                        cand_margin,
+                        pass_mask: pass_bit,
+                        pass_exact_agree: false,
                     });
                     utf16_offset += word_utf16_len;
                     byte_idx += word_end;
@@ -382,21 +453,8 @@ fn run_vision_pass_bytes(
     })
 }
 
-fn rect_overlap_ratio(a: [f32; 4], b: [f32; 4]) -> f32 {
-    let ix0 = a[0].max(b[0]);
-    let iy0 = a[1].max(b[1]);
-    let ix1 = a[2].min(b[2]);
-    let iy1 = a[3].min(b[3]);
-    if ix1 <= ix0 || iy1 <= iy0 {
-        return 0.0;
-    }
-    let inter = (ix1 - ix0) * (iy1 - iy0);
-    let area_a = ((a[2] - a[0]) * (a[3] - a[1])).max(1e-7);
-    let area_b = ((b[2] - b[0]) * (b[3] - b[1])).max(1e-7);
-    inter / area_a.min(area_b)
-}
-
-fn is_useful_fallback_word(text: &str) -> bool {
+fn is_useful_fallback_word(w: &NormalizedWord) -> bool {
+    let text = w.text.trim();
     let mut chars = text.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -404,95 +462,48 @@ fn is_useful_fallback_word(text: &str) -> bool {
     if chars.next().is_some() {
         return true;
     }
+    if w.confidence < 0.70 {
+        return false;
+    }
     first.is_alphanumeric()
         || matches!(
             first,
-            '@' | '#'
-                | '$'
-                | '%'
-                | '^'
-                | '&'
-                | '*'
-                | '+'
-                | '='
-                | '<'
-                | '>'
-                | '/'
-                | '\\'
-                | '~'
-                | '?'
-                | '!'
-                | '§'
-                | '±'
-                | '€'
-                | '£'
-                | '¥'
-                | '₴'
-                | '¢'
-                | '™'
-                | '©'
-                | '®'
-                | '°'
+            '@' | '#' | '$' | '%' | '^' | '&' | '*' | '+' | '=' | '/' | '\\' | '~' | '?' | '!' | '€' | '£' | '¥' | '₴' | '¢'
         )
-}
-
-fn merge_non_overlapping(dst: &mut Vec<NormalizedLine>, extra: Vec<NormalizedLine>) {
-    let existing_boxes: Vec<[f32; 4]> = dst
-        .iter()
-        .flat_map(|l| l.words.iter().map(|w| w.norm_rect))
-        .collect();
-
-    for extra_line in extra {
-        let kept_words: Vec<NormalizedWord> = extra_line
-            .words
-            .into_iter()
-            .filter(|w| {
-                is_useful_fallback_word(&w.text)
-                    && !existing_boxes
-                        .iter()
-                        .any(|&eb| rect_overlap_ratio(w.norm_rect, eb) >= 0.25)
-            })
-            .collect();
-        if kept_words.is_empty() {
-            continue;
-        }
-        let text = kept_words
-            .iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut min_x = 1.0_f32;
-        let mut min_y = 1.0_f32;
-        let mut max_x = 0.0_f32;
-        let mut max_y = 0.0_f32;
-        for w in &kept_words {
-            min_x = min_x.min(w.norm_rect[0]);
-            min_y = min_y.min(w.norm_rect[1]);
-            max_x = max_x.max(w.norm_rect[2]);
-            max_y = max_y.max(w.norm_rect[3]);
-        }
-        dst.push(NormalizedLine {
-            text,
-            norm_rect: [min_x, min_y, max_x.max(min_x), max_y.max(min_y)],
-            words: kept_words,
-        });
-    }
 }
 
 pub(super) fn recognize_normalized(
     img: &RgbaImage,
     lang: Language,
 ) -> Result<Vec<NormalizedLine>, String> {
-    let langs = prioritized_ocr_languages(lang);
+    let supported = supported_vision_languages();
+    let raw_langs = prioritized_ocr_languages(lang);
+    let langs: Vec<&str> = if supported.is_empty() {
+        raw_langs
+    } else {
+        let filtered: Vec<&str> = raw_langs
+            .into_iter()
+            .filter(|code| supported.contains(*code))
+            .collect();
+        if filtered.is_empty() {
+            vec!["en-US"]
+        } else {
+            filtered
+        }
+    };
+
     let mean_luma = sampled_mean_luma(img);
-    let inverted_storage = if mean_luma < 128 {
+    let rev = vision_current_revision();
+    // Vision Rev 3 (macOS 13+) handles dark UI natively without global inversion (which hurts
+    // mixed dark+light screenshots). Only invert globally on macOS 12 (Rev 2).
+    let inverted_storage = if rev < 3 && mean_luma < 128 {
         Some(invert_rgba(img))
     } else {
         None
     };
     let primary_img = inverted_storage.as_ref().unwrap_or(img);
 
-    // Parallel Pass 1 (15-lang accurate + language correction) + Pass 2 (8-bit gray + unsharp + border-fading LUT).
+    // Parallel Pass 1 (10-lang accurate + language correction) + Pass 2 (border-dissolving 2x Catmull-Rom gray).
     let (primary_res, detail_res) = std::thread::scope(|s| {
         let h1 = s.spawn(|| {
             run_vision_pass_bytes(
@@ -504,7 +515,7 @@ pub(super) fn recognize_normalized(
                 0.007,
                 true,
                 true,
-                false,
+                0b1,
             )
         });
         let h2 = s.spawn(|| {
@@ -515,10 +526,10 @@ pub(super) fn recognize_normalized(
                 gh as usize,
                 true,
                 &langs,
-                0.004,
+                0.0,
                 false,
                 false,
-                false,
+                0b10,
             )
         });
         (
@@ -529,32 +540,20 @@ pub(super) fn recognize_normalized(
 
     let mut lines = primary_res?;
     if let Ok(extra_lines) = detail_res {
-        merge_non_overlapping(&mut lines, extra_lines);
-    }
-
-    // Pass 3: Rescue any remaining uncovered boxed/isolated single-glyph ROIs (e.g. [1], [2], [3], [4])
-    // in one batched horizontal `"0:"`-prefixed strip (~15 ms).
-    let covered_boxes: Vec<[f32; 4]> = lines
-        .iter()
-        .flat_map(|l| l.words.iter().map(|w| w.norm_rect))
-        .collect();
-    if let Some(strip) = build_uncovered_keycap_strip(img, &covered_boxes)
-        && let Ok(strip_lines) = run_vision_pass_bytes(
-            strip.image.as_raw(),
-            strip.image.width() as usize,
-            strip.image.height() as usize,
-            false,
-            &["en-US"],
-            0.0,
-            false,
-            false,
-            true,
-        )
-    {
-        let strip_words: Vec<NormalizedWord> =
-            strip_lines.into_iter().flat_map(|l| l.words).collect();
-        let rescued = map_strip_words_to_lines(&strip, &strip_words);
-        merge_non_overlapping(&mut lines, rescued);
+        let (filtered_p1, rejected_p1) = filter_icon_hallucinations(img, lines, &[]);
+        let p1_neighbors: Vec<[f32; 4]> = filtered_p1
+            .iter()
+            .flat_map(|l| l.words.iter())
+            .filter(|w| w.text.chars().filter(|c| c.is_alphanumeric()).count() >= 2)
+            .map(|w| w.norm_rect)
+            .take(12)
+            .collect();
+        let (filtered_p2, _) = filter_icon_hallucinations(img, extra_lines, &p1_neighbors);
+        lines = filtered_p1;
+        merge_with_consensus(&mut lines, filtered_p2, &rejected_p1, is_useful_fallback_word);
+    } else {
+        let (filtered_p1, _) = filter_icon_hallucinations(img, lines, &[]);
+        lines = filtered_p1;
     }
 
     Ok(lines)

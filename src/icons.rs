@@ -123,21 +123,24 @@ fn build_round_polyline_mesh(pts: &[Pos2], width: f32, feather: f32, color: Colo
 
     if clean.len() == 1 {
         let p = clean[0];
-        let segs = 16usize;
+        const SEGS: usize = 16;
+        let has_in = r_in > 1e-3;
+        mesh.vertices.reserve(1 + SEGS * if has_in { 2 } else { 1 });
+        mesh.indices.reserve(SEGS * if has_in { 9 } else { 3 });
         let center_idx = push_vertex(&mut mesh, p, color, core_cov);
-        let mut out_ring = Vec::with_capacity(segs);
-        let mut in_ring = Vec::with_capacity(segs);
-        for i in 0..segs {
-            let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let mut out_ring = [0u32; SEGS];
+        let mut in_ring = [0u32; SEGS];
+        for i in 0..SEGS {
+            let a = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
             let dir = Vec2::new(a.cos(), a.sin());
-            if r_in > 1e-3 {
-                in_ring.push(push_vertex(&mut mesh, p + dir * r_in, color, core_cov));
+            if has_in {
+                in_ring[i] = push_vertex(&mut mesh, p + dir * r_in, color, core_cov);
             }
-            out_ring.push(push_vertex(&mut mesh, p + dir * r_out, color, 0.0));
+            out_ring[i] = push_vertex(&mut mesh, p + dir * r_out, color, 0.0);
         }
-        for i in 0..segs {
-            let next = (i + 1) % segs;
-            if r_in > 1e-3 {
+        for i in 0..SEGS {
+            let next = (i + 1) % SEGS;
+            if has_in {
                 mesh.indices.extend_from_slice(&[
                     center_idx,
                     in_ring[i],
@@ -158,6 +161,9 @@ fn build_round_polyline_mesh(pts: &[Pos2], width: f32, feather: f32, color: Colo
     }
 
     let n = clean.len();
+    const CAP_SEGS: usize = 8;
+    mesh.vertices.reserve(n * 4 + 2 + (CAP_SEGS - 1) * 4);
+    mesh.indices.reserve((n - 1) * 18 + CAP_SEGS * 18);
     let seg_dirs: Vec<Vec2> = clean
         .windows(2)
         .map(|w| (w[1] - w[0]).normalized())
@@ -231,26 +237,24 @@ fn build_round_polyline_mesh(pts: &[Pos2], width: f32, feather: f32, color: Colo
         ]);
     }
 
-    const CAP_SEGS: usize = 8;
-
     let mut emit_round_cap = |center: Pos2, base_n: Vec2, tangent: Vec2, start_in: u32, start_out: u32, end_in: u32, end_out: u32| {
         let c_vert = push_vertex(&mut mesh, center, color, core_cov);
-        let mut cap_in = Vec::with_capacity(CAP_SEGS + 1);
-        let mut cap_out = Vec::with_capacity(CAP_SEGS + 1);
-        cap_in.push(start_in);
-        cap_out.push(start_out);
+        let mut cap_in = [0u32; CAP_SEGS + 1];
+        let mut cap_out = [0u32; CAP_SEGS + 1];
+        cap_in[0] = start_in;
+        cap_out[0] = start_out;
         for k in 1..CAP_SEGS {
             let ang = std::f32::consts::PI * (k as f32 / CAP_SEGS as f32);
             let dir = base_n * ang.cos() + tangent * ang.sin();
-            if r_in > 1e-3 {
-                cap_in.push(push_vertex(&mut mesh, center + dir * r_in, color, core_cov));
+            cap_in[k] = if r_in > 1e-3 {
+                push_vertex(&mut mesh, center + dir * r_in, color, core_cov)
             } else {
-                cap_in.push(c_vert);
-            }
-            cap_out.push(push_vertex(&mut mesh, center + dir * r_out, color, 0.0));
+                c_vert
+            };
+            cap_out[k] = push_vertex(&mut mesh, center + dir * r_out, color, 0.0);
         }
-        cap_in.push(end_in);
-        cap_out.push(end_out);
+        cap_in[CAP_SEGS] = end_in;
+        cap_out[CAP_SEGS] = end_out;
 
         for k in 0..CAP_SEGS {
             if r_in > 1e-3 {

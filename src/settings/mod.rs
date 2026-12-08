@@ -26,8 +26,10 @@ pub enum ToolbarLayout {
 #[serde(default)]
 pub struct AppSettings {
     pub schema_version: u32,
+    #[serde(deserialize_with = "de_language")]
     pub language: Language,
     pub save_dir: PathBuf,
+    #[serde(deserialize_with = "de_export_format")]
     pub export_format: ExportFormat,
     pub jpeg_quality: u8,
     pub filename_template: String,
@@ -40,10 +42,36 @@ pub struct AppSettings {
     pub draw_color_pos: f32,
     pub draw_thickness: f32,
     pub snap_angle_deg: u16,
+    #[serde(deserialize_with = "de_text_font")]
     pub text_font: TextFont,
+    #[serde(deserialize_with = "de_toolbar_layout")]
     pub toolbar_layout: ToolbarLayout,
+    #[serde(deserialize_with = "de_tool")]
     pub last_tool: Tool,
     pub update_etag: Option<String>,
+}
+
+fn de_or_fallback<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    d: D,
+    fallback: T,
+) -> Result<T, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(T::deserialize(v).unwrap_or(fallback))
+}
+fn de_language<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Language, D::Error> {
+    de_or_fallback(d, Language::En)
+}
+fn de_export_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ExportFormat, D::Error> {
+    de_or_fallback(d, ExportFormat::Png)
+}
+fn de_text_font<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TextFont, D::Error> {
+    de_or_fallback(d, TextFont::Roboto)
+}
+fn de_toolbar_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ToolbarLayout, D::Error> {
+    de_or_fallback(d, ToolbarLayout::Horizontal)
+}
+fn de_tool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Tool, D::Error> {
+    de_or_fallback(d, Tool::Arrow)
 }
 
 impl Default for AppSettings {

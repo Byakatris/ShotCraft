@@ -67,6 +67,7 @@ pub enum WindowChrome {
 }
 
 /// Rank candidate GL configurations so hardware-accelerated, double-buffered RGBA8 configs beat software/float fallbacks.
+#[allow(clippy::too_many_arguments)]
 fn gl_config_score(
     hardware_accelerated: bool,
     supports_transparency: Option<bool>,
@@ -74,8 +75,10 @@ fn gl_config_score(
     is_rgb8: bool,
     float_pixels: bool,
     num_samples: u8,
+    depth_size: u8,
+    stencil_size: u8,
     transparent: bool,
-) -> (u8, u8, u8, u8, u8, u8) {
+) -> (u8, u8, u8, u8, u8, u8, u8, u8) {
     let hw = u8::from(hardware_accelerated);
     let transp = if transparent {
         match supports_transparency {
@@ -94,7 +97,9 @@ fn gl_config_score(
     let non_float = u8::from(!float_pixels);
     let rgb8 = u8::from(is_rgb8);
     let samples = u8::MAX.saturating_sub(num_samples);
-    (hw, transp, alpha, non_float, rgb8, samples)
+    let no_depth = u8::MAX.saturating_sub(depth_size);
+    let no_stencil = u8::MAX.saturating_sub(stencil_size);
+    (hw, transp, alpha, non_float, rgb8, samples, no_depth, no_stencil)
 }
 
 /// Shared OpenGL + egui window wrapper handling context creation, resizing, painting, and cleanup.
@@ -107,6 +112,7 @@ pub struct GlEguiWindow {
     pub egui_state: egui_winit::State,
     egui_painter: egui_glow::Painter,
     pub marker_gl: Arc<Mutex<MarkerGlState>>,
+    native_textures: Vec<glow::Texture>,
     #[cfg(target_os = "windows")]
     overlay_physical_bounds: Option<(i32, i32, u32, u32)>,
     #[cfg(target_os = "windows")]
@@ -238,6 +244,8 @@ impl GlEguiWindow {
                                     is_rgb8,
                                     c.float_pixels(),
                                     c.num_samples(),
+                                    c.depth_size(),
+                                    c.stencil_size(),
                                     gl_transparent,
                                 )
                             };
@@ -394,6 +402,7 @@ impl GlEguiWindow {
             egui_state,
             egui_painter,
             marker_gl,
+            native_textures: Vec::new(),
             #[cfg(target_os = "windows")]
             overlay_physical_bounds,
             #[cfg(target_os = "windows")]
@@ -502,6 +511,7 @@ impl GlEguiWindow {
             self.gl.bind_texture(glow::TEXTURE_2D, None);
             tex
         };
+        self.native_textures.push(tex);
         Ok(self.egui_painter.register_native_texture(tex))
     }
 
@@ -697,7 +707,12 @@ impl GlEguiWindow {
 
 impl Drop for GlEguiWindow {
     fn drop(&mut self) {
+        use glow::HasContext;
         self.make_current();
+        for tex in self.native_textures.drain(..) {
+            // SAFETY: Textures were created in `self.gl` and are no longer rendered after Drop.
+            unsafe { self.gl.delete_texture(tex) };
+        }
         if let Ok(mut mg) = self.marker_gl.lock() {
             mg.destroy(&self.gl);
         }
@@ -716,22 +731,24 @@ mod tests {
 
     #[test]
     fn gl_config_score_prefers_hardware_rgb8_non_float_and_low_msaa() {
-        let hw_rgb8 = gl_config_score(true, Some(false), 8, true, false, 0, false);
-        let sw_rgb8 = gl_config_score(false, Some(false), 8, true, false, 0, false);
-        let hw_float = gl_config_score(true, Some(false), 8, true, true, 0, false);
-        let hw_msaa4 = gl_config_score(true, Some(false), 8, true, false, 4, false);
+        let hw_rgb8 = gl_config_score(true, Some(false), 8, true, false, 0, 0, 0, false);
+        let sw_rgb8 = gl_config_score(false, Some(false), 8, true, false, 0, 0, 0, false);
+        let hw_float = gl_config_score(true, Some(false), 8, true, true, 0, 0, 0, false);
+        let hw_msaa4 = gl_config_score(true, Some(false), 8, true, false, 4, 0, 0, false);
+        let hw_depth24 = gl_config_score(true, Some(false), 8, true, false, 0, 24, 8, false);
 
         assert!(hw_rgb8 > sw_rgb8);
         assert!(hw_rgb8 > hw_float);
         assert!(hw_rgb8 > hw_msaa4);
+        assert!(hw_rgb8 > hw_depth24);
     }
 
     #[test]
     fn gl_config_score_prefers_transparent_alpha8_when_requested() {
-        let full_transp = gl_config_score(true, Some(true), 8, true, false, 0, true);
-        let unknown_transp = gl_config_score(true, None, 8, true, false, 0, true);
-        let no_transp = gl_config_score(true, Some(false), 8, true, false, 0, true);
-        let no_alpha = gl_config_score(true, Some(true), 0, true, false, 0, true);
+        let full_transp = gl_config_score(true, Some(true), 8, true, false, 0, 0, 0, true);
+        let unknown_transp = gl_config_score(true, None, 8, true, false, 0, 0, 0, true);
+        let no_transp = gl_config_score(true, Some(false), 8, true, false, 0, 0, 0, true);
+        let no_alpha = gl_config_score(true, Some(true), 0, true, false, 0, 0, 0, true);
 
         assert!(full_transp > unknown_transp);
         assert!(unknown_transp > no_transp);

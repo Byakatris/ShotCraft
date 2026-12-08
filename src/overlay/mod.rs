@@ -10,7 +10,7 @@ use egui::{Color32, ColorImage, Key, Pos2, Rect, Stroke, Vec2};
 use image::RgbaImage;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{WindowAttributes, WindowId, WindowLevel};
 
@@ -22,6 +22,7 @@ use crate::annotations::{
     step_radius_for_thickness, text_blur_radius_for_thickness, text_blur_rect, text_content_rect,
     text_font_size_for_thickness, Annotation, TextPlacement, Tool,
 };
+use crate::app::AppEvent;
 use crate::capture::{
     composite_monitors_metadata, crop_monitors_region, pane_virtual_offset, pane_virtual_scale,
     take_composite_virtual_screen, CapturedScreen, WindowCandidate,
@@ -55,6 +56,7 @@ pub struct OverlayConfig {
     pub initial_tool: Tool,
     pub initial_annotations: Vec<Annotation>,
     pub initial_step_counter: u32,
+    pub event_proxy: EventLoopProxy<AppEvent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +198,7 @@ pub(super) struct OcrState {
     pub(super) scanned_rect: Option<Rect>,
     pub(super) lines: Vec<OcrLine>,
     pub(super) pending_rx: Option<std::sync::mpsc::Receiver<Result<Vec<OcrLine>, String>>>,
+    pub(super) live_bg_requested: bool,
     pub(super) error: Option<String>,
     pub(super) sel_anchor: Option<TextCursor>,
     pub(super) sel_focus: Option<TextCursor>,
@@ -208,6 +211,7 @@ impl OcrState {
             scanned_rect: None,
             lines: Vec::new(),
             pending_rx: None,
+            live_bg_requested: false,
             error: None,
             sel_anchor: None,
             sel_focus: None,
@@ -235,6 +239,7 @@ pub(super) struct OverlayShared {
     pub(super) blur: BlurCache,
     pub(super) input: InteractionState,
     pub(super) ocr: OcrState,
+    pub(super) event_proxy: Option<EventLoopProxy<AppEvent>>,
 }
 
 type PendingTextBlurCache = ((i32, i32, i32, i32, u64), Rect, egui::TextureHandle);
@@ -249,6 +254,7 @@ struct OverlayPane {
     mon_offset: Vec2,
     mon_scale: f32,
     sharp_tex_id: Option<egui::TextureId>,
+    sharp_tex_handle: Option<egui::TextureHandle>,
     pending_text_blur: Option<PendingTextBlurCache>,
     win_sel_anim_active: bool,
     frame_interval: Duration,
@@ -336,6 +342,7 @@ impl OverlayWindow {
             history: UndoHistory::new(),
             blur: BlurCache::new(),
             ocr: OcrState::new(),
+            event_proxy: Some(config.event_proxy),
             input: InteractionState {
                 modifiers: ModifiersState::empty(),
                 mode,
@@ -360,10 +367,10 @@ impl OverlayWindow {
 
         let toolbar_pane = toolbar_pane_index_for(&panes, shared.input.selection);
         for (idx, pane) in panes.iter_mut().enumerate() {
-            let _ = pane.draw_frame(&mut shared, idx == toolbar_pane);
+            let _ = pane.draw_frame(&mut shared, idx == toolbar_pane, false);
             pane.gl_win.show_overlay();
             if pane.sync_metrics_from_window(&shared.virtual_screen) {
-                let _ = pane.draw_frame(&mut shared, idx == toolbar_pane);
+                let _ = pane.draw_frame(&mut shared, idx == toolbar_pane, false);
             }
             pane.gl_win.window.request_redraw();
         }
@@ -423,10 +430,40 @@ impl OverlayWindow {
         let (virt, rest) = take_composite_virtual_screen(screens);
         self.shared.virtual_screen = virt;
         self.shared.export_screens = if single { Vec::new() } else { rest };
+        if self.shared.live_draw {
+            self.shared.input.selection = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(
+                    self.shared.virtual_screen.logical_width,
+                    self.shared.virtual_screen.logical_height,
+                ),
+            ));
+        }
+        self.shared.ocr.live_bg_requested = false;
+        self.shared.ocr.scanned_rect = None;
+        self.shared.ocr.error = None;
         for p in &mut self.panes {
+            p.mon_offset = pane_virtual_offset(&p.screen, &self.shared.virtual_screen);
+            p.mon_scale = pane_virtual_scale(&p.screen, &self.shared.virtual_screen);
             p.pending_text_blur = None;
         }
         self.shared.rebake_blurs_from(0);
+        if self.shared.tools.active_tool == Tool::Ocr {
+            self.shared.ensure_ocr_started();
+        }
+        self.request_all_redraws();
+    }
+
+    pub fn poll_ocr_and_redraw(&mut self) {
+        if self.shared.poll_ocr() {
+            self.request_all_redraws();
+        }
+    }
+
+    pub fn on_live_background_failed(&mut self, msg: String) {
+        self.shared.ocr.live_bg_requested = false;
+        self.shared.ocr.error = Some(msg);
+        self.shared.ocr.scanned_rect = self.shared.input.selection;
         self.request_all_redraws();
     }
 
@@ -482,10 +519,6 @@ impl OverlayWindow {
             let t = *ts + Duration::from_secs(2);
             earliest = Some(earliest.map_or(t, |e| e.min(t)));
         }
-        if self.shared.ocr.pending_rx.is_some() {
-            let t = Instant::now() + Duration::from_millis(40);
-            earliest = Some(earliest.map_or(t, |e| e.min(t)));
-        }
         for p in &self.panes {
             if let Some(t) = p.next_repaint_at {
                 earliest = Some(earliest.map_or(t, |e| e.min(t)));
@@ -501,20 +534,23 @@ impl OverlayWindow {
             .status_error
             .as_ref()
             .is_some_and(|(_, ts)| now >= *ts + Duration::from_secs(5));
+        if err_expired {
+            self.shared.status_error = None;
+        }
         let toast_expired = self
             .shared
             .ocr
             .toast
             .as_ref()
             .is_some_and(|(_, ts)| now >= *ts + Duration::from_secs(2));
+        if toast_expired {
+            self.shared.ocr.toast = None;
+        }
         if ocr_done || err_expired || toast_expired {
             self.request_all_redraws();
             for p in &mut self.panes {
                 p.next_repaint_at = None;
             }
-            return;
-        }
-        if self.shared.ocr.pending_rx.is_some() {
             return;
         }
         for p in &mut self.panes {
@@ -650,12 +686,16 @@ impl OverlayWindow {
                     PhysicalKey::Code(KeyCode::Digit8) => Some(Tool::Rect),
                     PhysicalKey::Code(KeyCode::Digit9) => Some(Tool::Step),
                     PhysicalKey::Code(KeyCode::Digit0) => Some(Tool::Blur),
-                    PhysicalKey::Code(KeyCode::Minus) if !self.shared.live_draw => Some(Tool::Ocr),
+                    PhysicalKey::Code(KeyCode::Minus) => Some(Tool::Ocr),
                     _ => None,
                 };
                 if let Some(tool) = picked {
                     self.shared.tools.active_tool = tool;
                     if tool == Tool::Ocr {
+                        self.shared.ocr.error = None;
+                        if self.shared.live_draw && !self.shared.has_live_background() {
+                            self.shared.ocr.scanned_rect = None;
+                        }
                         self.shared.ensure_ocr_started();
                     }
                     self.request_all_redraws();
@@ -686,7 +726,8 @@ impl OverlayWindow {
             let prev_rev = self.shared.blur.revision;
             let prev_len = self.shared.annotations.len();
             let toolbar_pane = self.toolbar_pane_index();
-            let outcome = self.panes[pane_idx].draw_frame(&mut self.shared, pane_idx == toolbar_pane);
+            let outcome =
+                self.panes[pane_idx].draw_frame(&mut self.shared, pane_idx == toolbar_pane, true);
             if self.panes.len() > 1
                 && (self.shared.blur.revision != prev_rev
                     || self.shared.annotations.len() != prev_len)
@@ -757,15 +798,31 @@ impl OverlayShared {
         self.status_error = Some((msg, Instant::now()));
     }
 
+    pub(super) fn is_ocr_busy(&self) -> bool {
+        self.ocr.pending_rx.is_some() || self.ocr.live_bg_requested
+    }
+
     pub(super) fn ensure_ocr_started(&mut self) {
-        if self.live_draw || self.input.mode != Mode::Annotating {
+        if self.input.mode != Mode::Annotating {
             return;
         }
         let Some(sel) = self.input.selection else {
             return;
         };
-        if self.ocr.scanned_rect == Some(sel) {
+        if self.ocr.scanned_rect == Some(sel) || self.ocr.error.is_some() {
             return;
+        }
+        if self.live_draw {
+            if self.tools.active_tool != Tool::Ocr {
+                return;
+            }
+            if !self.has_live_background() {
+                if !self.ocr.live_bg_requested {
+                    self.ocr.live_bg_requested = true;
+                    self.blur.need_live_blur_capture = true;
+                }
+                return;
+            }
         }
         self.ocr.scanned_rect = Some(sel);
         self.ocr.lines.clear();
@@ -787,10 +844,14 @@ impl OverlayShared {
         };
 
         let lang = self.lang;
+        let proxy = self.event_proxy.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.ocr.pending_rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(ocr::recognize_text_in_region(&cropped, sel, lang));
+            if let Some(p) = proxy {
+                let _ = p.send_event(AppEvent::OcrDone);
+            }
         });
     }
 
@@ -1227,6 +1288,7 @@ impl OverlayPane {
             mon_offset,
             mon_scale,
             sharp_tex_id: None,
+            sharp_tex_handle: None,
             pending_text_blur: None,
             win_sel_anim_active: false,
             frame_interval,
@@ -1303,7 +1365,7 @@ impl OverlayPane {
                 );
                 let id = sharp.id();
                 self.sharp_tex_id = Some(id);
-                std::mem::forget(sharp);
+                self.sharp_tex_handle = Some(sharp);
                 id
             }
         }
@@ -1315,8 +1377,7 @@ impl OverlayPane {
         shared: &OverlayShared,
         live_box: Option<Rect>,
     ) -> Option<(Rect, egui::TextureId)> {
-        let has_live_bg = !shared.live_draw || shared.has_live_background();
-        if !has_live_bg {
+        if shared.live_draw {
             *cache = None;
             return None;
         }
@@ -1373,7 +1434,12 @@ impl OverlayPane {
         }
     }
 
-    fn draw_frame(&mut self, shared: &mut OverlayShared, draw_toolbar_here: bool) -> OverlayOutcome {
+    fn draw_frame(
+        &mut self,
+        shared: &mut OverlayShared,
+        draw_toolbar_here: bool,
+        allow_outcomes: bool,
+    ) -> OverlayOutcome {
         self.gl_win.make_current();
 
         let sharp_tex = if shared.live_draw {
@@ -1410,8 +1476,8 @@ impl OverlayPane {
         }
         shared.poll_ocr();
         if shared.input.mode == Mode::Annotating
-            && !shared.live_draw
             && shared.input.drag_action.is_none()
+            && (!shared.live_draw || shared.tools.active_tool == Tool::Ocr)
         {
             shared.ensure_ocr_started();
         }
@@ -1693,7 +1759,6 @@ impl OverlayPane {
 
                     if shared.tools.active_tool == Tool::Ocr
                         && shared.input.mode == Mode::Annotating
-                        && !shared.live_draw
                         && let (Some(a), Some(b)) = (shared.ocr.sel_anchor, shared.ocr.sel_focus)
                     {
                         let sel_fill = with_alpha(shared.theme.accent, 105);
@@ -1732,6 +1797,7 @@ impl OverlayPane {
             );
 
             // 3. Floating Toolbar
+            let mut toolbar_rect = None;
             if draw_toolbar_here
                 && shared.input.mode == Mode::Annotating
                 && let Some(sel_global) = shared.input.selection
@@ -1740,9 +1806,10 @@ impl OverlayPane {
                     global_to_local(sel_global.min),
                     global_to_local(sel_global.max),
                 );
-                if let Some(action) =
-                    toolbar::draw_floating_toolbar(ctx, shared, sel_local, local_rect, cmd_held)
-                {
+                let (action, bar_rect) =
+                    toolbar::draw_floating_toolbar(ctx, shared, sel_local, local_rect, cmd_held);
+                toolbar_rect = Some(bar_rect);
+                if let Some(action) = action {
                     outcome = action;
                 }
             }
@@ -1750,7 +1817,13 @@ impl OverlayPane {
             // 4. Visible Error Banner & OCR Floating Pill / Toast
             if draw_toolbar_here {
                 toolbar::draw_error_banner(ctx, shared, local_rect);
-                toolbar::draw_ocr_floating_ui(ctx, shared, local_rect, &global_to_local);
+                toolbar::draw_ocr_floating_ui(
+                    ctx,
+                    shared,
+                    local_rect,
+                    toolbar_rect,
+                    &global_to_local,
+                );
             }
         });
 
@@ -1773,19 +1846,14 @@ impl OverlayPane {
             .gl_win
             .paint_frame([0.0, 0.0, 0.0, clear_alpha], full_output);
 
-        if shared.blur.need_live_blur_capture {
+        if allow_outcomes && outcome == OverlayOutcome::KeepOpen && shared.blur.need_live_blur_capture {
             shared.blur.need_live_blur_capture = false;
             return OverlayOutcome::CaptureLiveBlurBackground;
         }
 
         match repaint_delay {
             Some(delay) if delay.is_zero() => {
-                if shared.input.drag_action.is_some() {
-                    self.next_repaint_at = None;
-                    self.gl_win.window.request_redraw();
-                } else {
-                    self.next_repaint_at = Some(Instant::now() + self.frame_interval);
-                }
+                self.next_repaint_at = Some(Instant::now() + self.frame_interval);
             }
             Some(delay) => {
                 self.next_repaint_at = Some(Instant::now() + delay);
@@ -1897,6 +1965,7 @@ mod tests {
             history: UndoHistory::new(),
             blur: BlurCache::new(),
             ocr: OcrState::new(),
+            event_proxy: None,
             input: InteractionState {
                 modifiers: ModifiersState::empty(),
                 mode: Mode::Annotating,

@@ -1167,10 +1167,13 @@ impl SettingsUiState {
                     section_heading(ui, t.settings_hotkeys, theme);
                     if let Some((warn, _)) = &self.hotkey_warning {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(warn)
-                                    .size(11.0)
-                                    .color(egui::Color32::from_rgb(255, 130, 130)),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(warn)
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                                )
+                                .truncate(),
                             );
                         });
                     }
@@ -1962,13 +1965,15 @@ fn m3_sized_pill_btn(
         )
     });
     let draw_rect = draw_morph_pill(ui, rect, &resp, primary, hovered, pressed, bg, stroke);
-    ui.painter().text(
-        draw_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(12.5),
-        fg,
-    );
+    ui.painter()
+        .with_clip_rect(draw_rect.shrink2(Vec2::new(6.0, 0.0)))
+        .text(
+            draw_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(12.5),
+            fg,
+        );
     enabled && resp.clicked()
 }
 

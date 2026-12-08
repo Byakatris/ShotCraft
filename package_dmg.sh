@@ -28,6 +28,18 @@ for sz in 16 32 128 256 512; do
   sz2=$((sz * 2))
   sips -z $sz2 $sz2 assets/app_icon.png --out "${ICONSET_DIR}/icon_${sz}x${sz}@2x.png" >/dev/null
 done
+if command -v pngquant >/dev/null 2>&1; then
+  pngquant --force --ext .png --quality=65-95 --skip-if-larger "${ICONSET_DIR}"/*.png >/dev/null 2>&1 || true
+elif command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
+  python3 - "${ICONSET_DIR}"/*.png <<'PY'
+import sys
+from PIL import Image
+for path in sys.argv[1:]:
+    im = Image.open(path).convert("RGBA")
+    q = im.quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+    q.save(path, format="PNG", optimize=True)
+PY
+fi
 if command -v oxipng >/dev/null 2>&1; then
   oxipng -o 4 -s "${ICONSET_DIR}"/*.png >/dev/null 2>&1 || true
 fi
@@ -70,6 +82,9 @@ PLIST
 echo "==> Signing ShotCraft.app (ad-hoc)..."
 xattr -cr "${APP_DIR}" 2>/dev/null || true
 codesign --force --sign - "${APP_DIR}"
+
+"${APP_DIR}/Contents/MacOS/ShotCraft" --version
+"${APP_DIR}/Contents/MacOS/ShotCraft" --smoke-test
 
 echo "==> Creating ${DMG_PATH}..."
 cp -R "${APP_DIR}" "${STAGE_DIR}/"

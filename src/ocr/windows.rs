@@ -7,9 +7,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 
 use crate::settings::Language;
 
-use super::preprocess::{
-    build_uncovered_keycap_strip, invert_rgba, map_strip_words_to_lines, sampled_mean_luma,
-};
+use super::icon_filter::filter_icon_hallucinations;
+use super::preprocess::{merge_with_consensus, prepare_grayscale_detail_capped, sampled_mean_luma};
 use super::{prioritized_ocr_languages, NormalizedLine, NormalizedWord};
 
 struct ComGuard(bool);
@@ -31,16 +30,22 @@ impl Drop for ComGuard {
     }
 }
 
-fn run_winrt_ocr(engine: &OcrEngine, src: &RgbaImage) -> Result<Vec<NormalizedLine>, String> {
-    let w = src.width();
-    let h = src.height();
+fn run_winrt_ocr_buf(
+    engine: &OcrEngine,
+    raw: &[u8],
+    w: u32,
+    h: u32,
+    fmt: BitmapPixelFormat,
+    alpha: BitmapAlphaMode,
+    pass_bit: u8,
+) -> Result<Vec<NormalizedLine>, String> {
     if w == 0 || h == 0 {
         return Ok(Vec::new());
     }
 
     let writer = DataWriter::new().map_err(|e| format!("DataWriter failed: {e}"))?;
     writer
-        .WriteBytes(src.as_raw())
+        .WriteBytes(raw)
         .map_err(|e| format!("WriteBytes failed: {e}"))?;
     let buf = writer
         .DetachBuffer()
@@ -48,10 +53,10 @@ fn run_winrt_ocr(engine: &OcrEngine, src: &RgbaImage) -> Result<Vec<NormalizedLi
 
     let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buf,
-        BitmapPixelFormat::Rgba8,
+        fmt,
         w as i32,
         h as i32,
-        BitmapAlphaMode::Straight,
+        alpha,
     )
     .map_err(|e| format!("SoftwareBitmap failed: {e}"))?;
 
@@ -99,6 +104,10 @@ fn run_winrt_ocr(engine: &OcrEngine, src: &RgbaImage) -> Result<Vec<NormalizedLi
                     words.push(NormalizedWord {
                         text: w_text,
                         norm_rect: [x0, y0, x1, y1],
+                        confidence: 0.85,
+                        cand_margin: 0.7,
+                        pass_mask: pass_bit,
+                        pass_exact_agree: false,
                     });
                 }
             }
@@ -127,28 +136,6 @@ pub(super) fn recognize_normalized(
         return Ok(Vec::new());
     }
 
-    // Invert dark UIs so light text becomes crisp dark-on-light for WinRT OcrEngine,
-    // and upscale 1x/small captures so small UI labels are detected reliably.
-    let inverted_storage = if sampled_mean_luma(img) < 128 {
-        Some(invert_rgba(img))
-    } else {
-        None
-    };
-    let contrast_img = inverted_storage.as_ref().unwrap_or(img);
-
-    let upscaled;
-    let src = if orig_w < 1600 && orig_h < 1200 {
-        upscaled = image::imageops::resize(
-            contrast_img,
-            orig_w * 2,
-            orig_h * 2,
-            image::imageops::FilterType::Triangle,
-        );
-        &upscaled
-    } else {
-        contrast_img
-    };
-
     let _com = ComGuard::new_mta();
 
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()
@@ -165,22 +152,43 @@ pub(super) fn recognize_normalized(
         })
         .map_err(|e| format!("Windows OCR engine unavailable: {e}"))?;
 
-    let mut lines = run_winrt_ocr(&engine, src)?;
+    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600);
+    let mean_luma = sampled_mean_luma(img);
+    let (gw, gh, gray_buf) = prepare_grayscale_detail_capped(img, mean_luma, max_dim);
 
-    // Rescue any remaining uncovered boxed single-glyph ROIs (e.g. [1]..[4]) in one batched strip.
-    let covered: Vec<[f32; 4]> = lines
+    let (mut lines, rejected) = filter_icon_hallucinations(
+        img,
+        run_winrt_ocr_buf(
+            &engine,
+            img.as_raw(),
+            orig_w,
+            orig_h,
+            BitmapPixelFormat::Rgba8,
+            BitmapAlphaMode::Straight,
+            0b1,
+        )?,
+        &[],
+    );
+    let neighbors: Vec<[f32; 4]> = lines
         .iter()
-        .flat_map(|l| l.words.iter().map(|w| w.norm_rect))
+        .flat_map(|l| l.words.iter())
+        .filter(|w| w.text.chars().filter(|c| c.is_alphanumeric()).count() >= 2)
+        .map(|w| w.norm_rect)
+        .take(12)
         .collect();
-    if let Some(strip) = build_uncovered_keycap_strip(img, &covered) {
-        let strip_engine = WinLanguage::CreateLanguage(&windows::core::HSTRING::from("en-US"))
-            .and_then(|l| OcrEngine::TryCreateFromLanguage(&l))
-            .unwrap_or_else(|_| engine.clone());
-        if let Ok(strip_lines) = run_winrt_ocr(&strip_engine, &strip.image) {
-            let strip_words: Vec<NormalizedWord> =
-                strip_lines.into_iter().flat_map(|l| l.words).collect();
-            lines.extend(map_strip_words_to_lines(&strip, &strip_words));
-        }
+
+    // Pass 2: general-purpose border-dissolving 2x Gray8 image (capped to WinRT MaxImageDimension)
+    if let Ok(extra) = run_winrt_ocr_buf(
+        &engine,
+        &gray_buf,
+        gw,
+        gh,
+        BitmapPixelFormat::Gray8,
+        BitmapAlphaMode::Ignore,
+        0b10,
+    ) {
+        let (filtered_extra, _) = filter_icon_hallucinations(img, extra, &neighbors);
+        merge_with_consensus(&mut lines, filtered_extra, &rejected, |_| true);
     }
 
     Ok(lines)

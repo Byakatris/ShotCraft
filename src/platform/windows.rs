@@ -526,7 +526,11 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                         break;
                     }
                     let ready = frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
-                    if ready
+                    let identity_rotation = output.GetDesc().is_ok_and(|d| {
+                        d.Rotation == windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY
+                    });
+                    if identity_rotation
+                        && ready
                         && let Some(res) = res
                         && let Ok(tex) = res.cast::<ID3D11Texture2D>()
                     {

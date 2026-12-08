@@ -31,6 +31,9 @@ jobs:
         env:
           SHOTCRAFT_RELEASE_PUBKEY: ${{ secrets.SHOTCRAFT_RELEASE_PUBKEY }}
         run: |
+          if ! command -v pngquant >/dev/null 2>&1; then
+            brew install pngquant || true
+          fi
           chmod +x package_dmg.sh
           ./package_dmg.sh
           dist/ShotCraft.app/Contents/MacOS/ShotCraft --version
@@ -142,7 +145,6 @@ jobs:
             pkg-config \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
-            libxdo-dev \
             libxcb1-dev \
             libxcb-shm0-dev \
             libxcb-randr0-dev \
@@ -211,14 +213,20 @@ jobs:
             TAG="v${APP_VERSION}"
           fi
 
+          set -euo pipefail
           (cd release_assets && sha256sum * > SHA256SUMS.txt)
           AVG_MB="$(python3 -c 'import pathlib; files=[p for p in pathlib.Path("release_assets").iterdir() if p.is_file() and not p.name.startswith("SHA256SUMS")]; avg=(sum(p.stat().st_size for p in files)/len(files))/(1024*1024) if files else 2.0; print(f"{avg:.1f}")')"
           if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
             KEY_FILE="$(mktemp)"
+            trap 'rm -f "${KEY_FILE}"' EXIT
             printf '%s\n' "${RELEASE_SIGNING_KEY}" > "${KEY_FILE}"
             openssl pkeyutl -sign -inkey "${KEY_FILE}" -rawin -in release_assets/SHA256SUMS.txt \
               | python3 -c "import sys; print(sys.stdin.buffer.read().hex())" > release_assets/SHA256SUMS.txt.sig
-            rm -f "${KEY_FILE}"
+            SIG_HEX="$(tr -d '[:space:]' < release_assets/SHA256SUMS.txt.sig)"
+            if [ "${#SIG_HEX}" -ne 128 ]; then
+              echo "ERROR: Expected 128-hex-char Ed25519 signature, got ${#SIG_HEX} chars" >&2
+              exit 1
+            fi
           fi
 
           printf '%s\n' \
@@ -235,7 +243,7 @@ jobs:
             "- **Checksums:** \`SHA256SUMS.txt\` (with optional \`SHA256SUMS.txt.sig\` Ed25519 signature)" \
             "" \
             "### Highlights" \
-            "- **Instant On-Screenshot Text Selection (OCR \`[-]\`):** Native Apple \`Vision.framework\` (macOS) & WinRT \`OcrEngine\` (Windows) with eager background pre-warming, 15 languages (excluding Russian), dark-UI inversion + 3-pass keycap digit rescue, and \`Cmd/Ctrl+A\` / \`Cmd/Ctrl+C\` text copy" \
+            "- **Instant On-Screenshot & Screen-Draw OCR (\`[-]\`):** Native Apple \`Vision.framework\` (macOS), WinRT \`OcrEngine\` (Windows), and Tesseract (Linux) across 10 languages (excluding Russian), with unified 2-pass border-dissolving preprocessing, pure-Rust UI icon filtering, XY-Cut++ multi-column layout, and \`Cmd/Ctrl+A\` / \`Cmd/Ctrl+C\` text copy" \
             "- Native platform & DXGI Desktop Duplication capture pipeline with zero-delay \`WDA_EXCLUDEFROMCAPTURE\` on Windows, multi-monitor lazy region cropping, and multi-format PNG + \`CF_DIB\` clipboard" \
             "- DirectComposition + \`WGL_NV_DX_interop2\` transparent GPU presentation on Windows with automatic \`UpdateLayeredWindow\` fallback" \
             "- Native OS TLS (\`native-tls\` / Schannel & Security.framework) on Windows/macOS, \`ed25519-compact\` updater verification, \`fc-match\` system font discovery on Linux, and a re-check updates button next to **Update** in Settings" \

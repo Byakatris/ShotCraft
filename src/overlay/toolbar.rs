@@ -245,14 +245,13 @@ pub(super) fn draw_floating_toolbar(
     sel: Rect,
     local_rect: Rect,
     cmd_held: bool,
-) -> Option<OverlayOutcome> {
+) -> (Option<OverlayOutcome>, Rect) {
     let is_vert = shared.toolbar_layout == ToolbarLayout::Vertical;
-    let has_ocr = !shared.live_draw;
     let grip_pad = 10.0;
     let (bar_w, bar_h) = if is_vert {
-        (96.0, if has_ocr { 596.0 } else { 560.0 } + grip_pad)
+        (96.0, 596.0 + grip_pad)
     } else {
-        (if has_ocr { 629.0 } else { 592.0 } + grip_pad, 84.0)
+        (629.0 + grip_pad, 84.0)
     };
 
     let (default_x, default_y) = if is_vert {
@@ -363,7 +362,7 @@ pub(super) fn draw_floating_toolbar(
             let tip_rect = Strings::with_mod(t.tool_rect);
             let tip_blur = Strings::with_mod(t.tool_blur);
 
-            let mut tools: Vec<ToolEntry<'_>> = vec![
+            let tools: Vec<ToolEntry<'_>> = vec![
                 (Tool::Move, "t_move", t.tool_move, ToolIconKind::Static(icons::draw_move_icon)),
                 (Tool::Pen, "t_pen", &tip_pen, ToolIconKind::Mod(icons::draw_pen_icon)),
                 (Tool::Marker, "t_marker", &tip_marker, ToolIconKind::Mod(icons::draw_marker_icon)),
@@ -374,15 +373,8 @@ pub(super) fn draw_floating_toolbar(
                 (Tool::Rect, "t_rect", &tip_rect, ToolIconKind::Mod(icons::draw_rect_icon)),
                 (Tool::Step, "t_step", t.tool_step, ToolIconKind::Static(icons::draw_step_icon)),
                 (Tool::Blur, "t_blur", &tip_blur, ToolIconKind::Mod(icons::draw_blur_icon)),
+                (Tool::Ocr, "t_ocr", t.tool_ocr, ToolIconKind::Static(icons::draw_ocr_icon)),
             ];
-            if has_ocr {
-                tools.push((
-                    Tool::Ocr,
-                    "t_ocr",
-                    t.tool_ocr,
-                    ToolIconKind::Static(icons::draw_ocr_icon),
-                ));
-            }
 
             let prev_color_pos = shared.tools.color_pos;
             let prev_thick = shared.tools.thickness;
@@ -563,7 +555,7 @@ pub(super) fn draw_floating_toolbar(
             }
         });
 
-    outcome
+    (outcome, bar_rect)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -602,6 +594,10 @@ fn render_tool_and_action_buttons(
             shared.commit_pending_text();
             shared.tools.active_tool = tool;
             if tool == Tool::Ocr {
+                shared.ocr.error = None;
+                if shared.live_draw && !shared.has_live_background() {
+                    shared.ocr.scanned_rect = None;
+                }
                 shared.ensure_ocr_started();
             }
         }
@@ -691,6 +687,7 @@ pub(super) fn draw_ocr_floating_ui(
     ctx: &egui::Context,
     shared: &mut OverlayShared,
     local_rect: Rect,
+    toolbar_rect: Option<Rect>,
     global_to_local: &dyn Fn(Pos2) -> Pos2,
 ) {
     let t = Strings::for_lang(shared.lang);
@@ -718,7 +715,6 @@ pub(super) fn draw_ocr_floating_ui(
 
     if shared.tools.active_tool != Tool::Ocr
         || shared.input.mode != super::Mode::Annotating
-        || shared.live_draw
     {
         return;
     }
@@ -729,9 +725,10 @@ pub(super) fn draw_ocr_floating_ui(
     let sel_local = Rect::from_min_max(
         global_to_local(sel_global.min),
         global_to_local(sel_global.max),
-    );
+    )
+    .intersect(local_rect);
 
-    if shared.ocr.pending_rx.is_some() {
+    if shared.is_ocr_busy() {
         let msg = t.ocr_scanning;
         let w = (msg.chars().count() as f32 * 7.4 + 28.0).clamp(140.0, 320.0);
         let pos = Pos2::new(
@@ -788,10 +785,61 @@ pub(super) fn draw_ocr_floating_ui(
     let label = t.ocr_copy_text;
     let w = (label.chars().count() as f32 * 7.6 + 32.0).clamp(120.0, 260.0);
     let h = 32.0;
-    let pos = Pos2::new(
-        (sel_local.center().x - w * 0.5).clamp(12.0, (local_rect.max.x - w - 12.0).max(12.0)),
-        (sel_local.bottom() - h - 12.0).clamp(12.0, (local_rect.max.y - h - 12.0).max(12.0)),
-    );
+    let min_x = 12.0;
+    let max_x = (local_rect.max.x - w - 12.0).max(12.0);
+    let min_y = 12.0;
+    let max_y = (local_rect.max.y - h - 12.0).max(12.0);
+
+    let sel_union = if let (Some(a), Some(b)) = (shared.ocr.sel_anchor, shared.ocr.sel_focus) {
+        let mut u: Option<Rect> = None;
+        for hr in crate::ocr::selection_highlight_rects(&shared.ocr.lines, a, b) {
+            let lr = Rect::from_min_max(global_to_local(hr.min), global_to_local(hr.max));
+            if local_rect.intersects(lr) {
+                u = Some(match u {
+                    Some(prev) => prev.union(lr),
+                    None => lr,
+                });
+            }
+        }
+        u
+    } else {
+        None
+    };
+
+    let anchor_x = sel_union.map_or(sel_local.center().x, |u| u.center().x);
+    let cand_x = (anchor_x - w * 0.5).clamp(min_x, max_x);
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(u) = sel_union {
+        candidates.push(Pos2::new(cand_x, (u.bottom() + 10.0).clamp(min_y, max_y)));
+        candidates.push(Pos2::new(cand_x, (u.top() - h - 10.0).clamp(min_y, max_y)));
+    }
+    candidates.push(Pos2::new(
+        (sel_local.center().x - w * 0.5).clamp(min_x, max_x),
+        (sel_local.bottom() - h - 12.0).clamp(min_y, max_y),
+    ));
+    candidates.push(Pos2::new(
+        (sel_local.center().x - w * 0.5).clamp(min_x, max_x),
+        (sel_local.top() + 12.0).clamp(min_y, max_y),
+    ));
+    let pos = candidates
+        .into_iter()
+        .find(|&p| {
+            let r = Rect::from_min_size(p, Vec2::new(w, h));
+            toolbar_rect.is_none_or(|tb| !tb.expand(6.0).intersects(r))
+        })
+        .unwrap_or_else(|| {
+            let fallback_y = toolbar_rect.map_or(
+                (sel_local.bottom() - h - 12.0).clamp(min_y, max_y),
+                |tb| {
+                    if tb.top() > h + 24.0 {
+                        (tb.top() - h - 10.0).clamp(min_y, max_y)
+                    } else {
+                        (tb.bottom() + 10.0).clamp(min_y, max_y)
+                    }
+                },
+            );
+            Pos2::new(cand_x, fallback_y)
+        });
     let mut clicked = false;
     egui::Area::new(egui::Id::new("ocr_copy_text_pill"))
         .fixed_pos(pos)

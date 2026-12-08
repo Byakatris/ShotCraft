@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::process::{Command, Stdio};
 
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 
 use crate::settings::Language;
 
+use super::icon_filter::filter_icon_hallucinations;
+use super::preprocess::prepare_grayscale_detail_l8;
 use super::{NormalizedLine, NormalizedWord};
 
 pub(super) fn recognize_normalized(
@@ -19,13 +21,18 @@ pub(super) fn recognize_normalized(
         return Ok(Vec::new());
     }
 
+    let (pw, ph, gray) = prepare_grayscale_detail_l8(img);
     let mut png_bytes = Vec::new();
-    PngEncoder::new(Cursor::new(&mut png_bytes))
-        .write_image(img.as_raw(), w, h, ExtendedColorType::Rgba8)
-        .map_err(|e| format!("PNG encode for OCR failed: {e}"))?;
+    PngEncoder::new_with_quality(
+        Cursor::new(&mut png_bytes),
+        CompressionType::Fast,
+        FilterType::NoFilter,
+    )
+    .write_image(&gray, pw, ph, ExtendedColorType::L8)
+    .map_err(|e| format!("PNG encode for OCR failed: {e}"))?;
 
     let mut child = Command::new("tesseract")
-        .args(["stdin", "stdout", "--psm", "6", "tsv"])
+        .args(["stdin", "stdout", "--psm", "11", "tsv"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -44,8 +51,8 @@ pub(super) fn recognize_normalized(
     }
 
     let tsv = String::from_utf8_lossy(&output.stdout);
-    let fw = w as f32;
-    let fh = h as f32;
+    let fw = pw.max(1) as f32;
+    let fh = ph.max(1) as f32;
 
     // Group words by (block_num, par_num, line_num)
     let mut grouped: BTreeMap<(i32, i32, i32), Vec<NormalizedWord>> = BTreeMap::new();
@@ -69,6 +76,7 @@ pub(super) fn recognize_normalized(
         let top: f32 = cols[7].parse().unwrap_or(0.0);
         let width: f32 = cols[8].parse().unwrap_or(0.0);
         let height: f32 = cols[9].parse().unwrap_or(0.0);
+        let conf: f32 = cols[10].parse::<f32>().map_or(0.8, |c| (c / 100.0).clamp(0.0, 1.0));
         if width <= 0.0 || height <= 0.0 {
             continue;
         }
@@ -84,6 +92,10 @@ pub(super) fn recognize_normalized(
                     ((left + width) / fw).clamp(0.0, 1.0),
                     ((top + height) / fh).clamp(0.0, 1.0),
                 ],
+                confidence: conf,
+                cand_margin: conf,
+                pass_mask: 0b1,
+                pass_exact_agree: false,
             });
     }
 
@@ -114,5 +126,6 @@ pub(super) fn recognize_normalized(
         });
     }
 
-    Ok(out)
+    let (filtered, _) = filter_icon_hallucinations(img, out, &[]);
+    Ok(filtered)
 }

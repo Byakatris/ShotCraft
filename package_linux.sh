@@ -50,7 +50,7 @@ Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
 Maintainer: Byaka_tris <d3n.1y0@gmail.com>
-Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libayatana-appindicator3-1 | libappindicator3-1, libxcb1, libxcb-shm0, libxcb-randr0, libegl1, libgl1, libx11-6, libxdo3, libxkbcommon0, libdbus-1-3, libpipewire-0.3-0, libgbm1
+Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libayatana-appindicator3-1 | libappindicator3-1, libxcb1, libxcb-shm0, libxcb-randr0, libegl1, libgl1, libx11-6, libxkbcommon0, libdbus-1-3, libpipewire-0.3-0 | libpipewire-0.3-0t64, libgbm1
 Recommends: xdg-utils, libnotify-bin, zenity | kdialog
 Description: ShotCraft - Lightweight screenshot and live screen-annotation app
  Fast cross-platform screenshot, annotation, and live screen-draw utility written in Rust.
@@ -86,7 +86,7 @@ DESKTOP
 echo "Installed ShotCraft to $TARGET_BIN"
 INSTALL
 chmod 755 "${TAR_STAGE}/install.sh"
-tar -C "${DIST_DIR}/tar_stage" -czf "${TAR_PATH}" "${TAR_STAGE_NAME}"
+GZIP=-9n tar -C "${DIST_DIR}/tar_stage" -czf "${TAR_PATH}" "${TAR_STAGE_NAME}"
 
 rm -rf "${DEB_STAGE}" "${DIST_DIR}/tar_stage"
 ls -lh "${DEB_PATH}" "${TAR_PATH}"

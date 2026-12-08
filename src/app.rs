@@ -35,6 +35,7 @@ pub enum AppEvent {
         result: Result<updater::UpdateCheckResult, String>,
         manual: bool,
     },
+    OcrDone,
     UpdateDownloadProgress {
         version: String,
         progress: f32,
@@ -433,6 +434,7 @@ impl ShotCraftApp {
             initial_tool: self.settings.last_tool,
             initial_annotations,
             initial_step_counter,
+            event_proxy: self.event_proxy.clone(),
         }
     }
 
@@ -736,6 +738,11 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                     self.sync_update_state(updater::UpdateState::Failed(err));
                 }
             },
+            AppEvent::OcrDone => {
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.poll_ocr_and_redraw();
+                }
+            }
             AppEvent::Menu(ev) => {
                 let action = match ev.id.0.as_str() {
                     tray::ID_CAPTURE_FULL => Some(TrayMenuAction::CaptureFull),
@@ -898,17 +905,20 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                                     Ok(screens) => {
                                         if let Some(ov) = &mut self.overlay {
                                             ov.set_live_background(screens);
-                                            ov.show_all();
+                                            if !ov.all_excluded_from_capture() {
+                                                ov.show_all();
+                                            }
                                         }
                                     }
                                     Err(e) => {
+                                        let msg = format!("{}: {e}", t.err_capture_failed);
                                         if let Some(ov) = &mut self.overlay {
-                                            ov.show_all();
+                                            ov.on_live_background_failed(msg.clone());
+                                            if !ov.all_excluded_from_capture() {
+                                                ov.show_all();
+                                            }
                                         }
-                                        diagnostics::notify_error(
-                                            "ShotCraft",
-                                            &format!("{}: {e}", t.err_capture_failed),
-                                        );
+                                        diagnostics::notify_error("ShotCraft", &msg);
                                     }
                                 }
                             }
