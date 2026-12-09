@@ -124,49 +124,42 @@ pub(super) fn handle_canvas_pointer(
         }
         if resp.triple_clicked()
             && let Some(pos) = resp.interact_pointer_pos().map(to_global)
-            && let Some(c) = crate::ocr::hit_test_cursor(&shared.ocr.lines, pos)
         {
-            let flat = crate::ocr::flatten_words(&shared.ocr.lines);
-            if let Some(target_line) = flat.get(c.word_idx).map(|fw| fw.line_idx) {
-                let first_idx = flat.iter().position(|fw| fw.line_idx == target_line);
-                let last_idx = flat.iter().rposition(|fw| fw.line_idx == target_line);
-                if let (Some(first), Some(last)) = (first_idx, last_idx) {
-                    let len = flat[last].word.text.chars().count();
-                    shared.ocr.sel_anchor = Some(crate::ocr::TextCursor {
-                        word_idx: first,
-                        char_idx: 0,
-                    });
-                    shared.ocr.sel_focus = Some(crate::ocr::TextCursor {
-                        word_idx: last,
-                        char_idx: len,
-                    });
-                }
+            let win_rects: Vec<Rect> = shared.windows.iter().map(|w| w.rect).collect();
+            if let Some(c) = crate::ocr::hit_test_anchor(&shared.ocr.lines, pos, &win_rects)
+                && let Some((first, last)) =
+                    crate::ocr::block_range_for_cursor(&shared.ocr.lines, c)
+            {
+                shared.ocr.sel_anchor = Some(first);
+                shared.ocr.sel_focus = Some(last);
             }
         } else if resp.double_clicked()
             && let Some(pos) = resp.interact_pointer_pos().map(to_global)
-            && let Some(c) = crate::ocr::hit_test_cursor(&shared.ocr.lines, pos)
         {
-            let flat = crate::ocr::flatten_words(&shared.ocr.lines);
-            if let Some(fw) = flat.get(c.word_idx) {
-                let chars: Vec<char> = fw.word.text.chars().collect();
-                let len = chars.len();
-                let (mut c0, mut c1) = (0usize, len);
-                if len >= 2 {
-                    let lead = chars.iter().take_while(|ch| !ch.is_alphanumeric()).count();
-                    let trail = chars.iter().rev().take_while(|ch| !ch.is_alphanumeric()).count();
-                    if lead + trail < len && c.char_idx >= lead && c.char_idx <= len - trail {
-                        c0 = lead;
-                        c1 = len - trail;
+            let win_rects: Vec<Rect> = shared.windows.iter().map(|w| w.rect).collect();
+            if let Some(c) = crate::ocr::hit_test_anchor(&shared.ocr.lines, pos, &win_rects) {
+                let flat = crate::ocr::flatten_words(&shared.ocr.lines);
+                if let Some(fw) = flat.get(c.word_idx) {
+                    let chars: Vec<char> = fw.word.text.chars().collect();
+                    let len = chars.len();
+                    let (mut c0, mut c1) = (0usize, len);
+                    if len >= 2 {
+                        let lead = chars.iter().take_while(|ch| !ch.is_alphanumeric()).count();
+                        let trail = chars.iter().rev().take_while(|ch| !ch.is_alphanumeric()).count();
+                        if lead + trail < len && c.char_idx >= lead && c.char_idx <= len - trail {
+                            c0 = lead;
+                            c1 = len - trail;
+                        }
                     }
+                    shared.ocr.sel_anchor = Some(crate::ocr::TextCursor {
+                        word_idx: c.word_idx,
+                        char_idx: c0,
+                    });
+                    shared.ocr.sel_focus = Some(crate::ocr::TextCursor {
+                        word_idx: c.word_idx,
+                        char_idx: c1,
+                    });
                 }
-                shared.ocr.sel_anchor = Some(crate::ocr::TextCursor {
-                    word_idx: c.word_idx,
-                    char_idx: c0,
-                });
-                shared.ocr.sel_focus = Some(crate::ocr::TextCursor {
-                    word_idx: c.word_idx,
-                    char_idx: c1,
-                });
             }
         } else if resp.drag_started() {
             if let Some(start) = ctx
@@ -174,32 +167,51 @@ pub(super) fn handle_canvas_pointer(
                 .or_else(|| resp.interact_pointer_pos())
                 .map(to_global)
             {
-                if let Some(c) = crate::ocr::hit_test_cursor(&shared.ocr.lines, start) {
-                    if shift_held && shared.ocr.sel_anchor.is_some() {
-                        shared.ocr.sel_focus = Some(c);
-                    } else {
-                        shared.ocr.sel_anchor = Some(c);
+                if shift_held
+                    && let Some(anchor) = shared.ocr.sel_anchor
+                {
+                    if let Some(c) =
+                        crate::ocr::hit_test_cursor_in_scope(&shared.ocr.lines, start, anchor)
+                    {
                         shared.ocr.sel_focus = Some(c);
                     }
-                } else if !shift_held {
-                    shared.ocr.sel_anchor = None;
-                    shared.ocr.sel_focus = None;
+                } else {
+                    let win_rects: Vec<Rect> = shared.windows.iter().map(|w| w.rect).collect();
+                    if let Some(c) =
+                        crate::ocr::hit_test_anchor(&shared.ocr.lines, start, &win_rects)
+                    {
+                        shared.ocr.sel_anchor = Some(c);
+                        shared.ocr.sel_focus = Some(c);
+                    } else {
+                        shared.ocr.sel_anchor = None;
+                        shared.ocr.sel_focus = None;
+                    }
                 }
             }
         } else if resp.dragged() {
-            if let Some(curr) = resp.interact_pointer_pos().map(to_global)
-                && let Some(c) = crate::ocr::hit_test_cursor(&shared.ocr.lines, curr)
-            {
-                if shared.ocr.sel_anchor.is_none() {
-                    shared.ocr.sel_anchor = Some(c);
+            if let Some(curr) = resp.interact_pointer_pos().map(to_global) {
+                if let Some(anchor) = shared.ocr.sel_anchor {
+                    if let Some(c) =
+                        crate::ocr::hit_test_cursor_in_scope(&shared.ocr.lines, curr, anchor)
+                    {
+                        shared.ocr.sel_focus = Some(c);
+                    }
+                } else {
+                    let win_rects: Vec<Rect> = shared.windows.iter().map(|w| w.rect).collect();
+                    if let Some(c) =
+                        crate::ocr::hit_test_anchor(&shared.ocr.lines, curr, &win_rects)
+                    {
+                        shared.ocr.sel_anchor = Some(c);
+                        shared.ocr.sel_focus = Some(c);
+                    }
                 }
-                shared.ocr.sel_focus = Some(c);
             }
         } else if resp.clicked() {
             if shift_held
-                && shared.ocr.sel_anchor.is_some()
+                && let Some(anchor) = shared.ocr.sel_anchor
                 && let Some(pos) = resp.interact_pointer_pos().map(to_global)
-                && let Some(c) = crate::ocr::hit_test_cursor(&shared.ocr.lines, pos)
+                && let Some(c) =
+                    crate::ocr::hit_test_cursor_in_scope(&shared.ocr.lines, pos, anchor)
             {
                 shared.ocr.sel_focus = Some(c);
             } else {

@@ -466,12 +466,8 @@ impl ShotCraftApp {
         let t = Strings::for_lang(self.settings.language);
         match capture_all_monitors() {
             Ok(screens) => {
-                let windows = if window_select_mode {
-                    let virt = composite_monitors_metadata(&screens);
-                    list_windows_on_screen(&virt)
-                } else {
-                    Vec::new()
-                };
+                let virt = composite_monitors_metadata(&screens);
+                let windows = list_windows_on_screen(&virt);
                 let cfg = self.overlay_config(
                     screens,
                     windows,
@@ -903,8 +899,10 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                                 let t = Strings::for_lang(self.settings.language);
                                 match capture_all_monitors() {
                                     Ok(screens) => {
+                                        let virt = composite_monitors_metadata(&screens);
+                                        let windows = list_windows_on_screen(&virt);
                                         if let Some(ov) = &mut self.overlay {
-                                            ov.set_live_background(screens);
+                                            ov.set_live_background(screens, windows);
                                             if !ov.all_excluded_from_capture() {
                                                 ov.show_all();
                                             }

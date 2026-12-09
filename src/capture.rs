@@ -615,9 +615,7 @@ pub fn list_windows_on_screen(screen: &CapturedScreen) -> Vec<WindowCandidate> {
 
     let mut entries: Vec<(i32, WindowCandidate)> = Vec::new();
     for w in windows {
-        if w.pid().ok() == Some(my_pid) {
-            continue;
-        }
+        let is_own = w.pid().ok() == Some(my_pid);
         if w.is_minimized().unwrap_or(false) {
             continue;
         }
@@ -654,6 +652,15 @@ pub fn list_windows_on_screen(screen: &CapturedScreen) -> Vec<WindowCandidate> {
         }
 
         let title = w.title().unwrap_or_default();
+        if is_own
+            && (title.is_empty()
+                || matches!(
+                    title.as_str(),
+                    "ShotCraft Capture" | "ShotCraft Flash" | "ShotCraft Menu"
+                ))
+        {
+            continue;
+        }
         let label = if title.is_empty() {
             app
         } else if app.is_empty() {

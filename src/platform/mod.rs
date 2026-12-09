@@ -120,13 +120,20 @@ pub fn exclude_window_from_capture(raw_handle: RawWindowHandle) -> bool {
     imp::exclude_window_from_capture(raw_handle)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayWinMode {
+    DComp,
+    LayeredPerPixel,
+    LayeredOpaque,
+}
+
 pub fn configure_overlay_window(
     raw_handle: RawWindowHandle,
     physical_bounds: Option<(i32, i32, u32, u32)>,
     transparent: bool,
-    use_layered: bool,
+    mode: OverlayWinMode,
 ) {
-    imp::configure_overlay_window(raw_handle, physical_bounds, transparent, use_layered);
+    imp::configure_overlay_window(raw_handle, physical_bounds, transparent, mode);
 }
 
 pub fn configure_settings_window(raw_handle: RawWindowHandle, titlebar_rgb: (u8, u8, u8)) {
@@ -163,6 +170,11 @@ pub fn set_window_foreground(raw_handle: RawWindowHandle) {
 #[cfg(target_os = "windows")]
 pub fn ensure_layered_style(raw_handle: RawWindowHandle) {
     imp::ensure_layered_style(raw_handle);
+}
+
+#[cfg(target_os = "windows")]
+pub fn ensure_opaque_layered_style(raw_handle: RawWindowHandle) {
+    imp::ensure_opaque_layered_style(raw_handle);
 }
 
 #[cfg(target_os = "macos")]

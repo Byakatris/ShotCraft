@@ -6,7 +6,7 @@
 
 **Ultra-fast, ~1.9 MB cross-platform screenshot & live screen-annotation app in Rust.**
 
-[![Release v0.7.5](https://img.shields.io/badge/release-v0.7.5-5EEAD4?style=flat-square&logo=github&logoColor=white)](https://github.com/Byakatris/ShotCraft/releases/latest)
+[![Release v0.7.6](https://img.shields.io/badge/release-v0.7.6-5EEAD4?style=flat-square&logo=github&logoColor=white)](https://github.com/Byakatris/ShotCraft/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Byakatris/ShotCraft/ci.yml?branch=main&style=flat-square&label=CI%20(macOS%20%7C%20Win%20%7C%20Linux))](https://github.com/Byakatris/ShotCraft/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -14,26 +14,25 @@
 
 ---
 
-## Download `v0.7.5`
+## Download `v0.7.6`
 
 Pick your platform for a direct 1-click installer (or view [all releases](https://github.com/Byakatris/ShotCraft/releases/latest)):
 
 | Platform | Direct Installer | Architecture |
 | :--- | :--- | :--- |
-| **macOS** | [**Download `ShotCraft-v0.7.5.dmg`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.5/ShotCraft-v0.7.5.dmg) | Apple Silicon (`arm64`) |
-| **Windows (x64)** | [**Download `ShotCraft-v0.7.5-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.5/ShotCraft-v0.7.5-Setup.exe) | Windows 10/11 (`x64`) |
-| **Windows (ARM64)** | [**Download `ShotCraft-v0.7.5-arm64-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.5/ShotCraft-v0.7.5-arm64-Setup.exe) | Windows 11 (`arm64`) |
-| **Linux (Debian / Ubuntu)** | [**Download `ShotCraft-v0.7.5-linux-amd64.deb`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.5/ShotCraft-v0.7.5-linux-amd64.deb) | Ubuntu / Debian (`amd64`) |
-| **Linux (Universal)** | [**Download `ShotCraft-v0.7.5-linux-x86_64.tar.gz`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.5/ShotCraft-v0.7.5-linux-x86_64.tar.gz) | Any x86_64 distro |
+| **macOS** | [**Download `ShotCraft-v0.7.6.dmg`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.6/ShotCraft-v0.7.6.dmg) | Apple Silicon (`arm64`) |
+| **Windows (x64)** | [**Download `ShotCraft-v0.7.6-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.6/ShotCraft-v0.7.6-Setup.exe) | Windows 10/11 (`x64`) |
+| **Windows (ARM64)** | [**Download `ShotCraft-v0.7.6-arm64-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.6/ShotCraft-v0.7.6-arm64-Setup.exe) | Windows 11 (`arm64`) |
+| **Linux (Debian / Ubuntu)** | [**Download `ShotCraft-v0.7.6-linux-amd64.deb`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.6/ShotCraft-v0.7.6-linux-amd64.deb) | Ubuntu / Debian (`amd64`) |
+| **Linux (Universal)** | [**Download `ShotCraft-v0.7.6-linux-x86_64.tar.gz`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.6/ShotCraft-v0.7.6-linux-x86_64.tar.gz) | Any x86_64 distro |
 
 ---
 
-## What's New in `v0.7.5`
+## What's New in `v0.7.6`
 
-- **OCR in Screen Draw Mode (`Opt/Alt+Shift+4`):** On-screen text selection (`[-]`) now works directly in transparent live Screen Draw mode in addition to Area and Window capture, with `Shift+Click` range extension and punctuation-trimmed double-click.
-- **Unified 2-Pass OCR & Pure-Rust UI Icon Filter:** Replaced special-case digit hacks with a unified 2-pass border-dissolving OCR pipeline (Apple `Vision.framework`, WinRT `OcrEngine`, Tesseract), topology + color UI chrome filtering (suppressing icons like `[T]`, `∠`, `✎`, dropdown `v`, and colored icons while preserving `[1]..[4]` keycaps and single-letter words), and XY-Cut++ multi-column layout.
-- **10 OCR Languages (Excluding Russian):** Prioritizes the active app language across all 10 UI languages (`English`, `Українська`, `Español`, `Français`, `Deutsch`, `Polski`, `Italiano`, `Português`, `Türkçe`, `Nederlands`).
-- **Audit & Packaging Optimizations:** Event-driven zero-poll OCR wakeups, OpenGL texture cleanup, DXGI rotation guard, resilient `settings.json` enum fallbacks, quantized `AppIcon.icns` (`ShotCraft-v0.7.5.dmg` reduced to `1.4 MB`), and `libxdo`-free Linux packaging.
+- **Windows Black-Screen Fix (All Overlays on DirectComposition):** Routed all Windows overlays (Area, Window, Fullscreen Flash, and Screen Draw) through `DirectComposition` (`CreateSwapChainForComposition` + `DXGI_ALPHA_MODE_PREMULTIPLIED` + `WS_EX_NOREDIRECTIONBITMAP`) with an opaque `WS_EX_LAYERED` fallback, eliminating VRR/FreeSync/G-Sync monitor blackouts caused by WGL Exclusive Fullscreen promotion.
+- **Window-Isolated, Block-Based OCR Text Selection:** OCR text is now strictly partitioned by visible OS window (front-to-back Z-order, ignoring `WS_EX_TRANSPARENT` click-through overlays), grouped into logical text blocks and proximity selection groups so nearby blocks select smoothly line-by-line while far-apart columns stay independent.
+- **Monotonic CAD / ArchiCAD Row Ordering & Instant Select All:** Multi-row bucket tracking prevents tall CAD markers from splitting horizontal lines, strict row-by-row ordering inside groups prevents selection flips, triple-click selects entire logical blocks, and `Ctrl+A` / `Cmd+A` immediately selects all recognized text.
 
 > [!NOTE]
 > **macOS first launch:** Unsigned GitHub builds trigger macOS Gatekeeper. After moving **ShotCraft.app** to Applications, run once in Terminal:

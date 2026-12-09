@@ -79,7 +79,7 @@ pub(super) fn configure_overlay_window(
     _raw_handle: RawWindowHandle,
     _physical_bounds: Option<(i32, i32, u32, u32)>,
     _transparent: bool,
-    _use_layered: bool,
+    _mode: super::OverlayWinMode,
 ) {
 }
 

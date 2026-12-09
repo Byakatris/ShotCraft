@@ -425,11 +425,16 @@ impl OverlayWindow {
         }
     }
 
-    pub fn set_live_background(&mut self, screens: Vec<CapturedScreen>) {
+    pub fn set_live_background(
+        &mut self,
+        screens: Vec<CapturedScreen>,
+        windows: Vec<WindowCandidate>,
+    ) {
         let single = screens.len() == 1;
         let (virt, rest) = take_composite_virtual_screen(screens);
         self.shared.virtual_screen = virt;
         self.shared.export_screens = if single { Vec::new() } else { rest };
+        self.shared.windows = windows;
         if self.shared.live_draw {
             self.shared.input.selection = Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -844,11 +849,17 @@ impl OverlayShared {
         };
 
         let lang = self.lang;
+        let window_rects: Vec<Rect> = self.windows.iter().map(|w| w.rect).collect();
         let proxy = self.event_proxy.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.ocr.pending_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(ocr::recognize_text_in_region(&cropped, sel, lang));
+            let _ = tx.send(ocr::recognize_text_in_region(
+                &cropped,
+                sel,
+                lang,
+                &window_rects,
+            ));
             if let Some(p) = proxy {
                 let _ = p.send_event(AppEvent::OcrDone);
             }
@@ -1240,7 +1251,9 @@ impl OverlayPane {
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
-            win_attrs = win_attrs.with_skip_taskbar(true);
+            win_attrs = win_attrs
+                .with_skip_taskbar(true)
+                .with_undecorated_shadow(false);
         }
 
         let physical_bounds = screen.physical_coords.then_some((

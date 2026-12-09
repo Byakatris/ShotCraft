@@ -1309,6 +1309,9 @@ pub(super) fn filter_row_ui_chrome_ocr(
                     ),
                 ),
                 words,
+                window_id: None,
+                block_id: 0,
+                group_id: 0,
             }
         })
         .collect()

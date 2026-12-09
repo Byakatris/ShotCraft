@@ -9,8 +9,8 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ImageEncoder, RgbaImage};
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, GlobalFree,
-    HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError,
+    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -42,9 +42,10 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, LWA_ALPHA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
 
@@ -244,6 +245,14 @@ fn ensure_layered_hwnd(hwnd: HWND) {
     }
 }
 
+fn ensure_opaque_layered_hwnd(hwnd: HWND) {
+    ensure_layered_hwnd(hwnd);
+    // SAFETY: `hwnd` has `WS_EX_LAYERED`; setting `LWA_ALPHA` = 255 keeps it fully opaque while forcing DWM composition and preventing WGL Exclusive Fullscreen promotion.
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    }
+}
+
 fn apply_overlay_pos_hwnd(hwnd: HWND, x: i32, y: i32, w: u32, h: u32) {
     let cx = w.clamp(1, i32::MAX as u32) as i32;
     let cy = h.clamp(1, i32::MAX as u32) as i32;
@@ -264,8 +273,8 @@ fn apply_overlay_pos_hwnd(hwnd: HWND, x: i32, y: i32, w: u32, h: u32) {
 pub(super) fn configure_overlay_window(
     raw_handle: RawWindowHandle,
     physical_bounds: Option<(i32, i32, u32, u32)>,
-    transparent: bool,
-    use_layered: bool,
+    _transparent: bool,
+    mode: super::OverlayWinMode,
 ) {
     let Some(hwnd) = hwnd_from_raw(raw_handle) else {
         return;
@@ -280,8 +289,10 @@ pub(super) fn configure_overlay_window(
             size_of::<u32>() as u32,
         );
     }
-    if transparent && use_layered {
-        ensure_layered_hwnd(hwnd);
+    match mode {
+        super::OverlayWinMode::DComp => {}
+        super::OverlayWinMode::LayeredPerPixel => ensure_layered_hwnd(hwnd),
+        super::OverlayWinMode::LayeredOpaque => ensure_opaque_layered_hwnd(hwnd),
     }
     if let Some((x, y, w, h)) = physical_bounds {
         apply_overlay_pos_hwnd(hwnd, x, y, w, h);
@@ -306,6 +317,12 @@ pub(super) fn set_window_foreground(raw_handle: RawWindowHandle) {
 pub(super) fn ensure_layered_style(raw_handle: RawWindowHandle) {
     if let Some(hwnd) = hwnd_from_raw(raw_handle) {
         ensure_layered_hwnd(hwnd);
+    }
+}
+
+pub(super) fn ensure_opaque_layered_style(raw_handle: RawWindowHandle) {
+    if let Some(hwnd) = hwnd_from_raw(raw_handle) {
+        ensure_opaque_layered_hwnd(hwnd);
     }
 }
 
@@ -343,13 +360,10 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
-    if pid == ctx.my_pid {
-        return BOOL(1);
-    }
 
     // SAFETY: Reading extended window style integer flags.
     let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
         return BOOL(1);
     }
 
@@ -424,6 +438,11 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
     let title = utf16_slice_to_string(&title_buf, title_len);
     if title.is_empty()
+        || (pid == ctx.my_pid
+            && matches!(
+                title.as_str(),
+                "ShotCraft Capture" | "ShotCraft Flash" | "ShotCraft Menu"
+            ))
         || matches!(
             title.as_str(),
             "Program Manager" | "Windows Input Experience" | "Microsoft Text Input Application"

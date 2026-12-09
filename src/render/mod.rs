@@ -116,6 +116,8 @@ pub struct GlEguiWindow {
     #[cfg(target_os = "windows")]
     overlay_physical_bounds: Option<(i32, i32, u32, u32)>,
     #[cfg(target_os = "windows")]
+    overlay_opaque_layered: bool,
+    #[cfg(target_os = "windows")]
     win_presenter: Option<win_present::WindowsTransparentPresenter>,
     last_surface_size: (u32, u32),
     gl_error_logged: bool,
@@ -132,14 +134,8 @@ impl GlEguiWindow {
     ) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         {
-            let transparent = matches!(
-                chrome,
-                WindowChrome::Overlay {
-                    transparent: true,
-                    ..
-                }
-            );
-            if transparent && DCOMP_SUPPORTED.load(Ordering::Relaxed) {
+            let is_overlay = matches!(chrome, WindowChrome::Overlay { .. });
+            if is_overlay && DCOMP_SUPPORTED.load(Ordering::Relaxed) {
                 match Self::open_inner(
                     event_loop,
                     win_attrs.clone(),
@@ -204,9 +200,10 @@ impl GlEguiWindow {
             win_attrs
         };
         #[cfg(target_os = "windows")]
-        if transparent {
+        if is_overlay {
             use winit::platform::windows::WindowAttributesExtWindows;
-            // Avoid winit's legacy DwmEnableBlurBehindWindow path; transparent overlays use DComp or WS_EX_LAYERED.
+            // Route all Windows overlays through DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) or
+            // `WS_EX_LAYERED` so exact-monitor borderless HWNDs never trigger WGL Exclusive Fullscreen blackouts.
             win_attrs = win_attrs
                 .with_transparent(false)
                 .with_no_redirection_bitmap(try_dcomp);
@@ -276,12 +273,14 @@ impl GlEguiWindow {
             physical_bounds,
         } = chrome
         {
-            platform::configure_overlay_window(
-                raw_handle,
-                physical_bounds,
-                transparent,
-                transparent && !try_dcomp,
-            );
+            let win_mode = if try_dcomp {
+                platform::OverlayWinMode::DComp
+            } else if transparent {
+                platform::OverlayWinMode::LayeredPerPixel
+            } else {
+                platform::OverlayWinMode::LayeredOpaque
+            };
+            platform::configure_overlay_window(raw_handle, physical_bounds, transparent, win_mode);
         }
 
         let gl_display = gl_config.display();
@@ -333,28 +332,28 @@ impl GlEguiWindow {
         });
 
         #[cfg(target_os = "windows")]
-        let win_presenter = if transparent {
-            if try_dcomp {
-                let dcomp = win_present::WindowsDCompPresenter::new(
-                    &gl,
-                    &gl_surface,
-                    raw_handle,
-                    size.width.max(1),
-                    size.height.max(1),
-                    disable_vsync,
-                )?;
-                Some(win_present::WindowsTransparentPresenter::DComp(dcomp))
-            } else {
-                let layered = win_present::WindowsLayeredPresenter::new(
-                    &gl,
-                    size.width.max(1),
-                    size.height.max(1),
-                )?;
-                Some(win_present::WindowsTransparentPresenter::Layered(layered))
-            }
+        let win_presenter = if is_overlay && try_dcomp {
+            let dcomp = win_present::WindowsDCompPresenter::new(
+                &gl,
+                &gl_surface,
+                raw_handle,
+                size.width.max(1),
+                size.height.max(1),
+                disable_vsync,
+            )?;
+            Some(win_present::WindowsTransparentPresenter::DComp(dcomp))
+        } else if transparent {
+            let layered = win_present::WindowsLayeredPresenter::new(
+                &gl,
+                size.width.max(1),
+                size.height.max(1),
+            )?;
+            Some(win_present::WindowsTransparentPresenter::Layered(layered))
         } else {
             None
         };
+        #[cfg(target_os = "windows")]
+        let overlay_opaque_layered = is_overlay && !try_dcomp && !transparent;
 
         #[cfg(target_os = "windows")]
         let should_swap_initial = win_presenter.is_none();
@@ -405,6 +404,8 @@ impl GlEguiWindow {
             native_textures: Vec::new(),
             #[cfg(target_os = "windows")]
             overlay_physical_bounds,
+            #[cfg(target_os = "windows")]
+            overlay_opaque_layered,
             #[cfg(target_os = "windows")]
             win_presenter,
             last_surface_size: (w_nz.get(), h_nz.get()),
@@ -564,13 +565,16 @@ impl GlEguiWindow {
     pub fn show_overlay(&mut self) {
         self.window.set_visible(true);
         #[cfg(target_os = "windows")]
-        if self
-            .win_presenter
-            .as_ref()
-            .is_some_and(|p| !p.is_dcomp())
-            && let Ok(handle) = self.window.window_handle()
-        {
-            platform::ensure_layered_style(handle.as_raw());
+        if let Ok(handle) = self.window.window_handle() {
+            if self
+                .win_presenter
+                .as_ref()
+                .is_some_and(|p| !p.is_dcomp())
+            {
+                platform::ensure_layered_style(handle.as_raw());
+            } else if self.overlay_opaque_layered {
+                platform::ensure_opaque_layered_style(handle.as_raw());
+            }
         }
         self.enforce_overlay_bounds();
     }

@@ -132,7 +132,7 @@ pub(super) fn configure_overlay_window(
     raw_handle: RawWindowHandle,
     _physical_bounds: Option<(i32, i32, u32, u32)>,
     transparent: bool,
-    _use_layered: bool,
+    _mode: super::OverlayWinMode,
 ) {
     // SAFETY: Called on main AppKit thread right after window creation; pointers are null-checked before ObjC messaging.
     unsafe {

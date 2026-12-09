@@ -24,6 +24,12 @@ pub struct OcrWord {
 pub struct OcrLine {
     pub rect: Rect,
     pub words: Vec<OcrWord>,
+    /// Front-to-back OS window index (`None` = desktop/unowned background layer).
+    pub window_id: Option<usize>,
+    /// Logical text block ID (single-line UI phrase or tightly-spaced multi-line paragraph).
+    pub block_id: usize,
+    /// Selection-group ID (connected cluster of nearby blocks within the same `window_id`).
+    pub group_id: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -108,12 +114,35 @@ pub(super) fn prioritized_ocr_languages(lang: Language) -> Vec<&'static str> {
     out
 }
 
+/// Returns the topmost OS window index (front-to-back Z-order) containing `pos`.
+pub fn window_id_for_point(pos: Pos2, window_rects: &[Rect]) -> Option<usize> {
+    window_rects.iter().position(|w| w.contains(pos))
+}
+
+fn window_id_for_rect(rect: Rect, window_rects: &[Rect]) -> Option<usize> {
+    if window_rects.is_empty() {
+        return None;
+    }
+    if let Some(id) = window_id_for_point(rect.center(), window_rects) {
+        return Some(id);
+    }
+    let area = (rect.width() * rect.height()).max(1e-4);
+    window_rects.iter().position(|w| {
+        let inter = w.intersect(rect);
+        inter.width() > 0.0
+            && inter.height() > 0.0
+            && (inter.width() * inter.height()) >= 0.25 * area
+    })
+}
+
 /// Runs platform OCR on `img` and maps recognized line/word bounding boxes onto `region`
-/// in global logical coordinates, sorted in reading order (top-to-bottom, left-to-right).
+/// in global logical coordinates, partitioned by OS window, grouped into logical text blocks
+/// and proximity selection groups.
 pub fn recognize_text_in_region(
     img: &RgbaImage,
     region: Rect,
     lang: Language,
+    window_rects: &[Rect],
 ) -> Result<Vec<OcrLine>, String> {
     if img.width() == 0 || img.height() == 0 || region.width() <= 0.0 || region.height() <= 0.0 {
         return Ok(Vec::new());
@@ -150,14 +179,21 @@ pub fn recognize_text_in_region(
             OcrLine {
                 rect: line_rect,
                 words,
+                window_id: None,
+                block_id: 0,
+                group_id: 0,
             }
         })
         .collect();
 
-    // Recursive XY-Cut++ multi-column layout + median-based row clustering & segment merging,
-    // followed by post-merge row-level UI chrome filtering.
-    let merged = layout_and_merge_lines(lines);
-    Ok(icon_filter::filter_row_ui_chrome_ocr(img, region, merged))
+    // Stage 1 & 2: split across window boundaries & wide gaps, merge rows per window, then filter UI chrome.
+    let split = split_lines_by_window_and_gap(lines, window_rects);
+    let merged = merge_rows_per_window(split);
+    let filtered = icon_filter::filter_row_ui_chrome_ocr(img, region, merged);
+
+    // Stage 3 & 4: re-tag window ownership cleanly after filtering, form logical blocks & proximity groups.
+    let clean_split = split_lines_by_window_and_gap(filtered, window_rects);
+    Ok(build_blocks_and_groups(clean_split))
 }
 
 fn rect_overlap_min(a: Rect, b: Rect) -> f32 {
@@ -178,166 +214,215 @@ fn median_f32(vals: &mut [f32]) -> f32 {
     vals[vals.len() / 2]
 }
 
-fn xy_cut_order(mut lines: Vec<OcrLine>, med_h: f32, depth: usize) -> Vec<OcrLine> {
-    if lines.len() <= 2 || depth >= 6 {
-        return lines;
-    }
-
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for l in &lines {
-        min_x = min_x.min(l.rect.min.x);
-        min_y = min_y.min(l.rect.min.y);
-        max_x = max_x.max(l.rect.max.x);
-        max_y = max_y.max(l.rect.max.y);
-    }
-    let region_w = (max_x - min_x).max(1.0);
-
-    // 1. Try horizontal gutter split (>= 1.6 * med_h) first
-    lines.sort_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y));
-    let mut running_max_y = lines[0].rect.max.y;
-    let mut best_h_split: Option<(usize, f32)> = None;
-    for (i, l) in lines.iter().enumerate().skip(1) {
-        let gap = l.rect.min.y - running_max_y;
-        if gap >= med_h * 1.6
-            && best_h_split.is_none_or(|(_, bg)| gap > bg)
-        {
-            best_h_split = Some((i, gap));
-        }
-        running_max_y = running_max_y.max(l.rect.max.y);
-    }
-    if let Some((split_idx, _)) = best_h_split {
-        let right = lines.split_off(split_idx);
-        let mut out = xy_cut_order(lines, med_h, depth + 1);
-        out.extend(xy_cut_order(right, med_h, depth + 1));
-        return out;
-    }
-
-    // 2. Try vertical column gutter split (ignoring wide spanning headers)
-    if region_w > med_h * 6.0 {
-        let non_spanning: Vec<&OcrLine> = lines
-            .iter()
-            .filter(|l| l.rect.width() <= region_w * 0.65)
-            .collect();
-        let mut x_sorted: Vec<(f32, f32)> = non_spanning
-            .iter()
-            .map(|l| (l.rect.min.x, l.rect.max.x))
-            .collect();
-        if x_sorted.len() >= 4 {
-            x_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut running_max_x = x_sorted[0].1;
-            let mut best_v_split: Option<(f32, f32)> = None;
-            let min_gutter = (med_h * 1.8).max(20.0);
-            for &(lx0, lx1) in x_sorted.iter().skip(1) {
-                let gap = lx0 - running_max_x;
-                if gap >= min_gutter {
-                    let cut_x = (running_max_x + lx0) * 0.5;
-                    let left_cnt = non_spanning.iter().filter(|l| l.rect.max.x <= cut_x).count();
-                    let right_cnt = non_spanning.iter().filter(|l| l.rect.min.x >= cut_x).count();
-                    let spans_cut = non_spanning
-                        .iter()
-                        .any(|l| l.rect.min.x < cut_x && l.rect.max.x > cut_x);
-                    if !spans_cut
-                        && left_cnt >= 2
-                        && right_cnt >= 2
-                        && best_v_split.is_none_or(|(_, bg)| gap > bg)
-                    {
-                        best_v_split = Some((cut_x, gap));
-                    }
-                }
-                running_max_x = running_max_x.max(lx1);
-            }
-            if let Some((cut_x, _)) = best_v_split {
-                let mut spanning = Vec::new();
-                let mut left = Vec::new();
-                let mut right = Vec::new();
-                for l in lines {
-                    if l.rect.width() > region_w * 0.65 {
-                        spanning.push(l);
-                    } else if l.rect.max.x <= cut_x {
-                        left.push(l);
-                    } else {
-                        right.push(l);
-                    }
-                }
-                let mut out = spanning;
-                out.extend(xy_cut_order(left, med_h, depth + 1));
-                out.extend(xy_cut_order(right, med_h, depth + 1));
-                return out;
-            }
-        }
-    }
-
-    lines
+struct UnionFind {
+    parent: Vec<usize>,
 }
 
-fn layout_and_merge_lines(lines: Vec<OcrLine>) -> Vec<OcrLine> {
-    if lines.is_empty() {
-        return lines;
-    }
-    let mut heights: Vec<f32> = lines.iter().map(|l| l.rect.height().max(4.0)).collect();
-    let med_h = median_f32(&mut heights).max(8.0);
-    let ordered_regions = xy_cut_order(lines, med_h, 0);
-
-    // Group leaf-ordered lines into median-tracked visual rows without tall-box snowballing
-    let mut rows: Vec<Vec<OcrLine>> = Vec::new();
-    let mut row_cys: Vec<f32> = Vec::new();
-    let mut row_hs: Vec<f32> = Vec::new();
-    let mut row_y0s: Vec<f32> = Vec::new();
-    let mut row_y1s: Vec<f32> = Vec::new();
-
-    let insert_sorted = |v: &mut Vec<f32>, val: f32| {
-        let pos = v.partition_point(|&x| x < val);
-        v.insert(pos, val);
-    };
-
-    for line in ordered_regions {
-        let cy = line.rect.center().y;
-        let lh = line.rect.height().max(1.0);
-        let belongs = if !rows.is_empty() {
-            let r_cy = row_cys[row_cys.len() / 2];
-            let r_h = row_hs[row_hs.len() / 2].max(1.0);
-            let r_y0 = row_y0s[row_y0s.len() / 2];
-            let r_y1 = row_y1s[row_y1s.len() / 2];
-            let min_h = lh.min(r_h);
-            let max_h = lh.max(r_h);
-            let y_overlap = (line.rect.max.y.min(r_y1) - line.rect.min.y.max(r_y0)).max(0.0);
-            max_h <= min_h * 2.2
-                && (y_overlap >= 0.50 * min_h || (cy - r_cy).abs() <= 0.45 * min_h)
-        } else {
-            false
-        };
-
-        if belongs {
-            insert_sorted(&mut row_cys, cy);
-            insert_sorted(&mut row_hs, lh);
-            insert_sorted(&mut row_y0s, line.rect.min.y);
-            insert_sorted(&mut row_y1s, line.rect.max.y);
-            rows.last_mut().unwrap().push(line);
-        } else {
-            row_cys.clear();
-            row_hs.clear();
-            row_y0s.clear();
-            row_y1s.clear();
-            row_cys.push(cy);
-            row_hs.push(lh);
-            row_y0s.push(line.rect.min.y);
-            row_y1s.push(line.rect.max.y);
-            rows.push(vec![line]);
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
         }
     }
 
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
+}
+
+fn words_union_rect(words: &[OcrWord]) -> Rect {
+    let mut r = words[0].rect;
+    for w in words.iter().skip(1) {
+        r = r.union(w.rect);
+    }
+    r
+}
+
+fn split_lines_by_window_and_gap(lines: Vec<OcrLine>, window_rects: &[Rect]) -> Vec<OcrLine> {
+    const MAX_WORD_GAP_MULT: f32 = 2.5;
+    let mut out = Vec::with_capacity(lines.len());
+    for mut line in lines {
+        if line.words.is_empty() {
+            continue;
+        }
+        line.words
+            .sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
+
+        let mut cur_words: Vec<OcrWord> = Vec::new();
+        let mut cur_wid: Option<usize> = None;
+
+        for word in line.words {
+            let wid = window_id_for_rect(word.rect, window_rects);
+            let split_here = if let Some(prev) = cur_words.last() {
+                let min_h = prev.rect.height().min(word.rect.height()).max(6.0);
+                let gap = word.rect.min.x - prev.rect.max.x;
+                wid != cur_wid || gap > min_h * MAX_WORD_GAP_MULT
+            } else {
+                false
+            };
+
+            if split_here && !cur_words.is_empty() {
+                let rect = words_union_rect(&cur_words);
+                out.push(OcrLine {
+                    rect,
+                    words: std::mem::take(&mut cur_words),
+                    window_id: cur_wid,
+                    block_id: 0,
+                    group_id: 0,
+                });
+            }
+            if cur_words.is_empty() {
+                cur_wid = wid;
+            }
+            cur_words.push(word);
+        }
+
+        if !cur_words.is_empty() {
+            let rect = words_union_rect(&cur_words);
+            out.push(OcrLine {
+                rect,
+                words: cur_words,
+                window_id: cur_wid,
+                block_id: 0,
+                group_id: 0,
+            });
+        }
+    }
+    out
+}
+
+fn partition_by_window(lines: Vec<OcrLine>) -> Vec<(Option<usize>, Vec<OcrLine>)> {
+    let mut parts: Vec<(Option<usize>, Vec<OcrLine>)> = Vec::new();
+    for line in lines {
+        if let Some((_, bucket)) = parts.iter_mut().find(|(wid, _)| *wid == line.window_id) {
+            bucket.push(line);
+        } else {
+            parts.push((line.window_id, vec![line]));
+        }
+    }
+    parts.sort_by_key(|(wid, _)| match wid {
+        Some(i) => (0u8, *i),
+        None => (1u8, usize::MAX),
+    });
+    parts
+}
+
+struct RowBucket {
+    lines: Vec<OcrLine>,
+    cys: Vec<f32>,
+    hs: Vec<f32>,
+    y0s: Vec<f32>,
+    y1s: Vec<f32>,
+}
+
+impl RowBucket {
+    fn new(line: OcrLine) -> Self {
+        let cy = line.rect.center().y;
+        let lh = line.rect.height().max(1.0);
+        let y0 = line.rect.min.y;
+        let y1 = line.rect.max.y;
+        Self {
+            lines: vec![line],
+            cys: vec![cy],
+            hs: vec![lh],
+            y0s: vec![y0],
+            y1s: vec![y1],
+        }
+    }
+
+    fn median_cy(&self) -> f32 {
+        self.cys[self.cys.len() / 2]
+    }
+
+    fn matches(&self, line: &OcrLine) -> Option<f32> {
+        let cy = line.rect.center().y;
+        let lh = line.rect.height().max(1.0);
+        let r_cy = self.median_cy();
+        let r_h = self.hs[self.hs.len() / 2].max(1.0);
+        let r_y0 = self.y0s[self.y0s.len() / 2];
+        let r_y1 = self.y1s[self.y1s.len() / 2];
+        let min_h = lh.min(r_h);
+        let max_h = lh.max(r_h);
+        let y_overlap = (line.rect.max.y.min(r_y1) - line.rect.min.y.max(r_y0)).max(0.0);
+        let dy = (cy - r_cy).abs();
+        if max_h <= min_h * 2.2 && (y_overlap >= 0.50 * min_h || dy <= 0.45 * min_h) {
+            Some(dy)
+        } else {
+            None
+        }
+    }
+
+    fn push(&mut self, line: OcrLine) {
+        let insert_sorted = |v: &mut Vec<f32>, val: f32| {
+            let pos = v.partition_point(|&x| x < val);
+            v.insert(pos, val);
+        };
+        insert_sorted(&mut self.cys, line.rect.center().y);
+        insert_sorted(&mut self.hs, line.rect.height().max(1.0));
+        insert_sorted(&mut self.y0s, line.rect.min.y);
+        insert_sorted(&mut self.y1s, line.rect.max.y);
+        self.lines.push(line);
+    }
+}
+
+fn bucket_lines_into_visual_rows(mut lines: Vec<OcrLine>) -> Vec<RowBucket> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    lines.sort_by(|a, b| {
+        a.rect
+            .min
+            .y
+            .total_cmp(&b.rect.min.y)
+            .then_with(|| a.rect.min.x.total_cmp(&b.rect.min.x))
+    });
+
+    // Multi-row bucket matching prevents tall labels/CAD markers on the same Y band from splitting normal rows.
+    let mut rows: Vec<RowBucket> = Vec::new();
+    for line in lines {
+        let mut best_row: Option<(usize, f32)> = None;
+        for (idx, row) in rows.iter().enumerate() {
+            if let Some(dy) = row.matches(&line)
+                && best_row.is_none_or(|(_, best_dy)| dy < best_dy)
+            {
+                best_row = Some((idx, dy));
+            }
+        }
+        if let Some((idx, _)) = best_row {
+            rows[idx].push(line);
+        } else {
+            rows.push(RowBucket::new(line));
+        }
+    }
+    rows.sort_by(|a, b| a.median_cy().total_cmp(&b.median_cy()));
+    rows
+}
+
+fn merge_window_rows(lines: Vec<OcrLine>) -> Vec<OcrLine> {
+    let rows = bucket_lines_into_visual_rows(lines);
     let mut out = Vec::new();
-    for mut row in rows {
-        row.sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
-        let mut merged_row: Vec<OcrLine> = Vec::with_capacity(row.len());
-        for seg in row {
+    for mut bucket in rows {
+        bucket
+            .lines
+            .sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
+        let mut merged_row: Vec<OcrLine> = Vec::with_capacity(bucket.lines.len());
+        for seg in bucket.lines {
             if let Some(prev) = merged_row.last_mut() {
                 let row_h = prev.rect.height().min(seg.rect.height()).max(6.0);
                 let gap = seg.rect.min.x - prev.rect.max.x;
-                if gap <= row_h * 1.8 {
+                if gap <= row_h * 2.5 {
                     for w in seg.words {
                         let dup = prev
                             .words
@@ -349,7 +434,7 @@ fn layout_and_merge_lines(lines: Vec<OcrLine>) -> Vec<OcrLine> {
                     }
                     prev.words
                         .sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
-                    prev.rect = prev.rect.union(seg.rect);
+                    prev.rect = words_union_rect(&prev.words);
                     continue;
                 }
             }
@@ -358,6 +443,327 @@ fn layout_and_merge_lines(lines: Vec<OcrLine>) -> Vec<OcrLine> {
         out.extend(merged_row);
     }
     out
+}
+
+fn merge_rows_per_window(lines: Vec<OcrLine>) -> Vec<OcrLine> {
+    let mut out = Vec::with_capacity(lines.len());
+    for (_, bucket) in partition_by_window(lines) {
+        out.extend(merge_window_rows(bucket));
+    }
+    out
+}
+
+fn horiz_gap(a: Rect, b: Rect) -> f32 {
+    (a.min.x.max(b.min.x) - a.max.x.min(b.max.x)).max(0.0)
+}
+
+fn vert_gap(a: Rect, b: Rect) -> f32 {
+    (a.min.y.max(b.min.y) - a.max.y.min(b.max.y)).max(0.0)
+}
+
+fn horiz_overlap(a: Rect, b: Rect) -> f32 {
+    (a.max.x.min(b.max.x) - a.min.x.max(b.min.x)).max(0.0)
+}
+
+fn vert_overlap(a: Rect, b: Rect) -> f32 {
+    (a.max.y.min(b.max.y) - a.min.y.max(b.min.y)).max(0.0)
+}
+
+struct OcrBlock {
+    rect: Rect,
+    line_h: f32,
+    lines: Vec<OcrLine>,
+}
+
+fn order_lines_row_by_row(lines: Vec<OcrLine>) -> Vec<OcrLine> {
+    let rows = bucket_lines_into_visual_rows(lines);
+    let mut out = Vec::new();
+    for mut bucket in rows {
+        bucket
+            .lines
+            .sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
+        for mut line in bucket.lines {
+            line.words
+                .sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
+            out.push(line);
+        }
+    }
+    out
+}
+
+fn build_blocks_and_groups(lines: Vec<OcrLine>) -> Vec<OcrLine> {
+    if lines.is_empty() {
+        return lines;
+    }
+
+    let mut result = Vec::with_capacity(lines.len());
+    let mut next_block_id = 0usize;
+    let mut next_group_id = 0usize;
+
+    for (_wid, mut win_lines) in partition_by_window(lines) {
+        if win_lines.is_empty() {
+            continue;
+        }
+        win_lines.sort_by(|a, b| {
+            a.rect
+                .min
+                .y
+                .total_cmp(&b.rect.min.y)
+                .then_with(|| a.rect.min.x.total_cmp(&b.rect.min.x))
+        });
+
+        // Stage 3: Cluster tightly stacked lines into logical blocks (paragraphs / UI phrases).
+        let n = win_lines.len();
+        let mut block_uf = UnionFind::new(n);
+
+        for j in 1..n {
+            let b = &win_lines[j];
+            let hb = b.rect.height().max(4.0);
+            let mut best_parent: Option<(usize, f32)> = None;
+
+            for i in (0..j).rev() {
+                let a = &win_lines[i];
+                let ha = a.rect.height().max(4.0);
+                let min_h = ha.min(hb);
+                let max_h = ha.max(hb);
+                let dy = b.rect.min.y - a.rect.max.y;
+
+                if dy > min_h * 1.05 {
+                    continue;
+                }
+                if dy < -0.35 * min_h || max_h > min_h * 1.45 {
+                    continue;
+                }
+                let x_ov = horiz_overlap(a.rect, b.rect);
+                let min_w = a.rect.width().min(b.rect.width()).max(1.0);
+                let left_aligned = (a.rect.min.x - b.rect.min.x).abs() <= min_h * 2.5;
+                if x_ov < 0.20 * min_w && !left_aligned {
+                    continue;
+                }
+
+                // Check no intervening line sits strictly between A and B in the same X span.
+                let blocked = win_lines[i + 1..j].iter().any(|c| {
+                    c.rect.min.y >= a.rect.max.y - 2.0
+                        && c.rect.max.y <= b.rect.min.y + 2.0
+                        && horiz_overlap(c.rect, a.rect) > 0.0
+                        && horiz_overlap(c.rect, b.rect) > 0.0
+                });
+                if blocked {
+                    continue;
+                }
+
+                let score = dy.max(0.0);
+                if best_parent.is_none_or(|(_, best_s)| score < best_s) {
+                    best_parent = Some((i, score));
+                }
+            }
+
+            if let Some((parent_idx, _)) = best_parent {
+                block_uf.union(parent_idx, j);
+            }
+        }
+
+        // Assemble OcrBlock structs from DSU components.
+        let mut comp_map: Vec<(usize, Vec<OcrLine>)> = Vec::new();
+        for (idx, line) in win_lines.into_iter().enumerate() {
+            let root = block_uf.find(idx);
+            if let Some((_, bucket)) = comp_map.iter_mut().find(|(r, _)| *r == root) {
+                bucket.push(line);
+            } else {
+                comp_map.push((root, vec![line]));
+            }
+        }
+
+        let mut blocks: Vec<OcrBlock> = comp_map
+            .into_iter()
+            .map(|(_, mut blines)| {
+                blines.sort_by(|a, b| {
+                    a.rect
+                        .min
+                        .y
+                        .total_cmp(&b.rect.min.y)
+                        .then_with(|| a.rect.min.x.total_cmp(&b.rect.min.x))
+                });
+                let mut rect = blines[0].rect;
+                let mut hs: Vec<f32> = Vec::with_capacity(blines.len());
+                for l in &blines {
+                    rect = rect.union(l.rect);
+                    hs.push(l.rect.height().max(4.0));
+                }
+                let line_h = median_f32(&mut hs).max(6.0);
+                OcrBlock {
+                    rect,
+                    line_h,
+                    lines: blines,
+                }
+            })
+            .collect();
+
+        blocks.sort_by(|a, b| {
+            a.rect
+                .min
+                .y
+                .total_cmp(&b.rect.min.y)
+                .then_with(|| a.rect.min.x.total_cmp(&b.rect.min.x))
+        });
+
+        // Stage 4: Cluster nearby blocks into proximity selection groups.
+        let nb = blocks.len();
+        let mut group_uf = UnionFind::new(nb);
+
+        // Helper: returns true if `span_blk` horizontally overlaps >= 2 horizontally disjoint blocks at `row_blk`'s Y band.
+        let spans_multiple_columns_at = |span_idx: usize, row_idx: usize, blks: &[OcrBlock]| -> bool {
+            let sr = blks[span_idx].rect;
+            let rr = blks[row_idx].rect;
+            let rh = blks[row_idx].line_h.max(6.0);
+            let mut row_peers: Vec<Rect> = blks
+                .iter()
+                .enumerate()
+                .filter(|&(k, bk)| {
+                    k != span_idx
+                        && vert_overlap(bk.rect, rr) >= 0.40 * rh.min(bk.line_h.max(6.0))
+                        && horiz_overlap(sr, bk.rect) > 0.0
+                })
+                .map(|(_, bk)| bk.rect)
+                .collect();
+            if row_peers.len() < 2 {
+                return false;
+            }
+            row_peers.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+            for pair in row_peers.windows(2) {
+                if pair[1].min.x - pair[0].max.x > rh * 2.0 {
+                    return true;
+                }
+            }
+            false
+        };
+
+        for i in 0..nb {
+            for j in (i + 1)..nb {
+                let b1 = &blocks[i];
+                let b2 = &blocks[j];
+                let h = b1.line_h.min(b2.line_h).max(8.0);
+                let dx = horiz_gap(b1.rect, b2.rect);
+                let dy = vert_gap(b1.rect, b2.rect);
+                let x_ov = horiz_overlap(b1.rect, b2.rect);
+                let y_ov = vert_overlap(b1.rect, b2.rect);
+
+                // Case A: Horizontally nearby single-line blocks on the exact same visual row.
+                // Multi-line columns stay in separate groups so dragging across a row never sweeps down a column.
+                if b1.lines.len() == 1
+                    && b2.lines.len() == 1
+                    && y_ov >= 0.50 * b1.rect.height().min(b2.rect.height())
+                    && (b1.rect.center().y - b2.rect.center().y).abs() <= 0.45 * h
+                    && dx <= h * 3.2
+                {
+                    group_uf.union(i, j);
+                    continue;
+                }
+
+                // Case B: Vertically nearby blocks in the same column / stack.
+                if dy <= h * 3.0 {
+                    let near_x =
+                        x_ov > 0.0 || (dx <= h * 1.5 && (b1.rect.min.x - b2.rect.min.x).abs() <= h * 2.5);
+                    if !near_x {
+                        continue;
+                    }
+                    let (top_idx, bot_idx) = if b1.rect.min.y <= b2.rect.min.y {
+                        (i, j)
+                    } else {
+                        (j, i)
+                    };
+                    let top = blocks[top_idx].rect;
+                    let bot = blocks[bot_idx].rect;
+                    let max_w = top.width().max(bot.width()).max(1.0);
+                    let aligned = (top.min.x - bot.min.x).abs() <= h * 3.0
+                        || (top.max.x - bot.max.x).abs() <= h * 3.0
+                        || (top.center().x - bot.center().x).abs() <= h * 3.0
+                        || x_ov >= 0.45 * max_w;
+                    if !aligned {
+                        continue;
+                    }
+                    // Anti-bridge guard: wide header spanning 2+ columns must not glue those columns together.
+                    if spans_multiple_columns_at(top_idx, bot_idx, &blocks)
+                        || spans_multiple_columns_at(bot_idx, top_idx, &blocks)
+                    {
+                        continue;
+                    }
+                    // Check no intervening block sits directly between `top` and `bot`.
+                    let blocked = blocks.iter().enumerate().any(|(k, bk)| {
+                        k != top_idx
+                            && k != bot_idx
+                            && bk.rect.min.y >= top.max.y - 2.0
+                            && bk.rect.max.y <= bot.min.y + 2.0
+                            && horiz_overlap(bk.rect, top) > 0.0
+                            && horiz_overlap(bk.rect, bot) > 0.0
+                    });
+                    if !blocked {
+                        group_uf.union(i, j);
+                    }
+                }
+            }
+        }
+
+        // Assemble groups and sort canonically: group (min.y, min.x) -> block reading order -> lines top-to-bottom.
+        let mut group_map: Vec<(usize, Vec<OcrBlock>)> = Vec::new();
+        for (idx, blk) in blocks.into_iter().enumerate() {
+            let root = group_uf.find(idx);
+            if let Some((_, bucket)) = group_map.iter_mut().find(|(r, _)| *r == root) {
+                bucket.push(blk);
+            } else {
+                group_map.push((root, vec![blk]));
+            }
+        }
+
+        let mut groups: Vec<(Rect, Vec<OcrBlock>)> = group_map
+            .into_iter()
+            .map(|(_, blks)| {
+                let mut g_rect = blks[0].rect;
+                for b in blks.iter().skip(1) {
+                    g_rect = g_rect.union(b.rect);
+                }
+                (g_rect, blks)
+            })
+            .collect();
+
+        groups.sort_by(|(ra, _), (rb, _)| {
+            ra.min
+                .y
+                .total_cmp(&rb.min.y)
+                .then_with(|| ra.min.x.total_cmp(&rb.min.x))
+        });
+
+        for (_, g_blocks) in groups {
+            let gid = next_group_id;
+            next_group_id += 1;
+            let mut group_lines = Vec::new();
+            for blk in g_blocks {
+                let bid = next_block_id;
+                next_block_id += 1;
+                for mut line in blk.lines {
+                    line.block_id = bid;
+                    line.group_id = gid;
+                    group_lines.push(line);
+                }
+            }
+            // Enforce strict visual top-to-bottom, left-to-right row order inside every group.
+            result.extend(order_lines_row_by_row(group_lines));
+        }
+    }
+
+    result
+}
+
+#[cfg(test)]
+fn layout_and_merge_lines(lines: Vec<OcrLine>) -> Vec<OcrLine> {
+    layout_lines_with_windows(lines, &[])
+}
+
+#[cfg(test)]
+fn layout_lines_with_windows(lines: Vec<OcrLine>, window_rects: &[Rect]) -> Vec<OcrLine> {
+    let split = split_lines_by_window_and_gap(lines, window_rects);
+    let merged = merge_rows_per_window(split);
+    build_blocks_and_groups(merged)
 }
 
 /// Flattened word reference with its parent line index for selection & rendering.
@@ -399,80 +805,7 @@ fn char_x_offsets(text: &str, rect: Rect) -> Vec<f32> {
     xs
 }
 
-/// Finds the closest `TextCursor` to `pos` among the recognized words using line-first
-/// hit-testing and proportional character widths.
-pub fn hit_test_cursor(lines: &[OcrLine], pos: Pos2) -> Option<TextCursor> {
-    let flat = flatten_words(lines);
-    if flat.is_empty() {
-        return None;
-    }
-
-    // 1. Exact word containment first (if multiple overlap, closest center.x)
-    let mut best_idx = None;
-    let mut best_exact_dx = f32::MAX;
-    for (idx, fw) in flat.iter().enumerate() {
-        let r = fw.word.rect;
-        if r.contains(pos) {
-            let dx = (r.center().x - pos.x).abs();
-            if best_idx.is_none() || dx < best_exact_dx {
-                best_exact_dx = dx;
-                best_idx = Some(idx);
-            }
-        }
-    }
-
-    // 2. Line-first fallback: pick closest line vertically, then nearest word on that line
-    let best_idx = best_idx.unwrap_or_else(|| {
-        let mut target_line = 0usize;
-        let mut best_line_dy = f32::MAX;
-        for (li, line) in lines.iter().enumerate() {
-            if line.words.is_empty() {
-                continue;
-            }
-            if pos.y >= line.rect.min.y - 3.0 && pos.y <= line.rect.max.y + 3.0 {
-                let dy = (pos.y - line.rect.center().y).abs();
-                if dy < best_line_dy {
-                    best_line_dy = dy;
-                    target_line = li;
-                }
-            }
-        }
-        if best_line_dy == f32::MAX {
-            for (li, line) in lines.iter().enumerate() {
-                if line.words.is_empty() {
-                    continue;
-                }
-                let dy = (pos.y - line.rect.center().y).abs();
-                if dy < best_line_dy {
-                    best_line_dy = dy;
-                    target_line = li;
-                }
-            }
-        }
-
-        let mut chosen = 0usize;
-        let mut best_dx = f32::MAX;
-        for (idx, fw) in flat.iter().enumerate() {
-            if fw.line_idx != target_line {
-                continue;
-            }
-            let r = fw.word.rect;
-            let dx = if pos.x < r.min.x {
-                r.min.x - pos.x
-            } else if pos.x > r.max.x {
-                pos.x - r.max.x
-            } else {
-                0.0
-            };
-            if dx < best_dx {
-                best_dx = dx;
-                chosen = idx;
-            }
-        }
-        chosen
-    });
-
-    let word = flat[best_idx].word;
+fn cursor_in_word(word: &OcrWord, word_idx: usize, pos: Pos2) -> TextCursor {
     let offsets = char_x_offsets(&word.text, word.rect);
     let mut char_idx = 0usize;
     let mut best_cx = f32::MAX;
@@ -483,11 +816,237 @@ pub fn hit_test_cursor(lines: &[OcrLine], pos: Pos2) -> Option<TextCursor> {
             char_idx = ci;
         }
     }
+    TextCursor { word_idx, char_idx }
+}
 
-    Some(TextCursor {
-        word_idx: best_idx,
-        char_idx,
-    })
+fn dist_point_to_rect_xy(pos: Pos2, r: Rect) -> (f32, f32) {
+    let dx = if pos.x < r.min.x {
+        r.min.x - pos.x
+    } else if pos.x > r.max.x {
+        pos.x - r.max.x
+    } else {
+        0.0
+    };
+    let dy = if pos.y < r.min.y {
+        r.min.y - pos.y
+    } else if pos.y > r.max.y {
+        pos.y - r.max.y
+    } else {
+        0.0
+    };
+    (dx, dy)
+}
+
+/// Finds an initial anchor `TextCursor` near `pos`, strictly isolated to the topmost OS window
+/// containing `pos` (when `window_rects` is non-empty) and rejecting clicks far in empty space.
+pub fn hit_test_anchor(lines: &[OcrLine], pos: Pos2, window_rects: &[Rect]) -> Option<TextCursor> {
+    let flat = flatten_words(lines);
+    if flat.is_empty() {
+        return None;
+    }
+
+    let filter_win = !window_rects.is_empty();
+    let clicked_win = if filter_win {
+        window_id_for_point(pos, window_rects)
+    } else {
+        None
+    };
+    let line_allowed = |li: usize| !filter_win || lines[li].window_id == clicked_win;
+
+    // 1. Exact word containment first (closest center.x if overlapping)
+    let mut best_exact: Option<(usize, f32)> = None;
+    for (idx, fw) in flat.iter().enumerate() {
+        if !line_allowed(fw.line_idx) {
+            continue;
+        }
+        let r = fw.word.rect;
+        if r.contains(pos) {
+            let dx = (r.center().x - pos.x).abs();
+            if best_exact.is_none_or(|(_, bdx)| dx < bdx) {
+                best_exact = Some((idx, dx));
+            }
+        }
+    }
+    if let Some((idx, _)) = best_exact {
+        return Some(cursor_in_word(flat[idx].word, idx, pos));
+    }
+
+    // 2. Containing logical block (expanded 6px): pick closest line by dy, then nearest word by dx
+    let mut block_rects: Vec<(usize, Rect)> = Vec::new();
+    for (li, line) in lines.iter().enumerate() {
+        if !line_allowed(li) || line.words.is_empty() {
+            continue;
+        }
+        if let Some((_, br)) = block_rects.iter_mut().find(|(bid, _)| *bid == line.block_id) {
+            *br = br.union(line.rect);
+        } else {
+            block_rects.push((line.block_id, line.rect));
+        }
+    }
+    if let Some((target_bid, _)) = block_rects
+        .iter()
+        .find(|(_, br)| br.expand(6.0).contains(pos))
+        .copied()
+    {
+        let mut target_line = None;
+        let mut best_dy = f32::MAX;
+        for (li, line) in lines.iter().enumerate() {
+            if !line_allowed(li) || line.block_id != target_bid || line.words.is_empty() {
+                continue;
+            }
+            let dy = (pos.y - line.rect.center().y).abs();
+            if dy < best_dy {
+                best_dy = dy;
+                target_line = Some(li);
+            }
+        }
+        if let Some(tli) = target_line {
+            let mut chosen = None;
+            let mut best_dx = f32::MAX;
+            for (idx, fw) in flat.iter().enumerate() {
+                if fw.line_idx != tli {
+                    continue;
+                }
+                let (dx, _) = dist_point_to_rect_xy(pos, fw.word.rect);
+                if dx < best_dx {
+                    best_dx = dx;
+                    chosen = Some(idx);
+                }
+            }
+            if let Some(idx) = chosen {
+                return Some(cursor_in_word(flat[idx].word, idx, pos));
+            }
+        }
+    }
+
+    // 3. Nearest 2D word within reasonable grab radius (never snap across huge empty space)
+    let mut best_near: Option<(usize, f32)> = None;
+    for (idx, fw) in flat.iter().enumerate() {
+        if !line_allowed(fw.line_idx) {
+            continue;
+        }
+        let r = fw.word.rect;
+        let (dx, dy) = dist_point_to_rect_xy(pos, r);
+        let dist = dx.hypot(dy);
+        let max_grab = (r.height().max(8.0) * 3.5).max(48.0);
+        if dist <= max_grab && best_near.is_none_or(|(_, bd)| dist < bd) {
+            best_near = Some((idx, dist));
+        }
+    }
+    best_near.map(|(idx, _)| cursor_in_word(flat[idx].word, idx, pos))
+}
+
+/// Finds the closest `TextCursor` to `pos` strictly within the same `(window_id, group_id)`
+/// as `anchor`. Prevents drag-selection from bleeding across OS windows or far-apart columns.
+pub fn hit_test_cursor_in_scope(
+    lines: &[OcrLine],
+    pos: Pos2,
+    anchor: TextCursor,
+) -> Option<TextCursor> {
+    let flat = flatten_words(lines);
+    let anchor_line_idx = flat.get(anchor.word_idx)?.line_idx;
+    let anchor_line = lines.get(anchor_line_idx)?;
+    let target_win = anchor_line.window_id;
+    let target_group = anchor_line.group_id;
+
+    let in_scope = |li: usize| {
+        let l = &lines[li];
+        l.window_id == target_win && l.group_id == target_group && !l.words.is_empty()
+    };
+
+    // 1. Exact word containment inside scope
+    let mut best_exact: Option<(usize, f32)> = None;
+    for (idx, fw) in flat.iter().enumerate() {
+        if !in_scope(fw.line_idx) {
+            continue;
+        }
+        let r = fw.word.rect;
+        if r.contains(pos) {
+            let dx = (r.center().x - pos.x).abs();
+            if best_exact.is_none_or(|(_, bdx)| dx < bdx) {
+                best_exact = Some((idx, dx));
+            }
+        }
+    }
+    if let Some((idx, _)) = best_exact {
+        return Some(cursor_in_word(flat[idx].word, idx, pos));
+    }
+
+    // 2. Lines whose Y band contains `pos.y`: pick nearest horizontally, then vertically
+    let mut target_line: Option<usize> = None;
+    let mut best_row_score = (f32::MAX, f32::MAX);
+    for (li, line) in lines.iter().enumerate() {
+        if !in_scope(li) {
+            continue;
+        }
+        if pos.y >= line.rect.min.y - 4.0 && pos.y <= line.rect.max.y + 4.0 {
+            let (dx, _) = dist_point_to_rect_xy(pos, line.rect);
+            let dy = (pos.y - line.rect.center().y).abs();
+            let score = (dx, dy);
+            if score < best_row_score {
+                best_row_score = score;
+                target_line = Some(li);
+            }
+        }
+    }
+
+    // 3. Fallback: closest line vertically inside scope (tie-broken by horizontal distance)
+    if target_line.is_none() {
+        let mut best_vert_score = (f32::MAX, f32::MAX);
+        for (li, line) in lines.iter().enumerate() {
+            if !in_scope(li) {
+                continue;
+            }
+            let (dx, dy) = dist_point_to_rect_xy(pos, line.rect);
+            let score = (dy, dx);
+            if score < best_vert_score {
+                best_vert_score = score;
+                target_line = Some(li);
+            }
+        }
+    }
+
+    let tli = target_line?;
+    let mut chosen = None;
+    let mut best_dx = f32::MAX;
+    for (idx, fw) in flat.iter().enumerate() {
+        if fw.line_idx != tli {
+            continue;
+        }
+        let (dx, _) = dist_point_to_rect_xy(pos, fw.word.rect);
+        if dx < best_dx {
+            best_dx = dx;
+            chosen = Some(idx);
+        }
+    }
+    chosen.map(|idx| cursor_in_word(flat[idx].word, idx, pos))
+}
+
+/// Finds the closest `TextCursor` to `pos` among recognized words.
+#[cfg(test)]
+pub fn hit_test_cursor(lines: &[OcrLine], pos: Pos2) -> Option<TextCursor> {
+    hit_test_anchor(lines, pos, &[])
+}
+
+/// Returns the `(start, end)` cursor range covering the entire logical block (`block_id`)
+/// containing `cursor` (used for triple-click paragraph/block selection).
+pub fn block_range_for_cursor(lines: &[OcrLine], cursor: TextCursor) -> Option<(TextCursor, TextCursor)> {
+    let flat = flatten_words(lines);
+    let anchor_li = flat.get(cursor.word_idx)?.line_idx;
+    let target_block = lines.get(anchor_li)?.block_id;
+    let first = flat.iter().position(|fw| lines[fw.line_idx].block_id == target_block)?;
+    let last = flat.iter().rposition(|fw| lines[fw.line_idx].block_id == target_block)?;
+    let len = flat[last].word.text.chars().count();
+    Some((
+        TextCursor {
+            word_idx: first,
+            char_idx: 0,
+        },
+        TextCursor {
+            word_idx: last,
+            char_idx: len,
+        },
+    ))
 }
 
 /// Returns continuous per-line highlight rectangles (in global logical coordinates) for the selected range.
@@ -537,7 +1096,7 @@ pub fn selection_highlight_rects(
                 && *prev_line == fw.line_idx
             {
                 let h = prev_r.height().min(slice_r.height()).max(6.0);
-                if slice_r.min.x - prev_r.max.x <= h * 2.2 {
+                if slice_r.min.x - prev_r.max.x <= h * 2.6 {
                     *prev_r = prev_r.union(slice_r);
                     continue;
                 }
@@ -660,34 +1219,34 @@ pub fn select_all_range(lines: &[OcrLine]) -> Option<(TextCursor, TextCursor)> {
 mod tests {
     use super::*;
 
+    fn mk_line(words: Vec<OcrWord>) -> OcrLine {
+        let rect = words_union_rect(&words);
+        OcrLine {
+            rect,
+            words,
+            window_id: None,
+            block_id: 0,
+            group_id: 0,
+        }
+    }
+
+    fn mk_word(t: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> OcrWord {
+        OcrWord {
+            text: t.to_string(),
+            rect: Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+        }
+    }
+
     fn sample_lines() -> Vec<OcrLine> {
         vec![
-            OcrLine {
-                rect: Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(110.0, 30.0)),
-                words: vec![
-                    OcrWord {
-                        text: "Hello".to_string(),
-                        rect: Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(55.0, 30.0)),
-                    },
-                    OcrWord {
-                        text: "world".to_string(),
-                        rect: Rect::from_min_max(Pos2::new(62.0, 10.0), Pos2::new(110.0, 30.0)),
-                    },
-                ],
-            },
-            OcrLine {
-                rect: Rect::from_min_max(Pos2::new(10.0, 40.0), Pos2::new(120.0, 60.0)),
-                words: vec![
-                    OcrWord {
-                        text: "Привіт".to_string(),
-                        rect: Rect::from_min_max(Pos2::new(10.0, 40.0), Pos2::new(65.0, 60.0)),
-                    },
-                    OcrWord {
-                        text: "світ".to_string(),
-                        rect: Rect::from_min_max(Pos2::new(72.0, 40.0), Pos2::new(120.0, 60.0)),
-                    },
-                ],
-            },
+            mk_line(vec![
+                mk_word("Hello", 10.0, 10.0, 55.0, 30.0),
+                mk_word("world", 62.0, 10.0, 110.0, 30.0),
+            ]),
+            mk_line(vec![
+                mk_word("Привіт", 10.0, 40.0, 65.0, 60.0),
+                mk_word("світ", 72.0, 40.0, 120.0, 60.0),
+            ]),
         ]
     }
 
@@ -750,27 +1309,9 @@ mod tests {
 
     #[test]
     fn cluster_and_merge_lines_joins_same_row_segments() {
-        let seg1 = OcrLine {
-            rect: Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(60.0, 28.0)),
-            words: vec![OcrWord {
-                text: "Hello".to_string(),
-                rect: Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(60.0, 28.0)),
-            }],
-        };
-        let seg2 = OcrLine {
-            rect: Rect::from_min_max(Pos2::new(70.0, 11.0), Pos2::new(130.0, 27.0)),
-            words: vec![OcrWord {
-                text: "world".to_string(),
-                rect: Rect::from_min_max(Pos2::new(70.0, 11.0), Pos2::new(130.0, 27.0)),
-            }],
-        };
-        let seg3 = OcrLine {
-            rect: Rect::from_min_max(Pos2::new(10.0, 42.0), Pos2::new(90.0, 60.0)),
-            words: vec![OcrWord {
-                text: "Next".to_string(),
-                rect: Rect::from_min_max(Pos2::new(10.0, 42.0), Pos2::new(90.0, 60.0)),
-            }],
-        };
+        let seg1 = mk_line(vec![mk_word("Hello", 10.0, 10.0, 60.0, 28.0)]);
+        let seg2 = mk_line(vec![mk_word("world", 70.0, 11.0, 130.0, 27.0)]);
+        let seg3 = mk_line(vec![mk_word("Next", 10.0, 42.0, 90.0, 60.0)]);
         let merged = layout_and_merge_lines(vec![seg3, seg2, seg1]);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].words.len(), 2);
@@ -781,13 +1322,7 @@ mod tests {
 
     #[test]
     fn xy_cut_separates_two_columns_cleanly() {
-        let mk = |t: &str, x0: f32, y0: f32, x1: f32, y1: f32| OcrLine {
-            rect: Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
-            words: vec![OcrWord {
-                text: t.to_string(),
-                rect: Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
-            }],
-        };
+        let mk = |t: &str, x0: f32, y0: f32, x1: f32, y1: f32| mk_line(vec![mk_word(t, x0, y0, x1, y1)]);
         let lines = vec![
             mk("Left1", 20.0, 20.0, 120.0, 40.0),
             mk("Right1", 300.0, 20.0, 400.0, 40.0),
@@ -801,30 +1336,212 @@ mod tests {
 
     #[test]
     fn separator_between_attaches_punctuation_and_paths() {
-        let w = |t: &str, x0: f32, x1: f32| OcrWord {
-            text: t.to_string(),
-            rect: Rect::from_min_max(Pos2::new(x0, 10.0), Pos2::new(x1, 26.0)),
-        };
+        let w = |t: &str, x0: f32, x1: f32| mk_word(t, x0, 10.0, x1, 26.0);
         assert_eq!(separator_between(&w("Hello", 10.0, 50.0), &w(",", 52.0, 56.0)), "");
         assert_eq!(separator_between(&w("Hello", 10.0, 50.0), &w("world", 58.0, 100.0)), " ");
     }
 
     #[test]
     fn hit_test_prefers_exact_box_over_4px_expanded_neighbor() {
-        let lines = vec![OcrLine {
-            rect: Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(100.0, 30.0)),
-            words: vec![
-                OcrWord {
-                    text: "left".to_string(),
-                    rect: Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(50.0, 30.0)),
-                },
-                OcrWord {
-                    text: "right".to_string(),
-                    rect: Rect::from_min_max(Pos2::new(52.0, 10.0), Pos2::new(100.0, 30.0)),
-                },
-            ],
-        }];
+        let lines = vec![mk_line(vec![
+            mk_word("left", 10.0, 10.0, 50.0, 30.0),
+            mk_word("right", 52.0, 10.0, 100.0, 30.0),
+        ])];
         let c = hit_test_cursor(&lines, Pos2::new(53.0, 20.0)).unwrap();
         assert_eq!(c.word_idx, 1);
+    }
+
+    #[test]
+    fn window_isolation_prevents_cross_window_merge_and_selection() {
+        // Front-to-back Z-order:
+        // 0: ShotCraft Settings (right, overlapping Explorer)
+        // 1: Gemini (left)
+        // 2: Explorer (behind Settings)
+        let win_settings = Rect::from_min_max(Pos2::new(650.0, 100.0), Pos2::new(1020.0, 500.0));
+        let win_gemini = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(620.0, 510.0));
+        let win_explorer = Rect::from_min_max(Pos2::new(625.0, 0.0), Pos2::new(900.0, 480.0));
+        let windows = vec![win_settings, win_gemini, win_explorer];
+
+        // Even if raw OCR merged Gemini + Explorer on the same Y row, Stage 1 splits by window_id.
+        let raw = vec![
+            mk_line(vec![
+                mk_word("GeminiText", 500.0, 50.0, 610.0, 66.0),
+                mk_word("GoogleDrive", 635.0, 50.0, 740.0, 66.0),
+            ]),
+            mk_line(vec![mk_word("ShotCraft", 680.0, 150.0, 780.0, 166.0)]),
+        ];
+
+        let laid_out = layout_lines_with_windows(raw, &windows);
+        assert_eq!(laid_out.len(), 3);
+
+        let gem_line = laid_out.iter().find(|l| l.words[0].text == "GeminiText").unwrap();
+        let exp_line = laid_out.iter().find(|l| l.words[0].text == "GoogleDrive").unwrap();
+        let set_line = laid_out.iter().find(|l| l.words[0].text == "ShotCraft").unwrap();
+        assert_eq!(gem_line.window_id, Some(1));
+        assert_eq!(exp_line.window_id, Some(2));
+        assert_eq!(set_line.window_id, Some(0));
+
+        // Dragging from Gemini across into Explorer and Settings MUST stay inside Gemini.
+        let anchor = hit_test_anchor(&laid_out, Pos2::new(510.0, 58.0), &windows).unwrap();
+        let focus = hit_test_cursor_in_scope(&laid_out, Pos2::new(720.0, 158.0), anchor).unwrap();
+        let selected = extract_selected_text(&laid_out, anchor, focus);
+        assert!(!selected.contains("GoogleDrive"));
+        assert!(!selected.contains("ShotCraft"));
+        assert!(selected.contains("miniText") || selected.contains("GeminiText"));
+    }
+
+    #[test]
+    fn logical_blocks_group_tight_paragraphs_and_split_separated_rows() {
+        let mk = |t: &str, x0: f32, y0: f32, x1: f32, y1: f32| mk_line(vec![mk_word(t, x0, y0, x1, y1)]);
+        // 3 tightly stacked lines (h=14, dy=8 = 0.57*h) -> ONE multi-line block
+        // 1 separated row below (dy=24 = 1.71*h) -> SEPARATE block, same proximity group
+        let lines = layout_and_merge_lines(vec![
+            mk("LineOne", 20.0, 100.0, 220.0, 114.0),
+            mk("LineTwo", 20.0, 122.0, 220.0, 136.0),
+            mk("LineThree", 20.0, 144.0, 160.0, 158.0),
+            mk("Orchestrator", 20.0, 182.0, 180.0, 196.0),
+        ]);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].block_id, lines[1].block_id);
+        assert_eq!(lines[1].block_id, lines[2].block_id);
+        assert_ne!(lines[2].block_id, lines[3].block_id);
+        // Fairly close vertically -> same proximity group
+        assert_eq!(lines[2].group_id, lines[3].group_id);
+
+        // Triple-click on LineTwo selects the entire 3-line paragraph block, not Orchestrator
+        let cur = hit_test_cursor(&lines, Pos2::new(60.0, 128.0)).unwrap();
+        let (a, b) = block_range_for_cursor(&lines, cur).unwrap();
+        assert_eq!(
+            extract_selected_text(&lines, a, b),
+            "LineOne\nLineTwo\nLineThree"
+        );
+    }
+
+    #[test]
+    fn settings_two_columns_and_wide_title_do_not_bridge_groups() {
+        let mk = |t: &str, x0: f32, y0: f32, x1: f32, y1: f32| mk_line(vec![mk_word(t, x0, y0, x1, y1)]);
+        // Wide title spanning both columns above left labels and right controls
+        let raw = vec![
+            mk("ShotCraft Settings Title", 20.0, 10.0, 380.0, 24.0),
+            mk("Мова", 20.0, 44.0, 70.0, 58.0),
+            mk("Українська", 250.0, 44.0, 350.0, 58.0),
+            mk("Колір фону", 20.0, 78.0, 100.0, 92.0),
+            mk("Шрифт тексту", 20.0, 112.0, 120.0, 126.0),
+            mk("GOST Type", 250.0, 112.0, 350.0, 126.0),
+        ];
+        let lines = layout_and_merge_lines(raw);
+
+        let mova = lines.iter().find(|l| l.words[0].text == "Мова").unwrap();
+        let kolir = lines.iter().find(|l| l.words[0].text == "Колір фону").unwrap();
+        let shryft = lines.iter().find(|l| l.words[0].text == "Шрифт тексту").unwrap();
+        let ukr = lines.iter().find(|l| l.words[0].text == "Українська").unwrap();
+        let gost = lines.iter().find(|l| l.words[0].text == "GOST Type").unwrap();
+
+        // Left column stacked labels are fairly close -> same group
+        assert_eq!(mova.group_id, kolir.group_id);
+        assert_eq!(kolir.group_id, shryft.group_id);
+        // Right column controls are far horizontally -> separate group(s) from left column
+        assert_ne!(mova.group_id, ukr.group_id);
+        assert_ne!(shryft.group_id, gost.group_id);
+
+        // Dragging down the left column selects left labels line-by-line without grabbing Українська
+        let anchor = hit_test_anchor(&lines, Pos2::new(22.0, 50.0), &[]).unwrap();
+        let focus = hit_test_cursor_in_scope(&lines, Pos2::new(340.0, 120.0), anchor).unwrap();
+        let text = extract_selected_text(&lines, anchor, focus);
+        assert!(text.contains("Мова"));
+        assert!(text.contains("Колір фону"));
+        assert!(text.contains("Шрифт тексту"));
+        assert!(!text.contains("Українська"));
+        assert!(!text.contains("GOST"));
+    }
+
+    #[test]
+    fn nearby_inline_chips_merge_while_far_empty_anchor_returns_none() {
+        // Horizontal chips with gap = 22px (h=12 -> 1.83*h <= 2.5*h) merge into one line/block
+        let lines = layout_and_merge_lines(vec![
+            mk_line(vec![mk_word("Горизонт.", 100.0, 100.0, 160.0, 112.0)]),
+            mk_line(vec![mk_word("Вертик.", 182.0, 100.0, 232.0, 112.0)]),
+        ]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].words.len(), 2);
+
+        // Clicking far in empty space (300px away) must not snap to a phantom word
+        assert!(hit_test_anchor(&lines, Pos2::new(500.0, 400.0), &[]).is_none());
+    }
+
+    #[test]
+    fn tall_marker_does_not_split_horizontal_row() {
+        // Tall CAD marker (h=42) at min.y=101 next to a normal-sized horizontal line (h=14)
+        let lines = layout_and_merge_lines(vec![
+            mk_line(vec![mk_word("Стіна", 100.0, 100.0, 150.0, 114.0)]),
+            mk_line(vec![mk_word("A1", 800.0, 101.0, 840.0, 143.0)]),
+            mk_line(vec![mk_word("зовнішня", 158.0, 102.0, 230.0, 116.0)]),
+        ]);
+        let merged_row = lines
+            .iter()
+            .find(|l| l.words.iter().any(|w| w.text == "Стіна"))
+            .unwrap();
+        let row_texts: Vec<&str> = merged_row.words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(row_texts, vec!["Стіна", "зовнішня"]);
+    }
+
+    #[test]
+    fn indented_and_overlapping_blocks_stay_strictly_monotonic_top_to_bottom() {
+        let mk = |t: &str, x0: f32, y0: f32, x1: f32, y1: f32| mk_line(vec![mk_word(t, x0, y0, x1, y1)]);
+        // Top block (slightly indented, min.x=120) and bottom block (min.x=100) in the same group
+        // with a small vertical overlap at the boundary (descender / tight CAD text).
+        let lines = layout_and_merge_lines(vec![
+            mk("Line0", 120.0, 100.0, 260.0, 114.0),
+            mk("Line1", 120.0, 120.0, 260.0, 134.0),
+            mk("Line2", 120.0, 140.0, 260.0, 154.0),
+            mk("Line3", 100.0, 168.0, 260.0, 182.0),
+            mk("Line4", 100.0, 188.0, 260.0, 202.0),
+            mk("Line5", 100.0, 208.0, 260.0, 222.0),
+        ]);
+        let texts: Vec<&str> = lines.iter().map(|l| l.words[0].text.as_str()).collect();
+        assert_eq!(texts, vec!["Line0", "Line1", "Line2", "Line3", "Line4", "Line5"]);
+
+        // Dragging top-to-bottom monotonically increases word_idx and never flips to the end.
+        let anchor = hit_test_anchor(&lines, Pos2::new(122.0, 107.0), &[]).unwrap();
+        let mid = hit_test_cursor_in_scope(&lines, Pos2::new(200.0, 147.0), anchor).unwrap();
+        let after_mid = hit_test_cursor_in_scope(&lines, Pos2::new(140.0, 175.0), anchor).unwrap();
+        let end = hit_test_cursor_in_scope(&lines, Pos2::new(258.0, 215.0), anchor).unwrap();
+        assert!(anchor <= mid && mid <= after_mid && after_mid <= end);
+        assert_eq!(
+            extract_selected_text(&lines, anchor, end),
+            "Line0\nLine1\nLine2\nLine3\nLine4\nLine5"
+        );
+    }
+
+    #[test]
+    fn side_by_side_multiline_columns_stay_separate_groups() {
+        let mk = |t: &str, x0: f32, y0: f32, x1: f32, y1: f32| mk_line(vec![mk_word(t, x0, y0, x1, y1)]);
+        // Two 3-line columns separated by 40px (~2.86*h <= 3.2*h): must stay separate groups.
+        let lines = layout_and_merge_lines(vec![
+            mk("Col1A", 20.0, 100.0, 120.0, 114.0),
+            mk("Col1B", 20.0, 120.0, 120.0, 134.0),
+            mk("Col1C", 20.0, 140.0, 120.0, 154.0),
+            mk("Col2A", 160.0, 100.0, 260.0, 114.0),
+            mk("Col2B", 160.0, 120.0, 260.0, 134.0),
+            mk("Col2C", 160.0, 140.0, 260.0, 154.0),
+        ]);
+        let c1 = lines.iter().find(|l| l.words[0].text == "Col1A").unwrap();
+        let c2 = lines.iter().find(|l| l.words[0].text == "Col2A").unwrap();
+        assert_ne!(c1.group_id, c2.group_id);
+    }
+
+    #[test]
+    fn select_all_range_selects_across_all_windows_and_groups() {
+        let win_a = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(300.0, 300.0));
+        let win_b = Rect::from_min_max(Pos2::new(320.0, 0.0), Pos2::new(620.0, 300.0));
+        let lines = layout_lines_with_windows(
+            vec![
+                mk_line(vec![mk_word("Alpha", 20.0, 20.0, 80.0, 34.0)]),
+                mk_line(vec![mk_word("Beta", 340.0, 20.0, 400.0, 34.0)]),
+            ],
+            &[win_a, win_b],
+        );
+        let (a, b) = select_all_range(&lines).unwrap();
+        assert_eq!(extract_selected_text(&lines, a, b), "Alpha\nBeta");
     }
 }

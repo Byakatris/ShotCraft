@@ -106,7 +106,9 @@ impl CaptureFlashWindow {
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
-            win_attrs = win_attrs.with_skip_taskbar(true);
+            win_attrs = win_attrs
+                .with_skip_taskbar(true)
+                .with_undecorated_shadow(false);
         }
 
         let physical_bounds = screen.physical_coords.then_some((
