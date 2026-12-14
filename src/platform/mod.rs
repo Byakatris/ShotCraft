@@ -233,6 +233,119 @@ pub fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<RgbaImage>
     imp::capture_monitor_fast(x, y, w, h)
 }
 
+/// Decode an IEEE 754 binary16 (FP16) value into `f32`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1);
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign << 31);
+        }
+        // Subnormal binary16: (-1)^sign * mant * 2^-24
+        let v = (mant as f32) * f32::from_bits(0x3380_0000);
+        return if sign != 0 { -v } else { v };
+    }
+    if exp == 31 {
+        if mant == 0 {
+            return if sign != 0 {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            };
+        }
+        return f32::NAN;
+    }
+
+    f32::from_bits((sign << 31) | ((exp + 112) << 23) | (mant << 13))
+}
+
+/// Convert a linear light component in `[0.0, 1.0]` to sRGB `[0.0, 1.0]`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Precompute a 65,536-entry LUT mapping FP16 scRGB values (scaled by `sdr_white_scale`) to sRGB `u8`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn build_scrgb_f16_to_srgb_lut(sdr_white_scale: f32) -> Vec<u8> {
+    let scale = if sdr_white_scale.is_finite() && sdr_white_scale > 0.0 {
+        sdr_white_scale
+    } else {
+        1.0
+    };
+    let mut lut = vec![0u8; 65_536];
+    for (bits, slot) in lut.iter_mut().enumerate() {
+        let v = f16_to_f32(bits as u16);
+        *slot = if v.is_nan() || v <= 0.0 {
+            0
+        } else if v.is_infinite() {
+            255
+        } else {
+            let srgb = linear_to_srgb((v / scale).clamp(0.0, 1.0));
+            (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+        };
+    }
+    lut
+}
+
+/// Convert a `DXGI_FORMAT_R16G16B16A16_FLOAT` scRGB buffer into an opaque sRGB `RgbaImage`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn convert_scrgb_f16_rows_to_rgba(
+    src: &[u8],
+    pitch: usize,
+    w: u32,
+    h: u32,
+    sdr_white_scale: f32,
+) -> Option<RgbaImage> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let row_bytes = (w as usize).checked_mul(8)?;
+    if pitch < row_bytes {
+        return None;
+    }
+    let min_len = (h as usize)
+        .saturating_sub(1)
+        .checked_mul(pitch)?
+        .checked_add(row_bytes)?;
+    if src.len() < min_len {
+        return None;
+    }
+
+    let lut = build_scrgb_f16_to_srgb_lut(sdr_white_scale);
+    let dst_row_bytes = (w as usize) * 4;
+    let mut out = vec![0u8; dst_row_bytes * (h as usize)];
+
+    for row in 0..(h as usize) {
+        let src_row = &src[row * pitch..row * pitch + row_bytes];
+        let dst_row = &mut out[row * dst_row_bytes..(row + 1) * dst_row_bytes];
+        for (s, d) in src_row
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let r = u16::from_le_bytes([s[0], s[1]]) as usize;
+            let g = u16::from_le_bytes([s[2], s[3]]) as usize;
+            let b = u16::from_le_bytes([s[4], s[5]]) as usize;
+            d[0] = lut[r];
+            d[1] = lut[g];
+            d[2] = lut[b];
+            d[3] = 255;
+        }
+    }
+
+    RgbaImage::from_raw(w, h, out)
+}
+
 #[cfg(target_os = "windows")]
 pub fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), String> {
     imp::copy_image_windows_multi_format(img)
@@ -388,5 +501,96 @@ mod tests {
         drop(first);
         let third = SingleInstanceGuard::try_acquire_named(&name);
         assert!(third.is_some());
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32;
+        let mant = bits & 0x7F_FFFF;
+        if exp == 0 {
+            return sign;
+        }
+        if exp == 255 {
+            return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+        }
+        let new_exp = exp - 127 + 15;
+        if new_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        if new_exp <= 0 {
+            return sign;
+        }
+        let round_mant = (mant + 0x1000) >> 13;
+        sign | ((new_exp as u16) << 10) | (round_mant as u16)
+    }
+
+    #[test]
+    fn f16_to_f32_decodes_normals_subnormals_infs_and_nan() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0_f32).to_bits());
+        assert!((f16_to_f32(0x3800) - 0.5).abs() < 1e-6);
+        assert!((f16_to_f32(0x3C00) - 1.0).abs() < 1e-6);
+        assert!((f16_to_f32(0x4000) - 2.0).abs() < 1e-6);
+        assert!((f16_to_f32(0x4200) - 3.0).abs() < 1e-6);
+        assert!((f16_to_f32(0x0001) - 2.0_f32.powi(-24)).abs() < 1e-10);
+        assert!(f16_to_f32(0x7C00).is_infinite() && f16_to_f32(0x7C00).is_sign_positive());
+        assert!(f16_to_f32(0xFC00).is_infinite() && f16_to_f32(0xFC00).is_sign_negative());
+        assert!(f16_to_f32(0x7E00).is_nan());
+    }
+
+    #[test]
+    fn scrgb_lut_recovers_sdr_grays_under_hdr_white_scaling() {
+        let lut_1x = build_scrgb_f16_to_srgb_lut(1.0);
+        assert_eq!(lut_1x[0x0000], 0);
+        assert_eq!(lut_1x[0x3C00], 255); // 1.0 -> 255
+
+        let lut_2_5x = build_scrgb_f16_to_srgb_lut(2.5);
+        // SDR white at 2.5x (200 nits) maps to 255
+        assert_eq!(lut_2_5x[f32_to_f16_bits(2.5) as usize], 255);
+
+        // #F0F0F0 (240): linear ~0.87137, scaled by 2.5 -> 2.1784
+        let f0_bits = f32_to_f16_bits(0.87137 * 2.5) as usize;
+        assert!((i16::from(lut_2_5x[f0_bits]) - 240).abs() <= 1);
+
+        // #808080 (128): linear ~0.21586, scaled by 2.5 -> 0.53965
+        let g80_bits = f32_to_f16_bits(0.21586 * 2.5) as usize;
+        assert!((i16::from(lut_2_5x[g80_bits]) - 128).abs() <= 1);
+    }
+
+    #[test]
+    fn convert_scrgb_f16_rows_to_rgba_handles_padded_pitch() {
+        let w = 2u32;
+        let h = 2u32;
+        let pitch = (w as usize) * 8 + 16;
+        let mut buf = vec![0u8; pitch * (h as usize)];
+
+        let write_px = |dst: &mut [u8], r: f32, g: f32, b: f32, a: f32| {
+            dst[0..2].copy_from_slice(&f32_to_f16_bits(r).to_le_bytes());
+            dst[2..4].copy_from_slice(&f32_to_f16_bits(g).to_le_bytes());
+            dst[4..6].copy_from_slice(&f32_to_f16_bits(b).to_le_bytes());
+            dst[6..8].copy_from_slice(&f32_to_f16_bits(a).to_le_bytes());
+        };
+
+        // Row 0: (2.0, 0.0, 0.0), (0.0, 2.0, 0.0) at 2.0x SDR white scale
+        write_px(&mut buf[0..8], 2.0, 0.0, 0.0, 1.0);
+        write_px(&mut buf[8..16], 0.0, 2.0, 0.0, 1.0);
+        // Row 1: (0.0, 0.0, 2.0), (0.21586 * 2.0, 0.21586 * 2.0, 0.21586 * 2.0)
+        write_px(&mut buf[pitch..pitch + 8], 0.0, 0.0, 2.0, 1.0);
+        write_px(
+            &mut buf[pitch + 8..pitch + 16],
+            0.21586 * 2.0,
+            0.21586 * 2.0,
+            0.21586 * 2.0,
+            0.5,
+        );
+
+        let img = convert_scrgb_f16_rows_to_rgba(&buf, pitch, w, h, 2.0).expect("valid image");
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(img.get_pixel(1, 0).0, [0, 255, 0, 255]);
+        assert_eq!(img.get_pixel(0, 1).0, [0, 0, 255, 255]);
+        let gray = img.get_pixel(1, 1).0;
+        assert!((i16::from(gray[0]) - 128).abs() <= 1);
+        assert_eq!(gray[3], 255);
     }
 }

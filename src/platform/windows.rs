@@ -8,9 +8,15 @@ use egui::{Pos2, Rect, Vec2};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ImageEncoder, RgbaImage};
 use raw_window_handle::RawWindowHandle;
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError,
-    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -21,9 +27,12 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1,
+    CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+    IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFOHEADER, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -489,11 +498,97 @@ pub(super) fn list_platform_windows(screen: &CapturedScreen) -> Option<Vec<Windo
     }
 }
 
+fn wide_cstr_slice(buf: &[u16]) -> &[u16] {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    &buf[..end]
+}
+
+unsafe fn query_monitor_sdr_white_scale(device_name: &[u16; 32]) -> f32 {
+    let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+    let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
+    let mut ok = false;
+
+    for _ in 0..3 {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        // SAFETY: `GetDisplayConfigBufferSizes` writes path and mode counts to stack variables.
+        let rc = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if rc != ERROR_SUCCESS {
+            return 1.0;
+        }
+        paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
+        modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
+        // SAFETY: `paths` and `modes` are sized to at least `path_count` and `mode_count`.
+        let qrc = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if qrc == ERROR_SUCCESS {
+            paths.truncate(path_count as usize);
+            ok = true;
+            break;
+        }
+        if qrc != ERROR_INSUFFICIENT_BUFFER {
+            return 1.0;
+        }
+    }
+
+    if !ok {
+        return 1.0;
+    }
+
+    let target_name = wide_cstr_slice(device_name);
+    for path in &paths {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: `src_name` has properly initialized header size/type/ids.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != ERROR_SUCCESS.0 as i32 {
+            continue;
+        }
+        if wide_cstr_slice(&src_name.viewGdiDeviceName) != target_name {
+            continue;
+        }
+
+        let mut sdr = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            SDRWhiteLevel: 0,
+        };
+        // SAFETY: `sdr` has properly initialized header size/type/target ids.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut sdr.header) } == ERROR_SUCCESS.0 as i32
+            && sdr.SDRWhiteLevel >= 1000
+        {
+            return (sdr.SDRWhiteLevel as f32 / 1000.0).max(1.0);
+        }
+    }
+
+    1.0
+}
+
 pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<RgbaImage> {
     if w == 0 || h == 0 {
         return None;
     }
-    // SAFETY: Creates standard DXGI factory/device/output duplication to grab a single presented B8G8R8A8 frame and maps a staging texture cleanly.
+    // SAFETY: Creates standard DXGI factory/device/output duplication to grab a single presented BGRA8 or scRGB FP16 frame and maps a staging texture cleanly.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let mut adapter_idx = 0u32;
@@ -534,14 +629,28 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                 }
                 let device = device?;
                 let context = context?;
-                let output1: IDXGIOutput1 = output.cast().ok()?;
-                let dupl = output1.DuplicateOutput(&device).ok()?;
+                let supported_formats = [
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                ];
+                let dupl = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+                    output5
+                        .DuplicateOutput1(&device, 0, &supported_formats)
+                        .or_else(|_| output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device))
+                        .ok()?
+                } else {
+                    let output1: IDXGIOutput1 = output.cast().ok()?;
+                    output1.DuplicateOutput(&device).ok()?
+                };
 
                 let mut captured: Option<RgbaImage> = None;
-                for _attempt in 0..2 {
+                for _attempt in 0..4 {
                     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut res = None;
-                    if dupl.AcquireNextFrame(16, &mut frame_info, &mut res).is_err() {
+                    if let Err(err) = dupl.AcquireNextFrame(50, &mut frame_info, &mut res) {
+                        if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                            continue;
+                        }
                         break;
                     }
                     let ready = frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
@@ -555,9 +664,10 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                     {
                         let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
                         tex.GetDesc(&mut tex_desc);
-                        if tex_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
-                            && tex_desc.Width == w
+                        if tex_desc.Width == w
                             && tex_desc.Height == h
+                            && (tex_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                                || tex_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
                         {
                             let mut staging_desc = tex_desc;
                             staging_desc.Usage = D3D11_USAGE_STAGING;
@@ -578,30 +688,51 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                                     .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                                     .is_ok()
                                 {
-                                    let row_bytes = (w as usize) * 4;
                                     let pitch = mapped.RowPitch as usize;
-                                    if !mapped.pData.is_null() && pitch >= row_bytes {
-                                        let mut out = vec![0u8; row_bytes * (h as usize)];
-                                        for row in 0..(h as usize) {
-                                            let src_row = std::slice::from_raw_parts(
-                                                (mapped.pData as *const u8).add(row * pitch),
-                                                row_bytes,
-                                            );
-                                            let dst_row =
-                                                &mut out[row * row_bytes..(row + 1) * row_bytes];
-                                            for (s, d) in src_row
-                                                .as_chunks::<4>()
-                                                .0
-                                                .iter()
-                                                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-                                            {
-                                                d[0] = s[2];
-                                                d[1] = s[1];
-                                                d[2] = s[0];
-                                                d[3] = 255;
+                                    if tex_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                                        let row_bytes = (w as usize) * 4;
+                                        if !mapped.pData.is_null() && pitch >= row_bytes {
+                                            let mut out = vec![0u8; row_bytes * (h as usize)];
+                                            for row in 0..(h as usize) {
+                                                let src_row = std::slice::from_raw_parts(
+                                                    (mapped.pData as *const u8).add(row * pitch),
+                                                    row_bytes,
+                                                );
+                                                let dst_row =
+                                                    &mut out[row * row_bytes..(row + 1) * row_bytes];
+                                                for (s, d) in src_row
+                                                    .as_chunks::<4>()
+                                                    .0
+                                                    .iter()
+                                                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                                                {
+                                                    d[0] = s[2];
+                                                    d[1] = s[1];
+                                                    d[2] = s[0];
+                                                    d[3] = 255;
+                                                }
                                             }
+                                            captured = RgbaImage::from_raw(w, h, out);
                                         }
-                                        captured = RgbaImage::from_raw(w, h, out);
+                                    } else if tex_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                                        let row_bytes = (w as usize) * 8;
+                                        if !mapped.pData.is_null() && pitch >= row_bytes {
+                                            let sdr_scale =
+                                                query_monitor_sdr_white_scale(&desc.DeviceName);
+                                            let total_len =
+                                                (h as usize).saturating_sub(1) * pitch + row_bytes;
+                                            let mapped_bytes = std::slice::from_raw_parts(
+                                                mapped.pData as *const u8,
+                                                total_len,
+                                            );
+                                            captured = super::convert_scrgb_f16_rows_to_rgba(
+                                                mapped_bytes,
+                                                pitch,
+                                                w,
+                                                h,
+                                                sdr_scale,
+                                            );
+                                        }
                                     }
                                     context.Unmap(&staging, 0);
                                 }
