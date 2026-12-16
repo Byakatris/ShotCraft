@@ -113,6 +113,7 @@ pub(super) fn monitor_physical_size_mm(x: i32, y: i32, w: u32, h: u32) -> Option
     let cy = y.saturating_add((h / 2) as i32);
     let (tx, rx) = std::sync::mpsc::sync_channel::<Option<(f32, f32)>>(1);
     gtk::glib::MainContext::default().invoke(move || {
+        use gtk::gdk::prelude::MonitorExt;
         let res = (|| {
             let display = gtk::gdk::Display::default()?;
             let count = display.n_monitors();
