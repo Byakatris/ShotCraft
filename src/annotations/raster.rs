@@ -5,10 +5,11 @@ use image::{Rgba, RgbaImage};
 use crate::settings::TextFont;
 
 use super::{
-    callout_anchor, compute_arrow_geometry, contrasting_fg, dash_params, egui_px_scale,
-    ellipse_points, font_for, rect_corner_radius, sample_dashed_polyline, smooth_chaikin,
-    text_blur_rect, text_box_and_content_rects, to_rgba, Annotation, MARKER_ALPHA,
-    MARKER_WIDTH_MULT, TEXT_BG_RADIUS,
+    callout_anchor, compute_arrow_geometry, compute_ruler_label_layout, contrasting_fg,
+    dash_params, egui_px_scale, ellipse_points, font_for, rect_corner_radius, ruler_blur_radius,
+    sample_dashed_polyline, smooth_chaikin, text_blur_rect, text_box_and_content_rects, to_rgba,
+    Annotation, MARKER_ALPHA, MARKER_WIDTH_MULT, RULER_CROSS_HALF, RULER_LINE_WIDTH,
+    RULER_PILL_RADIUS, TEXT_BG_RADIUS,
 };
 
 /// Crop the captured screenshot to `selection` and rasterize all annotations in exact Z-order.
@@ -283,6 +284,55 @@ pub fn render_export(
                 let font_px = (*radius * 1.05).max(11.0) * scale_factor;
                 raster_number(&mut out, cx, cy, *number, font_px, fg);
             }
+            Annotation::Ruler {
+                start,
+                end,
+                color,
+                font_size,
+                label,
+                ..
+            } => {
+                let r = (RULER_LINE_WIDTH * scale_factor * 0.5).max(0.5);
+                let rgba = to_rgba(*color, 255);
+                let h = RULER_CROSS_HALF;
+                let polylines = vec![
+                    vec![*start, *end],
+                    vec![Pos2::new(start.x - h, start.y), Pos2::new(start.x + h, start.y)],
+                    vec![Pos2::new(start.x, start.y - h), Pos2::new(start.x, start.y + h)],
+                    vec![Pos2::new(end.x - h, end.y), Pos2::new(end.x + h, end.y)],
+                    vec![Pos2::new(end.x, end.y - h), Pos2::new(end.x, end.y + h)],
+                ];
+                raster_opaque_polylines(&mut out, &polylines, &to_px, r, rgba);
+                if !label.is_empty() {
+                    let (pill_global, tw, th) =
+                        compute_ruler_label_layout(*start, *end, label, *font_size, selection);
+                    let (bx0, by0) = to_px(pill_global.min);
+                    let (bx1, by1) = to_px(pill_global.max);
+                    smooth_blur_rounded_region(
+                        &mut out,
+                        bx0.floor() as i32,
+                        by0.floor() as i32,
+                        bx1.ceil() as i32,
+                        by1.ceil() as i32,
+                        (ruler_blur_radius(*font_size) * scale_factor).round() as i32,
+                        RULER_PILL_RADIUS * scale_factor,
+                    );
+                    let text_origin = Pos2::new(
+                        pill_global.center().x - tw * 0.5,
+                        pill_global.center().y - th * 0.5,
+                    );
+                    let (tx, ty) = to_px(text_origin);
+                    raster_text(
+                        &mut out,
+                        tx,
+                        ty,
+                        label,
+                        *font_size * scale_factor,
+                        rgba,
+                        TextFont::Roboto,
+                    );
+                }
+            }
         }
     }
 
@@ -344,6 +394,10 @@ fn raster_text(
 }
 
 fn blend_pixel(img: &mut RgbaImage, x: u32, y: u32, src: Rgba<u8>, coverage: f32) {
+    if src[3] == 255 && coverage >= 1.0 {
+        *img.get_pixel_mut(x, y) = src;
+        return;
+    }
     let a = ((src[3] as f32 / 255.0) * coverage).clamp(0.0, 1.0);
     let inv = 1.0 - a;
     let dst = img.get_pixel_mut(x, y);
@@ -423,11 +477,13 @@ fn raster_px_polylines_masked(
     let mask_w = (max_x - min_x + 1) as usize;
     let mask_h = (max_y - min_y + 1) as usize;
     let mut mask = vec![0u8; mask_w * mask_h];
+    let mut row_spans = vec![(mask_w, 0usize); mask_h];
     let outer = radius + 0.5;
     let outer2 = outer * outer;
     let pad = (radius + 1.5).ceil() as i32;
 
     let stamp_seg = |mask: &mut [u8],
+                     row_spans: &mut [(usize, usize)],
                      ax: f32,
                      ay: f32,
                      bx: f32,
@@ -441,16 +497,33 @@ fn raster_px_polylines_masked(
         let abx = bx - ax;
         let aby = by - ay;
         let len_sq = abx * abx + aby * aby;
+        let inv_len_sq = if len_sq >= 1e-4 { 1.0 / len_sq } else { 0.0 };
+        let slope_bound = (aby.abs() >= 1e-4).then(|| {
+            let len = len_sq.sqrt();
+            let inv_aby = 1.0 / aby;
+            let half_x = (outer * len / aby.abs()) + 1.5;
+            (inv_aby, half_x)
+        });
 
         for y in sy0..=sy1 {
-            let row_off = (y - min_y) as usize * mask_w;
+            let my = (y - min_y) as usize;
+            let row_off = my * mask_w;
             let fy = y as f32 + 0.5;
-            for x in sx0..=sx1 {
+            let (rx0, rx1) = if let Some((inv_aby, half_x)) = slope_bound {
+                let x_line = ax + ((fy - ay) * inv_aby).clamp(0.0, 1.0) * abx;
+                let lo = ((x_line - half_x).floor() as i32).clamp(sx0, sx1);
+                let hi = ((x_line + half_x).ceil() as i32).clamp(sx0, sx1);
+                (lo, hi)
+            } else {
+                (sx0, sx1)
+            };
+            let span = &mut row_spans[my];
+            for x in rx0..=rx1 {
                 let fx = x as f32 + 0.5;
-                let t = if len_sq < 1e-4 {
+                let t = if inv_len_sq == 0.0 {
                     0.0
                 } else {
-                    let raw_t = ((fx - ax) * abx + (fy - ay) * aby) / len_sq;
+                    let raw_t = ((fx - ax) * abx + (fy - ay) * aby) * inv_len_sq;
                     if (cut_start && raw_t < 0.0) || (cut_end && raw_t > 1.0) {
                         continue;
                     }
@@ -461,9 +534,16 @@ fn raster_px_polylines_masked(
                 let d2 = dx * dx + dy * dy;
                 if d2 <= outer2 {
                     let cov = ((outer - d2.sqrt()).clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let idx = row_off + (x - min_x) as usize;
+                    let mx = (x - min_x) as usize;
+                    let idx = row_off + mx;
                     if cov > mask[idx] {
                         mask[idx] = cov;
+                        if mx < span.0 {
+                            span.0 = mx;
+                        }
+                        if mx + 1 > span.1 {
+                            span.1 = mx + 1;
+                        }
                     }
                 }
             }
@@ -474,6 +554,7 @@ fn raster_px_polylines_masked(
         if px_pts.len() == 1 {
             stamp_seg(
                 &mut mask,
+                &mut row_spans,
                 px_pts[0].0,
                 px_pts[0].1,
                 px_pts[0].0,
@@ -486,6 +567,7 @@ fn raster_px_polylines_masked(
             for (seg_idx, seg) in px_pts.windows(2).enumerate() {
                 stamp_seg(
                     &mut mask,
+                    &mut row_spans,
                     seg[0].0,
                     seg[0].1,
                     seg[1].0,
@@ -497,10 +579,13 @@ fn raster_px_polylines_masked(
         }
     }
 
-    for my in 0..mask_h {
+    for (my, &(x_start, x_end)) in row_spans.iter().enumerate() {
+        if x_start >= x_end {
+            continue;
+        }
         let row_off = my * mask_w;
         let iy = (min_y + my as i32) as u32;
-        for mx in 0..mask_w {
+        for mx in x_start..x_end {
             let cov = mask[row_off + mx];
             if cov > 0 {
                 blend_pixel(img, (min_x + mx as i32) as u32, iy, color, f32::from(cov) / 255.0);
@@ -544,6 +629,55 @@ pub fn bake_blur_patch(
     pixelate: bool,
     earlier: &[Annotation],
 ) -> egui::ColorImage {
+    if !pixelate
+        && virtual_source.width() > 0
+        && virtual_source.height() > 0
+        && !earlier
+            .iter()
+            .any(|a| a.bounding_rect().expand(24.0).intersects(blur_rect))
+    {
+        let img_w = virtual_source.width() as i32;
+        let img_h = virtual_source.height() as i32;
+        let (x0, x1) = if img_w <= 1 {
+            (0, 1)
+        } else {
+            let s = ((blur_rect.min.x * scale_factor).round() as i32).clamp(0, img_w - 1);
+            let e = ((blur_rect.max.x * scale_factor).round() as i32).clamp(s + 1, img_w);
+            (s, e)
+        };
+        let (y0, y1) = if img_h <= 1 {
+            (0, 1)
+        } else {
+            let s = ((blur_rect.min.y * scale_factor).round() as i32).clamp(0, img_h - 1);
+            let e = ((blur_rect.max.y * scale_factor).round() as i32).clamp(s + 1, img_h);
+            (s, e)
+        };
+        let rw = (x1 - x0) as usize;
+        let rh = (y1 - y0) as usize;
+        let stride = (img_w as usize) * 4;
+        let raw = virtual_source.as_raw();
+        let mut buf = vec![0u8; rw * rh * 3];
+        for y in 0..rh {
+            let src_row = (y0 as usize + y) * stride + (x0 as usize) * 4;
+            let dst_row = y * rw * 3;
+            for (spx, dpx) in raw[src_row..src_row + rw * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(buf[dst_row..dst_row + rw * 3].as_chunks_mut::<3>().0.iter_mut())
+            {
+                dpx[0] = spx[0];
+                dpx[1] = spx[1];
+                dpx[2] = spx[2];
+            }
+        }
+        if rw >= 2 && rh >= 2 {
+            let r = (blur_radius * scale_factor).round().clamp(3.0, 22.0) as usize;
+            separable_box_blur_rgb_u8(&mut buf, rw, rh, r, 2);
+        }
+        return egui::ColorImage::from_rgb([rw, rh], &buf);
+    }
+
     let mut img = render_export(virtual_source, blur_rect, scale_factor, earlier);
     let w = img.width() as i32;
     let h = img.height() as i32;
@@ -649,6 +783,7 @@ fn rounded_box_sdf(
 }
 
 /// Row-major O(W * H) integer separable box blur over a packed `[R, G, B]` buffer.
+/// Uses bit-exact fixed-point multiply-shift (`>> 20`) instead of per-pixel hardware division.
 fn separable_box_blur_rgb_u8(
     buf: &mut [u8],
     w: usize,
@@ -663,40 +798,94 @@ fn separable_box_blur_rgb_u8(
     let mut tmp = vec![0u8; row_bytes * h];
     let mut col_sum = vec![[0u32; 3]; w];
 
+    #[inline(always)]
+    fn div_recip(cnt: u32) -> u32 {
+        (1u32 << 20).div_ceil(cnt)
+    }
+    #[inline(always)]
+    fn div_round_u8(sum: u32, half: u32, recip: u32) -> u8 {
+        (((sum + half) * recip) >> 20) as u8
+    }
+
+    let max_cnt = (radius * 2 + 1) as u32;
+    let full_half = max_cnt / 2;
+    let full_recip = div_recip(max_cnt);
+
     for _ in 0..passes {
         for y in 0..h {
             let row = y * row_bytes;
+            let src = &buf[row..row + row_bytes];
+            let dst = &mut tmp[row..row + row_bytes];
             let mut rs = 0u32;
             let mut gs = 0u32;
             let mut bs = 0u32;
             let mut cnt = 0u32;
-            for nx in 0..=radius.min(w - 1) {
-                let off = row + nx * 3;
-                rs += u32::from(buf[off]);
-                gs += u32::from(buf[off + 1]);
-                bs += u32::from(buf[off + 2]);
+            for px in src.as_chunks::<3>().0.iter().take(radius.min(w - 1) + 1) {
+                rs += u32::from(px[0]);
+                gs += u32::from(px[1]);
+                bs += u32::from(px[2]);
                 cnt += 1;
             }
-            for x in 0..w {
-                let half = cnt / 2;
-                let dst_off = row + x * 3;
-                tmp[dst_off] = ((rs + half) / cnt) as u8;
-                tmp[dst_off + 1] = ((gs + half) / cnt) as u8;
-                tmp[dst_off + 2] = ((bs + half) / cnt) as u8;
-                let add_x = x + radius + 1;
-                if add_x < w {
-                    let off = row + add_x * 3;
-                    rs += u32::from(buf[off]);
-                    gs += u32::from(buf[off + 1]);
-                    bs += u32::from(buf[off + 2]);
+            let src_px = src.as_chunks::<3>().0;
+            let dst_px = dst.as_chunks_mut::<3>().0;
+            if w > radius * 2 + 1 {
+                for x in 0..radius {
+                    let half = cnt / 2;
+                    let recip = div_recip(cnt);
+                    dst_px[x][0] = div_round_u8(rs, half, recip);
+                    dst_px[x][1] = div_round_u8(gs, half, recip);
+                    dst_px[x][2] = div_round_u8(bs, half, recip);
+                    let add = src_px[x + radius + 1];
+                    rs += u32::from(add[0]);
+                    gs += u32::from(add[1]);
+                    bs += u32::from(add[2]);
                     cnt += 1;
                 }
-                if x >= radius {
-                    let off = row + (x - radius) * 3;
-                    rs -= u32::from(buf[off]);
-                    gs -= u32::from(buf[off + 1]);
-                    bs -= u32::from(buf[off + 2]);
+                let mid_end = w - radius - 1;
+                for x in radius..mid_end {
+                    dst_px[x][0] = div_round_u8(rs, full_half, full_recip);
+                    dst_px[x][1] = div_round_u8(gs, full_half, full_recip);
+                    dst_px[x][2] = div_round_u8(bs, full_half, full_recip);
+                    let add = src_px[x + radius + 1];
+                    let sub = src_px[x - radius];
+                    rs = rs + u32::from(add[0]) - u32::from(sub[0]);
+                    gs = gs + u32::from(add[1]) - u32::from(sub[1]);
+                    bs = bs + u32::from(add[2]) - u32::from(sub[2]);
+                }
+                for x in mid_end..w {
+                    let half = cnt / 2;
+                    let recip = div_recip(cnt);
+                    dst_px[x][0] = div_round_u8(rs, half, recip);
+                    dst_px[x][1] = div_round_u8(gs, half, recip);
+                    dst_px[x][2] = div_round_u8(bs, half, recip);
+                    let sub = src_px[x - radius];
+                    rs -= u32::from(sub[0]);
+                    gs -= u32::from(sub[1]);
+                    bs -= u32::from(sub[2]);
                     cnt -= 1;
+                }
+            } else {
+                for x in 0..w {
+                    let half = cnt / 2;
+                    let recip = div_recip(cnt);
+                    dst_px[x][0] = div_round_u8(rs, half, recip);
+                    dst_px[x][1] = div_round_u8(gs, half, recip);
+                    dst_px[x][2] = div_round_u8(bs, half, recip);
+                    let add_x = x + radius + 1;
+                    if add_x < w {
+                        let add = src_px[add_x];
+                        rs += u32::from(add[0]);
+                        gs += u32::from(add[1]);
+                        bs += u32::from(add[2]);
+                        cnt += 1;
+                    }
+                    if x >= radius {
+                        let sub = src_px[x - radius];
+                        rs -= u32::from(sub[0]);
+                        gs -= u32::from(sub[1]);
+                        bs -= u32::from(sub[2]);
+                        cnt -= 1;
+                    }
                 }
             }
         }
@@ -705,42 +894,51 @@ fn separable_box_blur_rgb_u8(
         let init_rows = radius.min(h - 1);
         for ny in 0..=init_rows {
             let row = ny * row_bytes;
-            for (x, cs) in col_sum.iter_mut().enumerate() {
-                let off = row + x * 3;
-                cs[0] += u32::from(tmp[off]);
-                cs[1] += u32::from(tmp[off + 1]);
-                cs[2] += u32::from(tmp[off + 2]);
+            for (cs, px) in col_sum
+                .iter_mut()
+                .zip(tmp[row..row + row_bytes].as_chunks::<3>().0.iter())
+            {
+                cs[0] += u32::from(px[0]);
+                cs[1] += u32::from(px[1]);
+                cs[2] += u32::from(px[2]);
             }
         }
         let mut cnt = (init_rows + 1) as u32;
 
         for y in 0..h {
             let half = cnt / 2;
+            let recip = div_recip(cnt);
             let dst_row = y * row_bytes;
-            for (x, cs) in col_sum.iter().enumerate() {
-                let off = dst_row + x * 3;
-                buf[off] = ((cs[0] + half) / cnt) as u8;
-                buf[off + 1] = ((cs[1] + half) / cnt) as u8;
-                buf[off + 2] = ((cs[2] + half) / cnt) as u8;
+            for (cs, dst) in col_sum
+                .iter()
+                .zip(buf[dst_row..dst_row + row_bytes].as_chunks_mut::<3>().0.iter_mut())
+            {
+                dst[0] = div_round_u8(cs[0], half, recip);
+                dst[1] = div_round_u8(cs[1], half, recip);
+                dst[2] = div_round_u8(cs[2], half, recip);
             }
             let add_y = y + radius + 1;
             if add_y < h {
                 let row = add_y * row_bytes;
-                for (x, cs) in col_sum.iter_mut().enumerate() {
-                    let off = row + x * 3;
-                    cs[0] += u32::from(tmp[off]);
-                    cs[1] += u32::from(tmp[off + 1]);
-                    cs[2] += u32::from(tmp[off + 2]);
+                for (cs, px) in col_sum
+                    .iter_mut()
+                    .zip(tmp[row..row + row_bytes].as_chunks::<3>().0.iter())
+                {
+                    cs[0] += u32::from(px[0]);
+                    cs[1] += u32::from(px[1]);
+                    cs[2] += u32::from(px[2]);
                 }
                 cnt += 1;
             }
             if y >= radius {
                 let row = (y - radius) * row_bytes;
-                for (x, cs) in col_sum.iter_mut().enumerate() {
-                    let off = row + x * 3;
-                    cs[0] -= u32::from(tmp[off]);
-                    cs[1] -= u32::from(tmp[off + 1]);
-                    cs[2] -= u32::from(tmp[off + 2]);
+                for (cs, px) in col_sum
+                    .iter_mut()
+                    .zip(tmp[row..row + row_bytes].as_chunks::<3>().0.iter())
+                {
+                    cs[0] -= u32::from(px[0]);
+                    cs[1] -= u32::from(px[1]);
+                    cs[2] -= u32::from(px[2]);
                 }
                 cnt -= 1;
             }

@@ -253,11 +253,15 @@ fn append_part_suffix(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn private_update_dir() -> Result<PathBuf, UpdaterError> {
+fn update_dir_path() -> PathBuf {
     let base = dirs::cache_dir()
         .or_else(dirs::config_dir)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("ShotCraft").join("update");
+    base.join("ShotCraft").join("update")
+}
+
+fn private_update_dir() -> Result<PathBuf, UpdaterError> {
+    let dir = update_dir_path();
     fs::create_dir_all(&dir)
         .map_err(|e| UpdaterError::Io(format!("Cannot create update cache dir: {e}")))?;
     #[cfg(unix)]
@@ -618,9 +622,10 @@ fn http_download_file<F: FnMut(u64, Option<u64>)>(
 
 /// Remove stale installer, partial download, and leftover mount/extract directories from prior self-updates.
 pub fn cleanup_old_updates() {
-    let Ok(dir) = private_update_dir() else {
+    let dir = update_dir_path();
+    if !dir.exists() {
         return;
-    };
+    }
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };

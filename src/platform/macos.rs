@@ -311,3 +311,42 @@ pub(super) fn list_platform_windows(_screen: &CapturedScreen) -> Option<Vec<Wind
 pub(super) fn capture_monitor_fast(_x: i32, _y: i32, _w: u32, _h: u32) -> Option<RgbaImage> {
     None
 }
+
+pub(super) fn monitor_physical_size_mm(x: i32, y: i32, w: u32, h: u32) -> Option<(f32, f32)> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    // SAFETY: CoreGraphics C FFI functions linked on macOS.
+    unsafe extern "C" {
+        fn CGGetDisplaysWithPoint(
+            point: CGPoint,
+            max_displays: u32,
+            displays: *mut u32,
+            matching_count: *mut u32,
+        ) -> i32;
+        fn CGDisplayScreenSize(display: u32) -> CGSize;
+    }
+    let pt = CGPoint {
+        x: f64::from(x) + f64::from(w) * 0.5,
+        y: f64::from(y) + f64::from(h) * 0.5,
+    };
+    let mut display_id = 0u32;
+    let mut count = 0u32;
+    // SAFETY: Valid stack out-pointers for single display query.
+    let err = unsafe { CGGetDisplaysWithPoint(pt, 1, &mut display_id, &mut count) };
+    if err != 0 || count == 0 {
+        return None;
+    }
+    // SAFETY: `display_id` is a valid CoreGraphics display ID returned by `CGGetDisplaysWithPoint`.
+    let sz = unsafe { CGDisplayScreenSize(display_id) };
+    super::orient_physical_mm(sz.width as f32, sz.height as f32, w, h)
+}

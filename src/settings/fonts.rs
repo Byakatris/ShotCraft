@@ -279,24 +279,23 @@ impl TextFont {
 
     #[cfg(target_os = "linux")]
     fn resolve_via_fc_match(self) -> Option<Vec<u8>> {
-        for &family in self.fc_match_families() {
-            let Ok(out) = std::process::Command::new("fc-match")
-                .args(["-f", "%{file}\n", &format!("{family}:style=Regular")])
-                .output()
-            else {
-                continue;
-            };
-            if !out.status.success() {
-                continue;
-            }
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !path.is_empty()
-                && let Ok(bytes) = fs::read(path)
-            {
-                return Some(bytes);
-            }
+        let families = self.fc_match_families();
+        if families.is_empty() {
+            return None;
         }
-        None
+        let pattern = format!("{}:style=Regular", families.join(","));
+        let out = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}\n", &pattern])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        fs::read(path).ok()
     }
 
     /// Read the first available system font file for this variant (direct paths first, `fc-match` fallback on Linux).

@@ -235,59 +235,61 @@ pub(super) fn prepare_grayscale_detail_capped(
         }
     }
 
-    let mut base = vec![255u8; w * h];
     let mut has_light_tile = false;
     for y in 0..h {
         let ty = (y / TILE).min(ty_cnt - 1);
+        let row_off = y * w;
         for x in 0..w {
             let tx = (x / TILE).min(tx_cnt - 1);
             let tidx = ty * tx_cnt + tx;
-            let l = lum[y * w + x] as f32;
+            let l = lum[row_off + x] as f32;
             let lo = tile_lo[tidx];
             let hi = tile_hi[tidx];
+            let t = ((l - lo) / (hi - lo).max(1.0)).clamp(0.0, 1.0);
             if tile_dark[tidx] {
-                let t = ((l - lo) / (hi - lo).max(1.0)).clamp(0.0, 1.0);
-                base[y * w + x] = ((1.0 - t) * 255.0).round() as u8;
+                lum[row_off + x] = ((1.0 - t) * 255.0).round() as u8;
             } else {
                 has_light_tile = true;
-                let t = ((l - lo) / (hi - lo).max(1.0)).clamp(0.0, 1.0);
-                base[y * w + x] = (t * 255.0).round() as u8;
+                lum[row_off + x] = (t * 255.0).round() as u8;
             }
         }
     }
     if has_light_tile {
-        suppress_thin_straight_borders(&mut base, w, h);
+        suppress_thin_straight_borders(&mut lum, w, h);
     }
-    drop(lum);
 
-    let (uw, uh, up) = if w < 1800
+    let (uw, uh, mut up) = if w < 1800
         && h < 1400
         && (w as u32).saturating_mul(2) <= max_dim
         && (h as u32).saturating_mul(2) <= max_dim
     {
-        (w * 2, h * 2, upscale_2x_catmull_rom(&base, w, h))
+        let upscaled = upscale_2x_catmull_rom(&lum, w, h);
+        drop(lum);
+        (w * 2, h * 2, upscaled)
     } else {
-        (w, h, base)
+        (w, h, lum)
     };
 
-    let mut out = vec![0u8; uw * uh];
+    // In-place 3x3 cross unsharp mask using a 2-row rolling copy (avoids a full uw*uh allocation).
+    let mut prev_row = up[..uw].to_vec();
+    let mut cur_row = vec![0u8; uw];
     for y in 0..uh {
-        let ym = y.saturating_sub(1);
-        let yp = (y + 1).min(uh - 1);
+        let row_off = y * uw;
+        cur_row.copy_from_slice(&up[row_off..row_off + uw]);
+        let next_off = (y + 1).min(uh - 1) * uw;
         for x in 0..uw {
             let xm = x.saturating_sub(1);
             let xp = (x + 1).min(uw - 1);
-            let c = up[y * uw + x] as i32;
-            let avg4 = (up[ym * uw + x] as i32
-                + up[yp * uw + x] as i32
-                + up[y * uw + xm] as i32
-                + up[y * uw + xp] as i32)
-                / 4;
-            out[y * uw + x] = (c + ((c - avg4) * 7 / 20)).clamp(0, 255) as u8;
+            let c = cur_row[x] as i32;
+            let top = if y == 0 { cur_row[x] } else { prev_row[x] } as i32;
+            let bot = if y + 1 >= uh { cur_row[x] } else { up[next_off + x] } as i32;
+            let avg4 = (top + bot + cur_row[xm] as i32 + cur_row[xp] as i32) / 4;
+            up[row_off + x] = (c + ((c - avg4) * 7 / 20)).clamp(0, 255) as u8;
         }
+        std::mem::swap(&mut prev_row, &mut cur_row);
     }
 
-    (uw as u32, uh as u32, out)
+    (uw as u32, uh as u32, up)
 }
 
 #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]

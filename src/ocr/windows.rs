@@ -156,13 +156,29 @@ pub(super) fn recognize_normalized(
     let mean_luma = sampled_mean_luma(img);
     let (gw, gh, gray_buf) = prepare_grayscale_detail_capped(img, mean_luma, max_dim);
 
+    // Clamp Pass 1 dimensions to `max_dim` so 4K/ultrawide captures never fail WinRT RecognizeAsync.
+    let pass1_resized = if orig_w > max_dim || orig_h > max_dim {
+        let scale = (max_dim as f32 / orig_w.max(orig_h) as f32).min(1.0);
+        let nw = ((orig_w as f32 * scale).floor() as u32).clamp(1, max_dim);
+        let nh = ((orig_h as f32 * scale).floor() as u32).clamp(1, max_dim);
+        Some(image::imageops::resize(
+            img,
+            nw,
+            nh,
+            image::imageops::FilterType::Triangle,
+        ))
+    } else {
+        None
+    };
+    let pass1_img = pass1_resized.as_ref().unwrap_or(img);
+
     let (mut lines, rejected) = filter_icon_hallucinations(
         img,
         run_winrt_ocr_buf(
             &engine,
-            img.as_raw(),
-            orig_w,
-            orig_h,
+            pass1_img.as_raw(),
+            pass1_img.width(),
+            pass1_img.height(),
             BitmapPixelFormat::Rgba8,
             BitmapAlphaMode::Straight,
             0b1,

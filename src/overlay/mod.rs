@@ -18,9 +18,11 @@ use crate::annotations::history::{AnnotationCommand, UndoHistory};
 #[cfg(test)]
 use crate::annotations::history::MAX_UNDO_STEPS;
 use crate::annotations::{
-    bake_blur_patch, blur_radius_for_thickness, paint_annotations, render_export,
-    step_radius_for_thickness, text_blur_radius_for_thickness, text_blur_rect, text_content_rect,
-    text_font_size_for_thickness, Annotation, TextPlacement, Tool,
+    bake_blur_patch, blur_radius_for_thickness, compute_ruler_label_rect, format_ruler_label,
+    paint_annotations, parse_calibration_input, render_export, ruler_blur_radius,
+    ruler_font_size_for_thickness, step_radius_for_thickness, text_blur_radius_for_thickness,
+    text_blur_rect, text_content_rect, text_font_size_for_thickness, Annotation, CalibrationParse,
+    RulerMode, TextPlacement, Tool,
 };
 use crate::app::AppEvent;
 use crate::capture::{
@@ -37,7 +39,7 @@ use crate::ocr::{
 };
 use crate::platform;
 use crate::render::{cached_base_font_definitions, GlEguiWindow, WindowChrome};
-use crate::settings::{Language, Strings, TextFont, ToolbarLayout};
+use crate::settings::{Language, RulerUnit, Strings, TextFont, ToolbarLayout};
 
 pub use flash::CaptureFlashWindow;
 
@@ -51,6 +53,8 @@ pub struct OverlayConfig {
     pub initial_color_pos: f32,
     pub initial_thickness: f32,
     pub snap_angle_deg: u16,
+    pub ruler_unit: RulerUnit,
+    pub ruler_decimals: u8,
     pub text_font: TextFont,
     pub toolbar_layout: ToolbarLayout,
     pub initial_tool: Tool,
@@ -126,11 +130,35 @@ pub(super) enum ResizeHandle {
 #[derive(Clone, Copy)]
 pub(super) enum DragAction {
     DrawAnnotation,
+    DrawRulerCalibrate,
     TextCallout,
     MoveAnnotation { idx: usize, last_pos: Pos2 },
     EditAnnotationHandle { idx: usize, handle_idx: usize },
     ResizeSelection { handle: ResizeHandle },
     MoveSelectionAndAll { last_pos: Pos2 },
+}
+
+pub(super) struct MonitorPhysicalMetrics {
+    pub(super) bounds: Rect,
+    pub(super) scale_factor: f32,
+    pub(super) px_per_cm_x: f32,
+    pub(super) px_per_cm_y: f32,
+}
+
+pub(super) struct RulerCalibration {
+    pub(super) units_per_px: f32,
+    pub(super) unit: String,
+}
+
+pub(super) struct PendingRulerCalibration {
+    pub(super) start: Pos2,
+    pub(super) end: Pos2,
+    pub(super) px_len: f32,
+    pub(super) color: Color32,
+    pub(super) font_size: f32,
+    pub(super) buf: String,
+    pub(super) just_opened: bool,
+    pub(super) invalid_input: bool,
 }
 
 pub(super) struct PendingText {
@@ -149,6 +177,7 @@ pub(super) struct ToolState {
     pub(super) thickness: f32,
     pub(super) step_counter: u32,
     pub(super) slider_orig: Option<(usize, Annotation)>,
+    pub(super) ruler_calibration: Option<RulerCalibration>,
 }
 
 pub(super) struct BlurCache {
@@ -192,6 +221,7 @@ pub(super) struct InteractionState {
     pub(super) selected_annotation: Option<usize>,
     pub(super) last_edited_idx: Option<usize>,
     pub(super) pending_text: Option<PendingText>,
+    pub(super) pending_ruler_cal: Option<PendingRulerCalibration>,
 }
 
 pub(super) struct OcrState {
@@ -229,6 +259,9 @@ pub(super) struct OverlayShared {
     pub(super) lang: Language,
     pub(super) theme: ThemeColors,
     pub(super) snap_angle_deg: u16,
+    pub(super) ruler_unit: RulerUnit,
+    pub(super) ruler_decimals: u8,
+    pub(super) monitor_metrics: Vec<MonitorPhysicalMetrics>,
     pub(super) text_font: TextFont,
     pub(super) toolbar_layout: ToolbarLayout,
     pub(super) annotations: Vec<Annotation>,
@@ -277,6 +310,25 @@ impl OverlayWindow {
         } else {
             take_composite_virtual_screen(config.screens)
         };
+
+        let monitor_metrics: Vec<MonitorPhysicalMetrics> = screens
+            .iter()
+            .map(|s| {
+                let off = pane_virtual_offset(s, &virtual_screen);
+                let sc = pane_virtual_scale(s, &virtual_screen);
+                let bounds = Rect::from_min_size(
+                    off.to_pos2(),
+                    Vec2::new(s.logical_width * sc, s.logical_height * sc),
+                );
+                let (px_per_cm_x, px_per_cm_y) = s.px_per_cm();
+                MonitorPhysicalMetrics {
+                    bounds,
+                    scale_factor: s.scale_factor.max(1.0),
+                    px_per_cm_x,
+                    px_per_cm_y,
+                }
+            })
+            .collect();
 
         let mut panes = Vec::with_capacity(screens.len());
         for (pane_idx, screen) in screens.iter().enumerate() {
@@ -327,6 +379,9 @@ impl OverlayWindow {
             lang: config.lang,
             theme: config.theme,
             snap_angle_deg: config.snap_angle_deg.clamp(1, 90),
+            ruler_unit: config.ruler_unit,
+            ruler_decimals: config.ruler_decimals.min(4),
+            monitor_metrics,
             text_font: config.text_font,
             toolbar_layout: config.toolbar_layout,
             annotations: config.initial_annotations,
@@ -338,6 +393,7 @@ impl OverlayWindow {
                 thickness,
                 step_counter: config.initial_step_counter.max(1),
                 slider_orig: None,
+                ruler_calibration: None,
             },
             history: UndoHistory::new(),
             blur: BlurCache::new(),
@@ -359,6 +415,7 @@ impl OverlayWindow {
                 selected_annotation: None,
                 last_edited_idx: None,
                 pending_text: None,
+                pending_ruler_cal: None,
             },
         };
         if !config.live_draw && !shared.annotations.is_empty() {
@@ -432,6 +489,24 @@ impl OverlayWindow {
     ) {
         let single = screens.len() == 1;
         let (virt, rest) = take_composite_virtual_screen(screens);
+        self.shared.monitor_metrics = rest
+            .iter()
+            .map(|s| {
+                let off = pane_virtual_offset(s, &virt);
+                let sc = pane_virtual_scale(s, &virt);
+                let bounds = Rect::from_min_size(
+                    off.to_pos2(),
+                    Vec2::new(s.logical_width * sc, s.logical_height * sc),
+                );
+                let (px_per_cm_x, px_per_cm_y) = s.px_per_cm();
+                MonitorPhysicalMetrics {
+                    bounds,
+                    scale_factor: s.scale_factor.max(1.0),
+                    px_per_cm_x,
+                    px_per_cm_y,
+                }
+            })
+            .collect();
         self.shared.virtual_screen = virt;
         self.shared.export_screens = if single { Vec::new() } else { rest };
         self.shared.windows = windows;
@@ -476,6 +551,7 @@ impl OverlayWindow {
         if self.shared.input.pending_text.is_some() {
             self.shared.commit_pending_text();
         }
+        self.shared.cancel_pending_ruler_cal();
         let virt_meta = self.shared.virtual_screen.metadata_only();
         (
             std::mem::take(&mut self.shared.annotations),
@@ -501,6 +577,7 @@ impl OverlayWindow {
             physical_width: 1,
             physical_height: 1,
             physical_coords: false,
+            physical_size_mm: None,
         };
         let virtual_screen = std::mem::replace(&mut self.shared.virtual_screen, dummy_screen);
         let export_screens = std::mem::take(&mut self.shared.export_screens);
@@ -582,8 +659,20 @@ impl OverlayWindow {
         }
 
         if let WindowEvent::ModifiersChanged(mods) = event {
-            self.shared.input.modifiers = mods.state();
-            self.request_all_redraws();
+            let next = mods.state();
+            if self.shared.input.modifiers != next {
+                self.shared.input.modifiers = next;
+                if self.shared.input.mode == Mode::Annotating
+                    && self.shared.input.drag_action.is_none()
+                {
+                    let tb_idx = self.toolbar_pane_index();
+                    if let Some(p) = self.panes.get(tb_idx) {
+                        p.gl_win.window.request_redraw();
+                    }
+                } else {
+                    self.request_all_redraws();
+                }
+            }
         }
 
         let mut cursor_dirty = false;
@@ -600,21 +689,33 @@ impl OverlayWindow {
         }
 
         if let WindowEvent::KeyboardInput { event: key_ev, .. } = event {
-            if matches!(
-                key_ev.physical_key,
-                PhysicalKey::Code(
-                    KeyCode::ControlLeft
-                        | KeyCode::ControlRight
-                        | KeyCode::ShiftLeft
-                        | KeyCode::ShiftRight
-                        | KeyCode::SuperLeft
-                        | KeyCode::SuperRight
+            if !key_ev.repeat
+                && matches!(
+                    key_ev.physical_key,
+                    PhysicalKey::Code(
+                        KeyCode::ControlLeft
+                            | KeyCode::ControlRight
+                            | KeyCode::ShiftLeft
+                            | KeyCode::ShiftRight
+                            | KeyCode::SuperLeft
+                            | KeyCode::SuperRight
+                    )
                 )
-            ) {
-                self.request_all_redraws();
+            {
+                if self.shared.input.mode == Mode::Annotating
+                    && self.shared.input.drag_action.is_none()
+                {
+                    let tb_idx = self.toolbar_pane_index();
+                    if let Some(p) = self.panes.get(tb_idx) {
+                        p.gl_win.window.request_redraw();
+                    }
+                } else {
+                    self.request_all_redraws();
+                }
             }
 
-            let editing_text = self.shared.input.pending_text.is_some();
+            let editing_text = self.shared.input.pending_text.is_some()
+                || self.shared.input.pending_ruler_cal.is_some();
             let primary_mod = primary_mod_held(self.shared.input.modifiers, None);
             let shift_held = shift_mod_held(self.shared.input.modifiers, None);
 
@@ -692,6 +793,7 @@ impl OverlayWindow {
                     PhysicalKey::Code(KeyCode::Digit9) => Some(Tool::Step),
                     PhysicalKey::Code(KeyCode::Digit0) => Some(Tool::Blur),
                     PhysicalKey::Code(KeyCode::Minus) => Some(Tool::Ocr),
+                    PhysicalKey::Code(KeyCode::Equal) => Some(Tool::Ruler),
                     _ => None,
                 };
                 if let Some(tool) = picked {
@@ -720,6 +822,7 @@ impl OverlayWindow {
             if self.shared.input.drag_action.is_some()
                 || self.shared.input.mode != Mode::Annotating
                 || self.shared.input.pending_text.is_some()
+                || self.shared.input.pending_ruler_cal.is_some()
             {
                 self.request_all_redraws();
             } else {
@@ -733,11 +836,14 @@ impl OverlayWindow {
             let toolbar_pane = self.toolbar_pane_index();
             let outcome =
                 self.panes[pane_idx].draw_frame(&mut self.shared, pane_idx == toolbar_pane, true);
-            if self.panes.len() > 1
-                && (self.shared.blur.revision != prev_rev
-                    || self.shared.annotations.len() != prev_len)
+            if self.shared.blur.revision != prev_rev
+                || self.shared.annotations.len() != prev_len
             {
-                self.request_all_redraws();
+                if self.panes.len() > 1 {
+                    self.request_all_redraws();
+                } else {
+                    self.panes[pane_idx].gl_win.window.request_redraw();
+                }
             }
             return outcome;
         }
@@ -792,6 +898,126 @@ impl OverlayShared {
 
     pub(super) fn blur_radius(&self) -> f32 {
         blur_radius_for_thickness(self.tools.thickness)
+    }
+
+    pub(super) fn ruler_font_size(&self) -> f32 {
+        ruler_font_size_for_thickness(self.tools.thickness)
+    }
+
+    pub(super) fn measure_segment_px(&self, start: Pos2, end: Pos2) -> f32 {
+        (end - start).length() * self.virtual_screen.scale_factor.max(1.0)
+    }
+
+    pub(super) fn measure_segment_cm(&self, start: Pos2, end: Pos2) -> f32 {
+        let mid = Pos2::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
+        let mon = self
+            .monitor_metrics
+            .iter()
+            .find(|m| m.bounds.contains(mid))
+            .or_else(|| self.monitor_metrics.first());
+        let dp = end - start;
+        if let Some(m) = mon {
+            let scale = if self.virtual_screen.physical_coords {
+                self.virtual_screen.scale_factor.max(1.0)
+            } else {
+                m.scale_factor.max(1.0)
+            };
+            let dx_cm = (dp.x * scale) / m.px_per_cm_x.max(1.0);
+            let dy_cm = (dp.y * scale) / m.px_per_cm_y.max(1.0);
+            dx_cm.hypot(dy_cm)
+        } else {
+            let (ppc_x, ppc_y) = self.virtual_screen.px_per_cm();
+            let scale = self.virtual_screen.scale_factor.max(1.0);
+            ((dp.x * scale) / ppc_x.max(1.0)).hypot((dp.y * scale) / ppc_y.max(1.0))
+        }
+    }
+
+    pub(super) fn format_ruler_for(&self, start: Pos2, end: Pos2, mode: &RulerMode) -> String {
+        let t = Strings::for_lang(self.lang);
+        let px_len = self.measure_segment_px(start, end);
+        let cm_len = if matches!(
+            mode,
+            RulerMode::Millimeters | RulerMode::Centimeters | RulerMode::Inches
+        ) {
+            self.measure_segment_cm(start, end)
+        } else {
+            0.0
+        };
+        format_ruler_label(
+            px_len,
+            cm_len,
+            mode,
+            self.ruler_decimals,
+            t.ruler_unit_mm,
+            t.ruler_unit_cm,
+            t.ruler_unit_in,
+        )
+    }
+
+    pub(super) fn refresh_ruler_label(&mut self, idx: usize) {
+        let updated = match self.annotations.get(idx) {
+            Some(Annotation::Ruler {
+                start, end, mode, ..
+            }) => Some(self.format_ruler_for(*start, *end, mode)),
+            _ => None,
+        };
+        if let (Some(new_label), Some(Annotation::Ruler { label, .. })) =
+            (updated, self.annotations.get_mut(idx))
+        {
+            *label = new_label;
+        }
+    }
+
+    pub(super) fn cancel_pending_ruler_cal(&mut self) {
+        self.input.pending_ruler_cal = None;
+    }
+
+    pub(super) fn commit_pending_ruler_cal(&mut self) -> bool {
+        let Some(cal) = self.input.pending_ruler_cal.as_mut() else {
+            return true;
+        };
+        match parse_calibration_input(&cal.buf) {
+            CalibrationParse::Reset => {
+                self.tools.ruler_calibration = None;
+                self.input.pending_ruler_cal = None;
+                true
+            }
+            CalibrationParse::Value { value, unit } => {
+                let cal = self.input.pending_ruler_cal.take().unwrap();
+                let units_per_px = value / cal.px_len.max(1.0);
+                let mode = RulerMode::Calibrated {
+                    units_per_px,
+                    unit: unit.clone(),
+                };
+                self.tools.ruler_calibration = Some(RulerCalibration { units_per_px, unit });
+                let label = self.format_ruler_for(cal.start, cal.end, &mode);
+                let ann = Annotation::Ruler {
+                    start: cal.start,
+                    end: cal.end,
+                    color: cal.color,
+                    font_size: cal.font_size,
+                    label,
+                    mode,
+                };
+                let step = self.tools.step_counter;
+                let new_idx = self.annotations.len();
+                self.annotations.push(ann);
+                self.push_undo_cmd(AnnotationCommand::Push {
+                    ann: None,
+                    prev_step: step,
+                    next_step: step,
+                });
+                self.input.last_edited_idx = Some(new_idx);
+                self.input.selected_annotation = None;
+                self.rebake_blurs_from(new_idx);
+                true
+            }
+            CalibrationParse::Invalid => {
+                cal.invalid_input = true;
+                cal.just_opened = true;
+                false
+            }
+        }
     }
 
     pub(super) fn has_live_background(&self) -> bool {
@@ -1024,10 +1250,74 @@ impl OverlayShared {
                         any_rebuilt = true;
                     }
                 }
+                Annotation::Ruler {
+                    start,
+                    end,
+                    font_size,
+                    label,
+                    ..
+                } if !self.live_draw && !label.is_empty() => {
+                    let bounds = self.input.selection.unwrap_or_else(|| {
+                        Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(
+                                self.virtual_screen.logical_width,
+                                self.virtual_screen.logical_height,
+                            ),
+                        )
+                    });
+                    let bg = compute_ruler_label_rect(*start, *end, label, *font_size, bounds);
+                    let radius = ruler_blur_radius(*font_size);
+                    if let Some(img) = self.bake_patch(bg, radius, false, &self.annotations[..idx])
+                    {
+                        self.blur.baked_blurs.insert(idx, (next_rev, img));
+                        any_rebuilt = true;
+                    }
+                }
                 _ => {}
             }
         }
         if any_rebuilt || from_idx <= self.annotations.len() {
+            self.blur.revision = next_rev;
+        }
+    }
+
+    pub(super) fn rebake_ruler_blurs(&mut self) {
+        if self.live_draw && !self.has_live_background() {
+            self.blur.revision = self.blur.revision.wrapping_add(1);
+            return;
+        }
+        let bounds = self.input.selection.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(
+                    self.virtual_screen.logical_width,
+                    self.virtual_screen.logical_height,
+                ),
+            )
+        });
+        let next_rev = self.blur.revision.wrapping_add(1);
+        let mut any_rebuilt = false;
+        for idx in 0..self.annotations.len() {
+            if let Annotation::Ruler {
+                start,
+                end,
+                font_size,
+                label,
+                ..
+            } = &self.annotations[idx]
+                && !self.live_draw
+                && !label.is_empty()
+            {
+                let bg = compute_ruler_label_rect(*start, *end, label, *font_size, bounds);
+                let radius = ruler_blur_radius(*font_size);
+                if let Some(img) = self.bake_patch(bg, radius, false, &self.annotations[..idx]) {
+                    self.blur.baked_blurs.insert(idx, (next_rev, img));
+                    any_rebuilt = true;
+                }
+            }
+        }
+        if any_rebuilt {
             self.blur.revision = next_rev;
         }
     }
@@ -1040,6 +1330,10 @@ impl OverlayShared {
     }
 
     pub(super) fn undo(&mut self) {
+        if self.input.pending_ruler_cal.is_some() {
+            self.cancel_pending_ruler_cal();
+            return;
+        }
         if self.input.pending_text.is_some() {
             self.cancel_pending_text();
             return;
@@ -1049,22 +1343,25 @@ impl OverlayShared {
         self.input.drag_orig_ann = None;
         self.input.drag_orig_sel = None;
         self.input.in_progress = None;
-        if !self
+        let Some(affected_idx) = self
             .history
             .undo(&mut self.annotations, &mut self.tools.step_counter)
-        {
+        else {
             return;
-        }
+        };
         self.input.selected_annotation = None;
         self.input.last_edited_idx = None;
         self.blur.clear_deferred();
-        self.rebake_blurs_from(0);
+        self.rebake_blurs_from(affected_idx);
     }
 
     pub(super) fn redo(&mut self) {
         if !self.history.can_redo() {
             return;
         }
+        if self.input.pending_ruler_cal.is_some() {
+            self.cancel_pending_ruler_cal();
+        }
         if self.input.pending_text.is_some() {
             self.cancel_pending_text();
         }
@@ -1073,16 +1370,16 @@ impl OverlayShared {
         self.input.drag_orig_ann = None;
         self.input.drag_orig_sel = None;
         self.input.in_progress = None;
-        if !self
+        let Some(affected_idx) = self
             .history
             .redo(&mut self.annotations, &mut self.tools.step_counter)
-        {
+        else {
             return;
-        }
+        };
         self.input.selected_annotation = None;
         self.input.last_edited_idx = None;
         self.blur.clear_deferred();
-        self.rebake_blurs_from(0);
+        self.rebake_blurs_from(affected_idx);
     }
 
     pub(super) fn commit_pending_text(&mut self) {
@@ -1110,18 +1407,18 @@ impl OverlayShared {
                         font,
                         box_size,
                         ..
-                    } = orig_ann.clone()
+                    } = &orig_ann
                     {
                         let new_ann = Annotation::Text {
                             pos: pending.pos,
                             text: trimmed,
-                            color,
-                            size,
+                            color: *color,
+                            size: *size,
                             arrow_to: pending.arrow_to,
-                            thickness,
+                            thickness: *thickness,
                             placement: pending.placement,
-                            font,
-                            box_size,
+                            font: *font,
+                            box_size: *box_size,
                         };
                         if changed {
                             self.push_undo_cmd(AnnotationCommand::Replace {
@@ -1210,6 +1507,7 @@ impl OverlayShared {
 
     pub(super) fn prepare_export_selection(&mut self) -> Option<Rect> {
         self.commit_pending_text();
+        self.cancel_pending_ruler_cal();
         self.input.selection
     }
 }
@@ -1415,6 +1713,12 @@ impl OverlayPane {
             _ => shared.tools.thickness,
         };
         let img = shared.bake_text_blur_for_rect(live_box, thick)?;
+        if let Some((ref mut cached_key, ref mut cached_rect, ref mut tex)) = *cache {
+            tex.set(egui::ImageData::Color(img), egui::TextureOptions::LINEAR);
+            *cached_key = key;
+            *cached_rect = live_box;
+            return Some((live_box, tex.id()));
+        }
         let tex = ctx.load_texture(
             "pending_text_blur",
             egui::ImageData::Color(img),
@@ -1435,13 +1739,20 @@ impl OverlayPane {
 
         for (&idx, &(rev, ref img)) in &shared.blur.baked_blurs {
             if self.uploaded_blur_revs.get(&idx) != Some(&rev) {
-                let tex = self.gl_win.egui_ctx.load_texture(
-                    format!("blur_patch_{idx}"),
-                    egui::ImageData::Color(Arc::clone(img)),
-                    egui::TextureOptions::LINEAR,
-                );
-                self.blur_tex_ids.insert(idx, tex.id());
-                self.blur_textures.insert(idx, tex);
+                if let Some(tex) = self.blur_textures.get_mut(&idx) {
+                    tex.set(
+                        egui::ImageData::Color(Arc::clone(img)),
+                        egui::TextureOptions::LINEAR,
+                    );
+                } else {
+                    let tex = self.gl_win.egui_ctx.load_texture(
+                        format!("blur_patch_{idx}"),
+                        egui::ImageData::Color(Arc::clone(img)),
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.blur_tex_ids.insert(idx, tex.id());
+                    self.blur_textures.insert(idx, tex);
+                }
                 self.uploaded_blur_revs.insert(idx, rev);
             }
         }
@@ -1503,10 +1814,10 @@ impl OverlayPane {
             Pos2::new(shifted.x * view_scale, shifted.y * view_scale)
         };
         let egui_ctx = self.gl_win.egui_ctx.clone();
-        let window_ref = &self.gl_win.window;
 
         let full_output = egui_ctx.run(raw_input, |ctx| {
-            let editing_text = shared.input.pending_text.is_some();
+            let editing_text = shared.input.pending_text.is_some()
+                || shared.input.pending_ruler_cal.is_some();
             let (esc, del, enter_commit, shift_held, cmd_held) = ctx.input(|i| {
                 let cmd = primary_mod_held(shared.input.modifiers, Some(i.modifiers));
                 let shift = shift_mod_held(shared.input.modifiers, Some(i.modifiers));
@@ -1520,7 +1831,9 @@ impl OverlayPane {
             });
 
             if esc {
-                if shared.input.pending_text.is_some() {
+                if shared.input.pending_ruler_cal.is_some() {
+                    shared.cancel_pending_ruler_cal();
+                } else if shared.input.pending_text.is_some() {
                     shared.cancel_pending_text();
                 } else {
                     outcome = OverlayOutcome::Close;
@@ -1528,7 +1841,9 @@ impl OverlayPane {
                 }
             }
             if enter_commit {
-                if shared.input.pending_text.is_some() {
+                if shared.input.pending_ruler_cal.is_some() {
+                    shared.commit_pending_ruler_cal();
+                } else if shared.input.pending_text.is_some() {
                     shared.commit_pending_text();
                 } else if !shared.live_draw
                     && shared.input.selection.is_some()
@@ -1729,6 +2044,14 @@ impl OverlayPane {
                         }
                     }
 
+                    let label_bounds = if shared.live_draw {
+                        Rect::from_min_size(
+                            mon_offset.to_pos2(),
+                            Vec2::new(local_size.x * mon_scale, local_size.y * mon_scale),
+                        )
+                    } else {
+                        shared.input.selection.unwrap_or(virtual_rect)
+                    };
                     let selected_for_paint = shared.input.selected_annotation.filter(|&idx| {
                         shared.tools.active_tool == Tool::Move
                             || (shared.tools.active_tool == Tool::Blur
@@ -1744,6 +2067,7 @@ impl OverlayPane {
                         blur_patch_ids,
                         shared.theme.accent,
                         Some(&self.gl_win.marker_gl),
+                        label_bounds,
                     );
                     if let Some(ann) = &shared.input.in_progress {
                         let empty_blurs = HashMap::new();
@@ -1757,6 +2081,30 @@ impl OverlayPane {
                             &empty_blurs,
                             shared.theme.accent,
                             Some(&self.gl_win.marker_gl),
+                            label_bounds,
+                        );
+                    }
+                    if let Some(cal) = &shared.input.pending_ruler_cal {
+                        let preview = Annotation::Ruler {
+                            start: cal.start,
+                            end: cal.end,
+                            color: cal.color,
+                            font_size: cal.font_size,
+                            label: String::new(),
+                            mode: RulerMode::Pixels,
+                        };
+                        let empty_blurs = HashMap::new();
+                        paint_annotations(
+                            painter,
+                            std::slice::from_ref(&preview),
+                            None,
+                            None,
+                            offset,
+                            view_scale,
+                            &empty_blurs,
+                            shared.theme.accent,
+                            Some(&self.gl_win.marker_gl),
+                            label_bounds,
                         );
                     }
 
@@ -1788,7 +2136,6 @@ impl OverlayPane {
                     input::handle_canvas_pointer(
                         ctx,
                         ui,
-                        window_ref,
                         shared,
                         local_rect,
                         virtual_rect,
@@ -1827,7 +2174,17 @@ impl OverlayPane {
                 }
             }
 
-            // 4. Visible Error Banner & OCR Floating Pill / Toast
+            // 3b. Ruler Calibration Popup (drawn after toolbar so toolbar clicks cancel rather than commit)
+            toolbar::draw_ruler_calibration_popup(
+                ctx,
+                shared,
+                local_rect,
+                toolbar_rect,
+                offset,
+                view_scale,
+            );
+
+            // 4. Visible Error Banner & OCR / Ruler Floating Pill / Toast
             if draw_toolbar_here {
                 toolbar::draw_error_banner(ctx, shared, local_rect);
                 toolbar::draw_ocr_floating_ui(
@@ -1837,6 +2194,7 @@ impl OverlayPane {
                     toolbar_rect,
                     &global_to_local,
                 );
+                toolbar::draw_ruler_cal_status_pill(ctx, shared, local_rect, toolbar_rect);
             }
         });
 
@@ -1955,6 +2313,7 @@ mod tests {
                 physical_width: 200,
                 physical_height: 200,
                 physical_coords: false,
+                physical_size_mm: None,
             },
             live_draw: false,
             export_screens: Vec::new(),
@@ -1963,6 +2322,9 @@ mod tests {
             lang: Language::En,
             theme: ThemeColors::from_positions(0.28, 0.56),
             snap_angle_deg: 90,
+            ruler_unit: RulerUnit::Px,
+            ruler_decimals: 1,
+            monitor_metrics: Vec::new(),
             text_font: TextFont::Roboto,
             toolbar_layout: ToolbarLayout::Horizontal,
             annotations: Vec::new(),
@@ -1974,6 +2336,7 @@ mod tests {
                 thickness: 5.0,
                 step_counter: 1,
                 slider_orig: None,
+                ruler_calibration: None,
             },
             history: UndoHistory::new(),
             blur: BlurCache::new(),
@@ -1995,6 +2358,7 @@ mod tests {
                 selected_annotation: None,
                 last_edited_idx: None,
                 pending_text: None,
+                pending_ruler_cal: None,
             },
         }
     }

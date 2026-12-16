@@ -159,7 +159,7 @@ define_hotkey_codes!(
 );
 
 impl HotkeySpec {
-    pub fn opt_shift(key: HotkeyCode) -> Self {
+    pub const fn opt_shift(key: HotkeyCode) -> Self {
         Self {
             ctrl: false,
             alt: true,

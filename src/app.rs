@@ -429,6 +429,8 @@ impl ShotCraftApp {
             initial_color_pos: self.settings.draw_color_pos,
             initial_thickness: self.settings.draw_thickness,
             snap_angle_deg: self.settings.snap_angle_deg,
+            ruler_unit: self.settings.ruler_unit,
+            ruler_decimals: self.settings.ruler_decimals,
             text_font: self.settings.text_font,
             toolbar_layout: self.settings.toolbar_layout,
             initial_tool: self.settings.last_tool,
@@ -947,22 +949,26 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
         {
             let next_tick = if now >= warn_expiry {
                 settings_win.on_wakeup_tick();
-                now + Duration::from_millis(16)
+                settings_win.next_wakeup_at()
             } else {
-                warn_expiry
+                Some(warn_expiry)
             };
-            wake_until = Some(wake_until.map_or(next_tick, |w| w.min(next_tick)));
+            if let Some(t) = next_tick {
+                wake_until = Some(wake_until.map_or(t, |w| w.min(t)));
+            }
         }
         if let Some(tray_menu) = &mut self.tray_menu
             && let Some(menu_wake) = tray_menu.next_wakeup_at()
         {
             let next_tick = if now >= menu_wake {
                 tray_menu.on_wakeup_tick();
-                now + Duration::from_millis(16)
+                tray_menu.next_wakeup_at()
             } else {
-                menu_wake
+                Some(menu_wake)
             };
-            wake_until = Some(wake_until.map_or(next_tick, |w| w.min(next_tick)));
+            if let Some(t) = next_tick {
+                wake_until = Some(wake_until.map_or(t, |w| w.min(t)));
+            }
         }
         if let Some(deadline) = wake_until {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
@@ -1123,6 +1129,7 @@ mod tests {
             physical_width: 5760,
             physical_height: 2160,
             physical_coords: true,
+            physical_size_mm: None,
         };
         let screen = CapturedScreen {
             image: RgbaImage::new(1, 1),
@@ -1134,6 +1141,7 @@ mod tests {
             physical_width: 1920,
             physical_height: 1080,
             physical_coords: true,
+            physical_size_mm: None,
         };
         let mut anns = vec![Annotation::Line {
             start: egui::Pos2::new(2000.0, 100.0),

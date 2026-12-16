@@ -22,6 +22,36 @@ pub enum ToolbarLayout {
     Vertical,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulerUnit {
+    Px,
+    Mm,
+    Cm,
+    Inch,
+}
+
+impl RulerUnit {
+    #[cfg(test)]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Px => "px",
+            Self::Mm => "mm",
+            Self::Cm => "cm",
+            Self::Inch => "inch",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Self {
+        match s.trim() {
+            "mm" => Self::Mm,
+            "cm" => Self::Cm,
+            "inch" | "in" => Self::Inch,
+            _ => Self::Px,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -42,6 +72,9 @@ pub struct AppSettings {
     pub draw_color_pos: f32,
     pub draw_thickness: f32,
     pub snap_angle_deg: u16,
+    #[serde(deserialize_with = "de_ruler_unit")]
+    pub ruler_unit: RulerUnit,
+    pub ruler_decimals: u8,
     #[serde(deserialize_with = "de_text_font")]
     pub text_font: TextFont,
     #[serde(deserialize_with = "de_toolbar_layout")]
@@ -55,8 +88,16 @@ fn de_or_fallback<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
     d: D,
     fallback: T,
 ) -> Result<T, D::Error> {
-    let v = serde_json::Value::deserialize(d)?;
-    Ok(T::deserialize(v).unwrap_or(fallback))
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OrFallback<T> {
+        Ok(T),
+        Ignored(serde::de::IgnoredAny),
+    }
+    Ok(match OrFallback::<T>::deserialize(d) {
+        Ok(OrFallback::Ok(v)) => v,
+        Ok(OrFallback::Ignored(_)) | Err(_) => fallback,
+    })
 }
 fn de_language<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Language, D::Error> {
     de_or_fallback(d, Language::En)
@@ -70,9 +111,21 @@ fn de_text_font<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TextFont, D::E
 fn de_toolbar_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ToolbarLayout, D::Error> {
     de_or_fallback(d, ToolbarLayout::Horizontal)
 }
+fn de_ruler_unit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RulerUnit, D::Error> {
+    de_or_fallback(d, RulerUnit::Px)
+}
 fn de_tool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Tool, D::Error> {
     de_or_fallback(d, Tool::Arrow)
 }
+
+const DEF_BG_COLOR_POS: f32 = 0.28;
+const DEF_ACCENT_COLOR_POS: f32 = 0.56;
+const DEF_DRAW_COLOR_POS: f32 = 0.56;
+const DEF_DRAW_THICKNESS: f32 = 5.0;
+const DEF_HK_FULLSCREEN: HotkeySpec = HotkeySpec::opt_shift(HotkeyCode::Digit1);
+const DEF_HK_AREA: HotkeySpec = HotkeySpec::opt_shift(HotkeyCode::Digit2);
+const DEF_HK_WINDOW: HotkeySpec = HotkeySpec::opt_shift(HotkeyCode::Digit3);
+const DEF_HK_LIVE_DRAW: HotkeySpec = HotkeySpec::opt_shift(HotkeyCode::Digit4);
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -83,15 +136,17 @@ impl Default for AppSettings {
             export_format: ExportFormat::Png,
             jpeg_quality: 90,
             filename_template: "ShotCraft_{timestamp}".to_string(),
-            hk_fullscreen: HotkeySpec::opt_shift(HotkeyCode::Digit1),
-            hk_area: HotkeySpec::opt_shift(HotkeyCode::Digit2),
-            hk_window: HotkeySpec::opt_shift(HotkeyCode::Digit3),
-            hk_live_draw: HotkeySpec::opt_shift(HotkeyCode::Digit4),
-            bg_color_pos: 0.28,
-            accent_color_pos: 0.56,
-            draw_color_pos: 0.56,
-            draw_thickness: 5.0,
+            hk_fullscreen: DEF_HK_FULLSCREEN,
+            hk_area: DEF_HK_AREA,
+            hk_window: DEF_HK_WINDOW,
+            hk_live_draw: DEF_HK_LIVE_DRAW,
+            bg_color_pos: DEF_BG_COLOR_POS,
+            accent_color_pos: DEF_ACCENT_COLOR_POS,
+            draw_color_pos: DEF_DRAW_COLOR_POS,
+            draw_thickness: DEF_DRAW_THICKNESS,
             snap_angle_deg: 90,
+            ruler_unit: RulerUnit::Px,
+            ruler_decimals: 1,
             text_font: TextFont::Roboto,
             toolbar_layout: ToolbarLayout::Horizontal,
             last_tool: Tool::Arrow,
@@ -171,27 +226,27 @@ impl AppSettings {
         let clamp_unit = |v: f32, fallback: f32| {
             if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback }
         };
-        let def = Self::default();
-        self.bg_color_pos = clamp_unit(self.bg_color_pos, def.bg_color_pos);
-        self.accent_color_pos = clamp_unit(self.accent_color_pos, def.accent_color_pos);
-        self.draw_color_pos = clamp_unit(self.draw_color_pos, def.draw_color_pos);
+        self.bg_color_pos = clamp_unit(self.bg_color_pos, DEF_BG_COLOR_POS);
+        self.accent_color_pos = clamp_unit(self.accent_color_pos, DEF_ACCENT_COLOR_POS);
+        self.draw_color_pos = clamp_unit(self.draw_color_pos, DEF_DRAW_COLOR_POS);
         self.draw_thickness = if self.draw_thickness.is_finite() {
             self.draw_thickness.clamp(1.5, 20.0)
         } else {
-            def.draw_thickness
+            DEF_DRAW_THICKNESS
         };
         self.snap_angle_deg = self.snap_angle_deg.clamp(1, 90);
+        self.ruler_decimals = self.ruler_decimals.min(4);
         if !self.hk_fullscreen.is_valid_hotkey() {
-            self.hk_fullscreen = def.hk_fullscreen;
+            self.hk_fullscreen = DEF_HK_FULLSCREEN;
         }
         if !self.hk_area.is_valid_hotkey() {
-            self.hk_area = def.hk_area;
+            self.hk_area = DEF_HK_AREA;
         }
         if !self.hk_window.is_valid_hotkey() {
-            self.hk_window = def.hk_window;
+            self.hk_window = DEF_HK_WINDOW;
         }
         if !self.hk_live_draw.is_valid_hotkey() {
-            self.hk_live_draw = def.hk_live_draw;
+            self.hk_live_draw = DEF_HK_LIVE_DRAW;
         }
         self.deduplicate_hotkeys();
     }
@@ -280,6 +335,14 @@ impl AppSettings {
                         s.snap_angle_deg = deg.clamp(1, 90);
                     }
                 }
+                "ruler_unit" => {
+                    s.ruler_unit = RulerUnit::from_code(v);
+                }
+                "ruler_decimals" => {
+                    if let Ok(dec) = v.trim().parse::<u8>() {
+                        s.ruler_decimals = dec.min(4);
+                    }
+                }
                 "text_font" => {
                     s.text_font = TextFont::from_code(v);
                 }
@@ -301,12 +364,11 @@ impl AppSettings {
     }
 
     fn deduplicate_hotkeys(&mut self) {
-        let def = Self::default();
         let fallback_pool = [
-            def.hk_fullscreen,
-            def.hk_area,
-            def.hk_window,
-            def.hk_live_draw,
+            DEF_HK_FULLSCREEN,
+            DEF_HK_AREA,
+            DEF_HK_WINDOW,
+            DEF_HK_LIVE_DRAW,
             HotkeySpec::opt_shift(HotkeyCode::Digit5),
             HotkeySpec::opt_shift(HotkeyCode::Digit6),
             HotkeySpec::opt_shift(HotkeyCode::Digit7),
@@ -344,7 +406,7 @@ impl AppSettings {
             ToolbarLayout::Vertical => "vertical",
         };
         format!(
-            "language={}\nsave_dir={}\nhk_fullscreen={}\nhk_area={}\nhk_window={}\nhk_live_draw={}\nbg_color_pos={:.3}\naccent_color_pos={:.3}\ndraw_color_pos={:.3}\ndraw_thickness={:.2}\nsnap_angle_deg={}\ntext_font={}\ntoolbar_layout={}\nlast_tool={}\n",
+            "language={}\nsave_dir={}\nhk_fullscreen={}\nhk_area={}\nhk_window={}\nhk_live_draw={}\nbg_color_pos={:.3}\naccent_color_pos={:.3}\ndraw_color_pos={:.3}\ndraw_thickness={:.2}\nsnap_angle_deg={}\nruler_unit={}\nruler_decimals={}\ntext_font={}\ntoolbar_layout={}\nlast_tool={}\n",
             self.language.code(),
             sanitize_path_for_line(&self.save_dir),
             self.hk_fullscreen.serialize(),
@@ -356,6 +418,8 @@ impl AppSettings {
             self.draw_color_pos,
             self.draw_thickness,
             self.snap_angle_deg,
+            self.ruler_unit.code(),
+            self.ruler_decimals,
             self.text_font.code(),
             layout_str,
             self.last_tool.code(),
@@ -416,6 +480,7 @@ mod tests {
                 s.tool_ellipse,
                 s.tool_rect,
                 s.tool_blur,
+                s.tool_ruler,
                 s.act_undo,
                 s.act_redo,
                 s.act_copy,
@@ -580,10 +645,16 @@ mod tests {
         assert_eq!(parsed.language, Language::Uk);
         assert_eq!(parsed.export_format, ExportFormat::Webp);
         assert_eq!(parsed.jpeg_quality, 90);
+        assert_eq!(parsed.ruler_unit, RulerUnit::Px);
+        assert_eq!(parsed.ruler_decimals, 1);
         assert_eq!(parsed.schema_version, 1);
 
         let full_json = serde_json::to_string_pretty(&parsed).unwrap();
         let roundtrip: AppSettings = serde_json::from_str(&full_json).unwrap();
         assert_eq!(roundtrip, parsed);
+
+        let mut clamped: AppSettings = serde_json::from_str(r#"{"ruler_decimals":99}"#).unwrap();
+        clamped.sanitize();
+        assert_eq!(clamped.ruler_decimals, 4);
     }
 }

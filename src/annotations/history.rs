@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use egui::Vec2;
 
 use super::Annotation;
@@ -25,6 +27,14 @@ pub enum AnnotationCommand {
 }
 
 impl AnnotationCommand {
+    fn earliest_affected_idx(&self, annotations_len: usize) -> usize {
+        match self {
+            Self::Push { .. } => annotations_len,
+            Self::Remove { idx, .. } | Self::Replace { idx, .. } => *idx,
+            Self::TranslateAll { .. } => 0,
+        }
+    }
+
     fn apply(&mut self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) {
         match self {
             Self::Push { ann, next_step, .. } => {
@@ -78,43 +88,40 @@ impl AnnotationCommand {
 }
 
 pub struct UndoHistory {
-    undo_stack: Vec<AnnotationCommand>,
+    undo_stack: VecDeque<AnnotationCommand>,
     redo_stack: Vec<AnnotationCommand>,
 }
 
 impl UndoHistory {
     pub fn new() -> Self {
         Self {
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
         }
     }
 
     pub fn push_cmd(&mut self, cmd: AnnotationCommand) {
-        self.undo_stack.push(cmd);
-        if self.undo_stack.len() > MAX_UNDO_STEPS {
-            let overflow = self.undo_stack.len() - MAX_UNDO_STEPS;
-            self.undo_stack.drain(0..overflow);
+        self.undo_stack.push_back(cmd);
+        while self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.pop_front();
         }
         self.redo_stack.clear();
     }
 
-    pub fn undo(&mut self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) -> bool {
-        let Some(mut cmd) = self.undo_stack.pop() else {
-            return false;
-        };
+    pub fn undo(&mut self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) -> Option<usize> {
+        let mut cmd = self.undo_stack.pop_back()?;
         cmd.revert(annotations, step_counter);
+        let affected = cmd.earliest_affected_idx(annotations.len());
         self.redo_stack.push(cmd);
-        true
+        Some(affected)
     }
 
-    pub fn redo(&mut self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) -> bool {
-        let Some(mut cmd) = self.redo_stack.pop() else {
-            return false;
-        };
+    pub fn redo(&mut self, annotations: &mut Vec<Annotation>, step_counter: &mut u32) -> Option<usize> {
+        let mut cmd = self.redo_stack.pop()?;
+        let affected = cmd.earliest_affected_idx(annotations.len());
         cmd.apply(annotations, step_counter);
-        self.undo_stack.push(cmd);
-        true
+        self.undo_stack.push_back(cmd);
+        Some(affected)
     }
 
     pub fn can_redo(&self) -> bool {
@@ -198,24 +205,24 @@ mod tests {
         assert_eq!(anns.len(), 1);
 
         // Undo remove -> 2 items
-        assert!(h.undo(&mut anns, &mut step));
+        assert_eq!(h.undo(&mut anns, &mut step), Some(0));
         assert_eq!(anns.len(), 2);
         // Undo translate -> back to line2 at x=40
-        assert!(h.undo(&mut anns, &mut step));
+        assert_eq!(h.undo(&mut anns, &mut step), Some(0));
         match &anns[1] {
             Annotation::Line { start, .. } => assert!((start.x - 40.0).abs() < 1e-4),
             _ => unreachable!(),
         }
         // Undo replace -> back to line1 at x=10
-        assert!(h.undo(&mut anns, &mut step));
+        assert_eq!(h.undo(&mut anns, &mut step), Some(1));
         match &anns[1] {
             Annotation::Line { start, .. } => assert!((start.x - 10.0).abs() < 1e-4),
             _ => unreachable!(),
         }
         // Redo replace + translate + remove
-        assert!(h.redo(&mut anns, &mut step));
-        assert!(h.redo(&mut anns, &mut step));
-        assert!(h.redo(&mut anns, &mut step));
+        assert_eq!(h.redo(&mut anns, &mut step), Some(1));
+        assert_eq!(h.redo(&mut anns, &mut step), Some(0));
+        assert_eq!(h.redo(&mut anns, &mut step), Some(0));
         assert_eq!(anns.len(), 1);
     }
 
@@ -234,7 +241,7 @@ mod tests {
             });
         }
         assert_eq!(h.len(), MAX_UNDO_STEPS);
-        assert!(h.undo(&mut anns, &mut step));
+        assert!(h.undo(&mut anns, &mut step).is_some());
         assert!(!h.is_redo_empty());
         let a = sample_line(999.0);
         anns.push(a);

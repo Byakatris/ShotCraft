@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Cursor;
 use std::mem::{size_of, zeroed};
 use std::ptr::copy_nonoverlapping;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use egui::{Pos2, Rect, Vec2};
@@ -10,13 +12,15 @@ use image::{ImageEncoder, RgbaImage};
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
+    ERROR_MORE_DATA, ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT,
+    RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -28,7 +32,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
@@ -36,18 +40,19 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFOHEADER, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint,
+    MONITORINFOEXW, MonitorFromPoint,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, MDT_RAW_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
@@ -356,23 +361,35 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     // SAFETY: `lparam` points to stack-pinned `WindowEnumCtx` living for the entire synchronous `EnumWindows` call.
     let ctx = unsafe { &mut *(lparam.0 as *mut WindowEnumCtx) };
 
-    // SAFETY: Querying visibility and minimized state of enumerated `hwnd`.
+    // SAFETY: Querying visibility of enumerated `hwnd`.
     let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-    // SAFETY: Querying iconic state of enumerated `hwnd`.
-    let iconic = unsafe { IsIconic(hwnd) }.as_bool();
-    if !visible || iconic {
+    if !visible {
         return BOOL(1);
     }
-
-    let mut pid = 0u32;
-    // SAFETY: Reading owning process ID of `hwnd`.
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    // SAFETY: Querying iconic state of visible `hwnd`.
+    let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+    if iconic {
+        return BOOL(1);
     }
 
     // SAFETY: Reading extended window style integer flags.
     let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
     if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
+        return BOOL(1);
+    }
+
+    let mut class_buf = [0u16; 128];
+    // SAFETY: `class_buf` is valid writable UTF-16 buffer for `GetClassNameW`.
+    let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    let class_name = utf16_slice_to_string(&class_buf, class_len);
+    if matches!(
+        class_name.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+    ) {
         return BOOL(1);
     }
 
@@ -389,21 +406,6 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     .is_ok()
         && cloaked != 0
     {
-        return BOOL(1);
-    }
-
-    let mut class_buf = [0u16; 128];
-    // SAFETY: `class_buf` is valid writable UTF-16 buffer for `GetClassNameW`.
-    let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
-    let class_name = utf16_slice_to_string(&class_buf, class_len);
-    if matches!(
-        class_name.as_str(),
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "Windows.UI.Core.CoreWindow"
-    ) {
         return BOOL(1);
     }
 
@@ -447,17 +449,25 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
     let title = utf16_slice_to_string(&title_buf, title_len);
     if title.is_empty()
-        || (pid == ctx.my_pid
-            && matches!(
-                title.as_str(),
-                "ShotCraft Capture" | "ShotCraft Flash" | "ShotCraft Menu"
-            ))
         || matches!(
             title.as_str(),
             "Program Manager" | "Windows Input Experience" | "Microsoft Text Input Application"
         )
     {
         return BOOL(1);
+    }
+    if matches!(
+        title.as_str(),
+        "ShotCraft Capture" | "ShotCraft Flash" | "ShotCraft Menu"
+    ) {
+        let mut pid = 0u32;
+        // SAFETY: Reading owning process ID of `hwnd` only when title matches our own windows.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == ctx.my_pid {
+            return BOOL(1);
+        }
     }
 
     ctx.results.push(WindowCandidate { rect, label: title });
@@ -491,11 +501,7 @@ pub(super) fn list_platform_windows(screen: &CapturedScreen) -> Option<Vec<Windo
             LPARAM((&mut ctx as *mut WindowEnumCtx) as isize),
         );
     }
-    if ctx.results.is_empty() {
-        None
-    } else {
-        Some(ctx.results)
-    }
+    Some(ctx.results)
 }
 
 fn wide_cstr_slice(buf: &[u16]) -> &[u16] {
@@ -503,11 +509,9 @@ fn wide_cstr_slice(buf: &[u16]) -> &[u16] {
     &buf[..end]
 }
 
-unsafe fn query_monitor_sdr_white_scale(device_name: &[u16; 32]) -> f32 {
+unsafe fn query_active_display_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
     let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
     let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
-    let mut ok = false;
-
     for _ in 0..3 {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
@@ -516,7 +520,7 @@ unsafe fn query_monitor_sdr_white_scale(device_name: &[u16; 32]) -> f32 {
             GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
         };
         if rc != ERROR_SUCCESS {
-            return 1.0;
+            return None;
         }
         paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
         modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
@@ -533,17 +537,19 @@ unsafe fn query_monitor_sdr_white_scale(device_name: &[u16; 32]) -> f32 {
         };
         if qrc == ERROR_SUCCESS {
             paths.truncate(path_count as usize);
-            ok = true;
-            break;
+            return Some(paths);
         }
         if qrc != ERROR_INSUFFICIENT_BUFFER {
-            return 1.0;
+            return None;
         }
     }
+    None
+}
 
-    if !ok {
+unsafe fn query_monitor_sdr_white_scale(device_name: &[u16; 32]) -> f32 {
+    let Some(paths) = (unsafe { query_active_display_paths() }) else {
         return 1.0;
-    }
+    };
 
     let target_name = wide_cstr_slice(device_name);
     for path in &paths {
@@ -584,6 +590,170 @@ unsafe fn query_monitor_sdr_white_scale(device_name: &[u16; 32]) -> f32 {
     1.0
 }
 
+type EdidCache = Mutex<HashMap<String, Option<(f32, f32)>>>;
+static EDID_CACHE: OnceLock<EdidCache> = OnceLock::new();
+
+unsafe fn read_edid_physical_mm_for_device_path(dev_path: &str) -> Option<(f32, f32)> {
+    let cache = EDID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(dev_path)
+    {
+        return cached;
+    }
+
+    let parsed = (|| {
+        let subkey = super::edid_registry_subkey_from_device_path(dev_path)?;
+        let wide_subkey = HSTRING::from(subkey);
+        let mut hkey = HKEY::default();
+        // SAFETY: Valid predefined root `HKEY_LOCAL_MACHINE`, NUL-terminated `wide_subkey`, read-only access.
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                &wide_subkey,
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        } != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let mut stack_buf = [0u8; 512];
+        let mut out_len = stack_buf.len() as u32;
+        // SAFETY: Single-call EDID read into stack buffer; falls back to heap `Vec` on `ERROR_MORE_DATA`.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                w!("EDID"),
+                None,
+                None,
+                Some(stack_buf.as_mut_ptr()),
+                Some(&mut out_len),
+            )
+        };
+        let result = if rc == ERROR_SUCCESS && out_len >= 128 {
+            super::parse_edid_physical_mm(&stack_buf[..out_len as usize])
+        } else if rc == ERROR_MORE_DATA && (128..=4096).contains(&out_len) {
+            let mut heap_buf = vec![0u8; out_len as usize];
+            let mut len2 = out_len;
+            if unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    w!("EDID"),
+                    None,
+                    None,
+                    Some(heap_buf.as_mut_ptr()),
+                    Some(&mut len2),
+                )
+            } == ERROR_SUCCESS
+            {
+                heap_buf.truncate(len2 as usize);
+                super::parse_edid_physical_mm(&heap_buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // SAFETY: Closing valid opened registry handle.
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        result
+    })();
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(dev_path.to_owned(), parsed);
+    }
+    parsed
+}
+
+unsafe fn query_monitor_edid_physical_mm(device_name: &[u16; 32]) -> Option<(f32, f32)> {
+    let paths = unsafe { query_active_display_paths() }?;
+
+    let target_gdi = wide_cstr_slice(device_name);
+    for path in &paths {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: `src_name` has properly initialized header size/type/ids.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != ERROR_SUCCESS.0 as i32 {
+            continue;
+        }
+        if wide_cstr_slice(&src_name.viewGdiDeviceName) != target_gdi {
+            continue;
+        }
+
+        let mut tgt_name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: `tgt_name` has properly initialized header size/type/target ids.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut tgt_name.header) } != ERROR_SUCCESS.0 as i32 {
+            continue;
+        }
+        let dev_path = String::from_utf16_lossy(wide_cstr_slice(&tgt_name.monitorDevicePath));
+        if let Some(mm) = unsafe { read_edid_physical_mm_for_device_path(&dev_path) } {
+            return Some(mm);
+        }
+    }
+
+    None
+}
+
+pub(super) fn monitor_physical_size_mm(x: i32, y: i32, w: u32, h: u32) -> Option<(f32, f32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let pt = POINT {
+        x: x.saturating_add((w / 2) as i32),
+        y: y.saturating_add((h / 2) as i32),
+    };
+    // SAFETY: `MonitorFromPoint` returns a valid `HMONITOR` or invalid handle checked before use.
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut mi = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: size_of::<MONITORINFOEXW>() as u32,
+                ..zeroed()
+            },
+            ..zeroed()
+        };
+        if GetMonitorInfoW(hmon, (&mut mi as *mut MONITORINFOEXW).cast()).as_bool()
+            && let Some((w_mm, h_mm)) = query_monitor_edid_physical_mm(&mi.szDevice)
+            && let Some(oriented) = super::orient_physical_mm(w_mm, h_mm, w, h)
+        {
+            return Some(oriented);
+        }
+
+        let mut raw_x = 0u32;
+        let mut raw_y = 0u32;
+        if GetDpiForMonitor(hmon, MDT_RAW_DPI, &mut raw_x, &mut raw_y).is_ok()
+            && raw_x > 0
+            && raw_y > 0
+        {
+            let w_mm = (w as f32 / raw_x as f32) * 25.4;
+            let h_mm = (h as f32 / raw_y as f32) * 25.4;
+            return super::orient_physical_mm(w_mm, h_mm, w, h);
+        }
+    }
+    None
+}
+
 pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<RgbaImage> {
     if w == 0 || h == 0 {
         return None;
@@ -607,6 +777,10 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                     || (coords.bottom - coords.top) != h as i32
                 {
                     continue;
+                }
+                // Reject rotated/portrait monitors before creating D3D11 device/duplication (avoids 50-250ms stall)
+                if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
+                    return None;
                 }
 
                 let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
@@ -644,21 +818,17 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                 };
 
                 let mut captured: Option<RgbaImage> = None;
-                for _attempt in 0..4 {
+                for timeout_ms in [20u32, 25, 25] {
                     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut res = None;
-                    if let Err(err) = dupl.AcquireNextFrame(50, &mut frame_info, &mut res) {
+                    if let Err(err) = dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut res) {
                         if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
                             continue;
                         }
                         break;
                     }
                     let ready = frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
-                    let identity_rotation = output.GetDesc().is_ok_and(|d| {
-                        d.Rotation == windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY
-                    });
-                    if identity_rotation
-                        && ready
+                    if ready
                         && let Some(res) = res
                         && let Ok(tex) = res.cast::<ID3D11Texture2D>()
                     {
@@ -796,14 +966,23 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), Str
         )
         .ok_or_else(|| "Clipboard DIB size overflow".to_string())?;
 
-    // Encode RGB8 PNG in parallel with zero-copy GlobalAlloc DIB construction.
-    let mut png_res: Result<Vec<u8>, String> = Err("PNG worker panicked".to_string());
+    static PNG_CLIPBOARD_FMT: OnceLock<u32> = OnceLock::new();
+    let png_fmt = *PNG_CLIPBOARD_FMT.get_or_init(|| {
+        // SAFETY: `RegisterClipboardFormatW` accepts a static NUL-terminated UTF-16 string.
+        unsafe { RegisterClipboardFormatW(w!("PNG")) }
+    });
+
+    // Encode RGB8 PNG + allocate its HGLOBAL off-lock in parallel with zero-copy GlobalAlloc DIB construction.
+    let mut png_res: Result<Option<usize>, String> = Err("PNG worker panicked".to_string());
     let mut dib_res: Result<HGLOBAL, String> = Err("DIB not built".to_string());
 
     std::thread::scope(|scope| {
         let png_handle = scope.spawn(|| {
+            if png_fmt == 0 {
+                return Ok(None);
+            }
             let rgb = crate::export::rgba_to_rgb(img.as_raw());
-            let mut png_bytes = Vec::new();
+            let mut png_bytes = Vec::with_capacity((w as usize * h as usize).min(4 * 1024 * 1024));
             let encoder = PngEncoder::new_with_quality(
                 Cursor::new(&mut png_bytes),
                 CompressionType::Fast,
@@ -812,7 +991,10 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), Str
             encoder
                 .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
                 .map_err(|e| format!("PNG clipboard encode failed: {e}"))?;
-            Ok(png_bytes)
+            drop(rgb);
+            // SAFETY: Allocates HGLOBAL off the clipboard lock; transferred by address and freed cleanly on any downstream failure.
+            let h_png = unsafe { alloc_global_bytes(&png_bytes) }?;
+            Ok(Some(h_png.0 as usize))
         });
 
         dib_res = (|| unsafe {
@@ -869,14 +1051,21 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), Str
     });
 
     let h_dib = dib_res?;
-    let png_bytes = match png_res {
-        Ok(b) => b,
+    let h_png_opt = match png_res {
+        Ok(addr) => addr.map(|a| HGLOBAL(a as *mut c_void)),
         Err(e) => {
             // SAFETY: `h_dib` was allocated above and not yet handed to `SetClipboardData`.
             unsafe {
                 let _ = GlobalFree(Some(h_dib));
             }
             return Err(e);
+        }
+    };
+
+    let free_unowned = |dib: HGLOBAL, png: Option<HGLOBAL>| unsafe {
+        let _ = GlobalFree(Some(dib));
+        if let Some(hp) = png {
+            let _ = GlobalFree(Some(hp));
         }
     };
 
@@ -893,30 +1082,25 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), Str
         }
     }
     if !opened {
-        // SAFETY: `h_dib` was not handed to `SetClipboardData`.
-        unsafe {
-            let _ = GlobalFree(Some(h_dib));
-        }
+        free_unowned(h_dib, h_png_opt);
         return Err("Clipboard is busy (OpenClipboard failed after retries)".to_string());
     }
 
     // SAFETY: Clipboard is exclusively open on this thread and closed in all paths below.
     unsafe {
         if let Err(e) = EmptyClipboard() {
-            let _ = GlobalFree(Some(h_dib));
+            free_unowned(h_dib, h_png_opt);
             let _ = CloseClipboard();
             return Err(format!("EmptyClipboard failed: {e}"));
         }
 
         if let Err(e) = SetClipboardData(CF_DIB_FORMAT, Some(HANDLE(h_dib.0))) {
-            let _ = GlobalFree(Some(h_dib));
+            free_unowned(h_dib, h_png_opt);
             let _ = CloseClipboard();
             return Err(format!("SetClipboardData(CF_DIB) failed: {e}"));
         }
 
-        let png_fmt = RegisterClipboardFormatW(w!("PNG"));
-        if png_fmt != 0
-            && let Ok(h_png) = alloc_global_bytes(&png_bytes)
+        if let Some(h_png) = h_png_opt
             && SetClipboardData(png_fmt, Some(HANDLE(h_png.0))).is_err()
         {
             let _ = GlobalFree(Some(h_png));

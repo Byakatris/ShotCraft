@@ -233,6 +233,78 @@ pub fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<RgbaImage>
     imp::capture_monitor_fast(x, y, w, h)
 }
 
+pub fn monitor_physical_size_mm(x: i32, y: i32, w: u32, h: u32) -> Option<(f32, f32)> {
+    imp::monitor_physical_size_mm(x, y, w, h)
+}
+
+/// Validate physical monitor dimensions (mm) and orient them to match portrait/landscape pixel orientation.
+pub(super) fn orient_physical_mm(
+    w_mm: f32,
+    h_mm: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> Option<(f32, f32)> {
+    if !w_mm.is_finite()
+        || !h_mm.is_finite()
+        || !(50.0..=5000.0).contains(&w_mm)
+        || !(50.0..=5000.0).contains(&h_mm)
+    {
+        return None;
+    }
+    if phys_w > 0
+        && phys_h > 0
+        && phys_w != phys_h
+        && (w_mm - h_mm).abs() > 1.0
+        && ((phys_w > phys_h) != (w_mm > h_mm))
+    {
+        Some((h_mm, w_mm))
+    } else {
+        Some((w_mm, h_mm))
+    }
+}
+
+/// Parse exact physical display dimensions (mm) from a 128+ byte EDID block.
+/// Prefers 12-bit millimeter values in Detailed Timing Descriptor #0, falling back to header cm bytes 21–22.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn parse_edid_physical_mm(edid: &[u8]) -> Option<(f32, f32)> {
+    const HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+    if edid.len() < 128 || edid[..8] != HEADER {
+        return None;
+    }
+    if edid[54] != 0 || edid[55] != 0 {
+        let h_mm = u16::from(edid[66]) | (u16::from(edid[68] & 0xF0) << 4);
+        let v_mm = u16::from(edid[67]) | (u16::from(edid[68] & 0x0F) << 8);
+        if (50..=5000).contains(&h_mm) && (50..=5000).contains(&v_mm) {
+            return Some((f32::from(h_mm), f32::from(v_mm)));
+        }
+    }
+    let w_cm = edid[21];
+    let h_cm = edid[22];
+    if w_cm > 0 && h_cm > 0 {
+        let w_mm = f32::from(w_cm) * 10.0;
+        let h_mm = f32::from(h_cm) * 10.0;
+        if (50.0..=5000.0).contains(&w_mm) && (50.0..=5000.0).contains(&h_mm) {
+            return Some((w_mm, h_mm));
+        }
+    }
+    None
+}
+
+/// Extract the HKLM registry `Device Parameters` subkey for EDID lookup from a Win32 `DISPLAYCONFIG` monitor device path.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn edid_registry_subkey_from_device_path(device_path: &str) -> Option<String> {
+    let mut parts = device_path.split('#');
+    let _prefix = parts.next()?;
+    let hw_id = parts.next()?.trim();
+    let instance_id = parts.next()?.trim();
+    if hw_id.is_empty() || instance_id.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{hw_id}\\{instance_id}\\Device Parameters"
+    ))
+}
+
 /// Decode an IEEE 754 binary16 (FP16) value into `f32`.
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn f16_to_f32(bits: u16) -> f32 {
@@ -282,11 +354,12 @@ pub(super) fn build_scrgb_f16_to_srgb_lut(sdr_white_scale: f32) -> Vec<u8> {
         1.0
     };
     let mut lut = vec![0u8; 65_536];
-    for (bits, slot) in lut.iter_mut().enumerate() {
+    // Negative FP16 values (0x8000..=0xFFFF) always clamp to 0; skip them entirely.
+    for (bits, slot) in lut.iter_mut().take(0x8000).enumerate() {
         let v = f16_to_f32(bits as u16);
         *slot = if v.is_nan() || v <= 0.0 {
             0
-        } else if v.is_infinite() {
+        } else if v >= scale || v.is_infinite() {
             255
         } else {
             let srgb = linear_to_srgb((v / scale).clamp(0.0, 1.0));
@@ -320,7 +393,30 @@ pub(super) fn convert_scrgb_f16_rows_to_rgba(
         return None;
     }
 
-    let lut = build_scrgb_f16_to_srgb_lut(sdr_white_scale);
+    use std::sync::{Arc, Mutex, OnceLock};
+    type LutCache = Mutex<Option<(u32, Arc<Vec<u8>>)>>;
+    static CACHED_LUT: OnceLock<LutCache> = OnceLock::new();
+    let scale = if sdr_white_scale.is_finite() && sdr_white_scale > 0.0 {
+        sdr_white_scale
+    } else {
+        1.0
+    };
+    let key = scale.to_bits();
+    let lut = {
+        let mut guard = CACHED_LUT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_key, ref cached_lut)) = *guard
+            && cached_key == key
+        {
+            Arc::clone(cached_lut)
+        } else {
+            let built = Arc::new(build_scrgb_f16_to_srgb_lut(scale));
+            *guard = Some((key, Arc::clone(&built)));
+            built
+        }
+    };
     let dst_row_bytes = (w as usize) * 4;
     let mut out = vec![0u8; dst_row_bytes * (h as usize)];
 
@@ -592,5 +688,45 @@ mod tests {
         let gray = img.get_pixel(1, 1).0;
         assert!((i16::from(gray[0]) - 128).abs() <= 1);
         assert_eq!(gray[3], 255);
+    }
+
+    #[test]
+    fn parse_edid_physical_mm_prefers_dtd_mm_and_falls_back_to_header_cm() {
+        let mut edid = [0u8; 128];
+        edid[..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+        edid[21] = 34; // 340 mm
+        edid[22] = 19; // 190 mm
+        // Without DTD pixel clock -> header cm fallback
+        assert_eq!(parse_edid_physical_mm(&edid), Some((340.0, 190.0)));
+
+        // With DTD #0 pixel clock and 344 x 194 mm (0x158 x 0x0C2)
+        edid[54] = 0x02;
+        edid[55] = 0x3A;
+        edid[66] = 0x58;
+        edid[67] = 0xC2;
+        edid[68] = 0x10; // high nibbles: h=1, v=0
+        assert_eq!(parse_edid_physical_mm(&edid), Some((344.0, 194.0)));
+
+        // Invalid header rejected
+        edid[0] = 0xFF;
+        assert_eq!(parse_edid_physical_mm(&edid), None);
+    }
+
+    #[test]
+    fn orient_physical_mm_swaps_for_portrait_and_rejects_invalid() {
+        assert_eq!(orient_physical_mm(597.0, 336.0, 2560, 1440), Some((597.0, 336.0)));
+        assert_eq!(orient_physical_mm(597.0, 336.0, 1440, 2560), Some((336.0, 597.0)));
+        assert_eq!(orient_physical_mm(10.0, 336.0, 1920, 1080), None);
+        assert_eq!(orient_physical_mm(f32::NAN, 336.0, 1920, 1080), None);
+    }
+
+    #[test]
+    fn edid_registry_subkey_parses_win32_device_path() {
+        let path = r"\\?\DISPLAY#DELA1B2#5&12345678&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(
+            edid_registry_subkey_from_device_path(path).as_deref(),
+            Some(r"SYSTEM\CurrentControlSet\Enum\DISPLAY\DELA1B2\5&12345678&0&UID4352\Device Parameters")
+        );
+        assert_eq!(edid_registry_subkey_from_device_path("invalid"), None);
     }
 }

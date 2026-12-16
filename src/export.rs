@@ -144,9 +144,17 @@ pub fn encode_png_fast(img: &RgbaImage, file: File) -> Result<(), String> {
 
 /// Strip alpha channel from opaque `RGBA8` pixels into tightly-packed `RGB8` bytes.
 pub fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&px[..3]);
+    let n = rgba.len() / 4;
+    let mut rgb = vec![0u8; n * 3];
+    for (src, dst) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgb.as_chunks_mut::<3>().0.iter_mut())
+    {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
     }
     rgb
 }

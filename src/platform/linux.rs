@@ -104,3 +104,46 @@ pub(super) fn list_platform_windows(_screen: &CapturedScreen) -> Option<Vec<Wind
 pub(super) fn capture_monitor_fast(_x: i32, _y: i32, _w: u32, _h: u32) -> Option<RgbaImage> {
     None
 }
+
+pub(super) fn monitor_physical_size_mm(x: i32, y: i32, w: u32, h: u32) -> Option<(f32, f32)> {
+    if !gtk::is_initialized() {
+        return None;
+    }
+    let cx = x.saturating_add((w / 2) as i32);
+    let cy = y.saturating_add((h / 2) as i32);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<(f32, f32)>>(1);
+    gtk::glib::MainContext::default().invoke(move || {
+        let res = (|| {
+            let display = gtk::gdk::Display::default()?;
+            let count = display.n_monitors();
+            for i in 0..count {
+                let Some(mon) = display.monitor(i) else { continue };
+                let geom = mon.geometry();
+                let sf = mon.scale_factor().max(1);
+                let gx0 = geom.x() * sf;
+                let gy0 = geom.y() * sf;
+                let gx1 = gx0 + geom.width() * sf;
+                let gy1 = gy0 + geom.height() * sf;
+                if cx >= gx0 && cx < gx1 && cy >= gy0 && cy < gy1 {
+                    let w_mm = mon.width_mm();
+                    let h_mm = mon.height_mm();
+                    if w_mm > 0 && h_mm > 0 {
+                        return super::orient_physical_mm(w_mm as f32, h_mm as f32, w, h);
+                    }
+                }
+            }
+            let mon = display.monitor_at_point(cx, cy)?;
+            let w_mm = mon.width_mm();
+            let h_mm = mon.height_mm();
+            if w_mm > 0 && h_mm > 0 {
+                super::orient_physical_mm(w_mm as f32, h_mm as f32, w, h)
+            } else {
+                None
+            }
+        })();
+        let _ = tx.send(res);
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(250))
+        .ok()
+        .flatten()
+}

@@ -14,6 +14,7 @@ pub struct CapturedScreen {
     pub physical_width: u32,
     pub physical_height: u32,
     pub physical_coords: bool,
+    pub physical_size_mm: Option<(f32, f32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +91,7 @@ fn finalize_captured_screen(
     raw_w: u32,
     raw_h: u32,
     reported_scale: f32,
+    physical_size_mm: Option<(f32, f32)>,
 ) -> CapturedScreen {
     let native_physical = cfg!(any(target_os = "windows", target_os = "linux"));
     let metrics = compute_screen_metrics(
@@ -111,6 +113,7 @@ fn finalize_captured_screen(
         physical_width: metrics.physical_width,
         physical_height: metrics.physical_height,
         physical_coords: metrics.physical_coords,
+        physical_size_mm,
     }
 }
 
@@ -120,6 +123,7 @@ fn capture_single_monitor(monitor: &Monitor) -> Result<CapturedScreen, String> {
     let raw_w = monitor.width().map_err(|e| e.to_string())?;
     let raw_h = monitor.height().map_err(|e| e.to_string())?;
     let reported_scale = monitor.scale_factor().unwrap_or(1.0).max(1.0);
+    let physical_size_mm = platform::monitor_physical_size_mm(x, y, raw_w, raw_h);
 
     let img = match platform::capture_monitor_fast(x, y, raw_w, raw_h) {
         Some(fast) => fast,
@@ -135,6 +139,7 @@ fn capture_single_monitor(monitor: &Monitor) -> Result<CapturedScreen, String> {
         raw_w,
         raw_h,
         reported_scale,
+        physical_size_mm,
     ))
 }
 
@@ -165,15 +170,32 @@ pub fn capture_all_monitors() -> Result<Vec<CapturedScreen>, String> {
         };
     }
 
-    let meta: Vec<(i32, i32, u32, u32, f32)> = monitors
+    struct MonitorMeta {
+        x: i32,
+        y: i32,
+        raw_w: u32,
+        raw_h: u32,
+        reported_scale: f32,
+        physical_size_mm: Option<(f32, f32)>,
+    }
+
+    let meta: Vec<MonitorMeta> = monitors
         .iter()
         .filter_map(|m| {
             let x = m.x().ok()?;
             let y = m.y().ok()?;
             let raw_w = m.width().ok()?;
             let raw_h = m.height().ok()?;
-            let rep_scale = m.scale_factor().unwrap_or(1.0).max(1.0);
-            Some((x, y, raw_w, raw_h, rep_scale))
+            let reported_scale = m.scale_factor().unwrap_or(1.0).max(1.0);
+            let physical_size_mm = platform::monitor_physical_size_mm(x, y, raw_w, raw_h);
+            Some(MonitorMeta {
+                x,
+                y,
+                raw_w,
+                raw_h,
+                reported_scale,
+                physical_size_mm,
+            })
         })
         .collect();
 
@@ -181,7 +203,15 @@ pub fn capture_all_monitors() -> Result<Vec<CapturedScreen>, String> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = meta
             .iter()
-            .map(|&(x, y, raw_w, raw_h, reported_scale)| {
+            .map(|m| {
+                let (x, y, raw_w, raw_h, reported_scale, physical_size_mm) = (
+                    m.x,
+                    m.y,
+                    m.raw_w,
+                    m.raw_h,
+                    m.reported_scale,
+                    m.physical_size_mm,
+                );
                 scope.spawn(move || {
                     let img = platform::capture_monitor_fast(x, y, raw_w, raw_h).or_else(|| {
                         let cx = x.saturating_add((raw_w / 2) as i32);
@@ -197,6 +227,7 @@ pub fn capture_all_monitors() -> Result<Vec<CapturedScreen>, String> {
                         raw_w,
                         raw_h,
                         reported_scale,
+                        physical_size_mm,
                     ))
                 })
             })
@@ -243,6 +274,7 @@ pub fn list_monitors_as_blank_screens() -> Result<Vec<CapturedScreen>, String> {
                     false,
                 )
             };
+        let physical_size_mm = platform::monitor_physical_size_mm(x, y, rw, rh);
         caps.push(CapturedScreen {
             image: RgbaImage::new(1, 1),
             x,
@@ -253,6 +285,7 @@ pub fn list_monitors_as_blank_screens() -> Result<Vec<CapturedScreen>, String> {
             physical_width,
             physical_height,
             physical_coords,
+            physical_size_mm,
         });
     }
     if caps.is_empty() {
@@ -391,6 +424,7 @@ impl VirtualBounds {
             physical_width: self.physical_width,
             physical_height: self.physical_height,
             physical_coords: self.physical_coords,
+            physical_size_mm: None,
         }
     }
 }
@@ -407,7 +441,24 @@ impl CapturedScreen {
             physical_width: self.physical_width,
             physical_height: self.physical_height,
             physical_coords: self.physical_coords,
+            physical_size_mm: self.physical_size_mm,
         }
+    }
+
+    /// Physical screen pixels per centimeter `(x, y)` derived from OS/EDID physical size,
+    /// falling back to `96 * scale_factor` DPI when unavailable.
+    pub fn px_per_cm(&self) -> (f32, f32) {
+        if let Some((w_mm, h_mm)) = self.physical_size_mm
+            && w_mm > 1.0
+            && h_mm > 1.0
+        {
+            return (
+                self.physical_width.max(1) as f32 / (w_mm / 10.0),
+                self.physical_height.max(1) as f32 / (h_mm / 10.0),
+            );
+        }
+        let ppc = (96.0 * self.scale_factor.max(1.0)) / 2.54;
+        (ppc, ppc)
     }
 }
 
@@ -541,6 +592,7 @@ pub fn composite_monitors(caps: &[CapturedScreen]) -> CapturedScreen {
             physical_width: c.physical_width,
             physical_height: c.physical_height,
             physical_coords: c.physical_coords,
+            physical_size_mm: c.physical_size_mm,
         };
     }
 
@@ -578,6 +630,7 @@ pub fn composite_monitors(caps: &[CapturedScreen]) -> CapturedScreen {
         physical_width: bounds.physical_width,
         physical_height: bounds.physical_height,
         physical_coords: bounds.physical_coords,
+        physical_size_mm: None,
     }
 }
 
@@ -746,6 +799,7 @@ mod tests {
             physical_width: 1920,
             physical_height: 1080,
             physical_coords: true,
+            physical_size_mm: None,
         };
         let primary = CapturedScreen {
             image: RgbaImage::from_pixel(3840, 2160, image::Rgba([10, 20, 30, 255])),
@@ -757,6 +811,7 @@ mod tests {
             physical_width: 3840,
             physical_height: 2160,
             physical_coords: true,
+            physical_size_mm: None,
         };
 
         let bounds = compute_virtual_bounds(&[left_above, primary]);
@@ -778,6 +833,7 @@ mod tests {
                 physical_width: 1920,
                 physical_height: 1080,
                 physical_coords: true,
+                physical_size_mm: None,
             },
             CapturedScreen {
                 image: RgbaImage::new(1, 1),
@@ -789,6 +845,7 @@ mod tests {
                 physical_width: 3840,
                 physical_height: 2160,
                 physical_coords: true,
+                physical_size_mm: None,
             },
         ]);
         let primary_meta = CapturedScreen {
@@ -801,6 +858,7 @@ mod tests {
             physical_width: 3840,
             physical_height: 2160,
             physical_coords: true,
+            physical_size_mm: None,
         };
         assert_eq!(pane_virtual_offset(&primary_meta, &virt), Vec2::new(960.0, 540.0));
         assert_eq!(pane_virtual_scale(&primary_meta, &virt), 1.0);
@@ -818,6 +876,7 @@ mod tests {
             physical_width: 3840,
             physical_height: 2160,
             physical_coords: true,
+            physical_size_mm: None,
         };
         let m1 = CapturedScreen {
             image: RgbaImage::from_pixel(1920, 1080, image::Rgba([200, 100, 50, 255])),
@@ -829,6 +888,7 @@ mod tests {
             physical_width: 1920,
             physical_height: 1080,
             physical_coords: true,
+            physical_size_mm: None,
         };
 
         let comp = composite_monitors(&[m0, m1]);
@@ -851,6 +911,7 @@ mod tests {
             physical_width: 3840,
             physical_height: 2160,
             physical_coords: true,
+            physical_size_mm: None,
         };
         let m1 = CapturedScreen {
             image: RgbaImage::from_pixel(1920, 1080, image::Rgba([200, 100, 50, 255])),
@@ -862,6 +923,7 @@ mod tests {
             physical_width: 1920,
             physical_height: 1080,
             physical_coords: true,
+            physical_size_mm: None,
         };
         let screens = vec![m0, m1];
         let virt = composite_monitors_metadata(&screens);
@@ -886,6 +948,7 @@ mod tests {
             physical_width: 1920,
             physical_height: 1080,
             physical_coords: true,
+            physical_size_mm: None,
         };
         let virt = CapturedScreen {
             image: RgbaImage::new(1, 1),
@@ -897,6 +960,7 @@ mod tests {
             physical_width: 5760,
             physical_height: 2160,
             physical_coords: true,
+            physical_size_mm: None,
         };
         let off = pane_virtual_offset(&m1, &virt);
         let scale = pane_virtual_scale(&m1, &virt);
@@ -919,6 +983,7 @@ mod tests {
             physical_width: 2880,
             physical_height: 1800,
             physical_coords: false,
+            physical_size_mm: None,
         };
         let m1 = CapturedScreen {
             image: RgbaImage::from_pixel(1920, 1080, image::Rgba([40, 80, 120, 255])),
@@ -930,6 +995,7 @@ mod tests {
             physical_width: 1920,
             physical_height: 1080,
             physical_coords: false,
+            physical_size_mm: None,
         };
         let comp = composite_monitors(&[m0, m1]);
         assert!(!comp.physical_coords);

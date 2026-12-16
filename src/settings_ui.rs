@@ -22,8 +22,8 @@ use crate::platform::{
 };
 use crate::render::{configure_egui_dark_fonts, GlEguiWindow, WindowChrome};
 use crate::settings::{
-    default_desktop_dir, AppSettings, HotkeyCode, HotkeySlot, HotkeySpec, Language, Strings,
-    TextFont, ToolbarLayout,
+    default_desktop_dir, AppSettings, HotkeyCode, HotkeySlot, HotkeySpec, Language, RulerUnit,
+    Strings, TextFont, ToolbarLayout,
 };
 use crate::updater::UpdateState;
 
@@ -75,6 +75,7 @@ struct SettingsUiState {
     angle_just_opened: bool,
     angle_buf: String,
     angle_drag_accum: f32,
+    cached_save_dir: Option<(PathBuf, String, String)>,
     pending_slider_save: bool,
     is_wayland: bool,
     update_state: UpdateState,
@@ -125,10 +126,10 @@ const HEADING_H: f32 = 16.0;
 const HEADING_GAP: f32 = 8.0;
 const ROW_H: f32 = 30.0;
 const PATH_H: f32 = 16.0;
-const EXPORT_PATH_TOP_GAP: f32 = 7.0;
-const EXPORT_PATH_BOT_GAP: f32 = 11.0;
-const HOTKEY_ROW_GAP: f32 = 12.0;
+const EXPORT_PATH_TOP_GAP: f32 = 10.0;
+const EXPORT_PATH_BOT_GAP: f32 = 14.0;
 const LEFT_BASE_ROW_GAP: f32 = 8.0;
+const RIGHT_BASE_ROW_GAP: f32 = 7.0;
 const SUBTAB_H: f32 = 42.0;
 const FOOTER_PAD_V: f32 = 8.0;
 const FOOTER_STROKE: f32 = 1.0;
@@ -154,19 +155,26 @@ const EXPORT_CARD_H: f32 = CARD_CHROME_V
 
 const LEFT_BASE_H: f32 = (CARD_CHROME_V + HEADING_H + HEADING_GAP + 5.0 * ROW_H + 4.0 * LEFT_BASE_ROW_GAP)
     + GAP
-    + (CARD_CHROME_V + HEADING_H + HEADING_GAP + 2.0 * ROW_H + LEFT_BASE_ROW_GAP);
+    + EXPORT_CARD_H;
 
-fn hotkeys_card_h(is_wayland: bool) -> f32 {
+const BEHAVIOR_CARD_BASE_H: f32 =
+    CARD_CHROME_V + HEADING_H + HEADING_GAP + 4.0 * ROW_H + 3.0 * RIGHT_BASE_ROW_GAP;
+
+fn hotkeys_card_base_h(is_wayland: bool) -> f32 {
     CARD_CHROME_V
         + HEADING_H
         + HEADING_GAP
         + 4.0 * ROW_H
-        + 3.0 * HOTKEY_ROW_GAP
+        + 3.0 * RIGHT_BASE_ROW_GAP
         + if is_wayland { WAYLAND_EXTRA_H } else { 0.0 }
 }
 
+fn right_base_h(is_wayland: bool) -> f32 {
+    BEHAVIOR_CARD_BASE_H + GAP + hotkeys_card_base_h(is_wayland)
+}
+
 fn compute_body_h(slot_h: f32, is_wayland: bool) -> f32 {
-    (EXPORT_CARD_H + slot_h + GAP + hotkeys_card_h(is_wayland)).max(LEFT_BASE_H)
+    (LEFT_BASE_H + slot_h).max(right_base_h(is_wayland))
 }
 
 fn compute_surface_h(slot_h: f32, is_wayland: bool) -> f32 {
@@ -243,6 +251,7 @@ impl SettingsWindow {
                 angle_just_opened: false,
                 angle_buf: String::new(),
                 angle_drag_accum: 0.0,
+                cached_save_dir: None,
                 pending_slider_save: false,
                 is_wayland,
                 update_state,
@@ -420,7 +429,7 @@ impl SettingsWindow {
         let frame_start = Instant::now();
         self.gl_win.make_current();
         if let Some((_, ts)) = &self.ui.hotkey_warning
-            && ts.elapsed() > Duration::from_secs(4)
+            && ts.elapsed() >= Duration::from_secs(4)
         {
             self.ui.hotkey_warning = None;
         }
@@ -615,7 +624,9 @@ impl SettingsUiState {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
                         let body_h = compute_body_h(slot_h, self.is_wayland);
                         let left_row_gap =
-                            LEFT_BASE_ROW_GAP + (body_h - LEFT_BASE_H).max(0.0) / 5.0;
+                            LEFT_BASE_ROW_GAP + (body_h - (LEFT_BASE_H + slot_h)).max(0.0) / 4.0;
+                        let right_row_gap =
+                            RIGHT_BASE_ROW_GAP + (body_h - right_base_h(self.is_wayland)).max(0.0) / 6.0;
 
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -636,23 +647,6 @@ impl SettingsUiState {
                                     outcome = outcome.merge(app_out);
                                     appearance_rect = app_rect;
                                     ui.add_space(GAP);
-                                    let (beh_out, beh_rect) = self.draw_behavior_card(
-                                        ui,
-                                        settings,
-                                        t,
-                                        &theme,
-                                        left_row_gap,
-                                    );
-                                    outcome = outcome.merge(beh_out);
-                                    behavior_rect = beh_rect;
-                                },
-                            );
-                            ui.add_space(GAP);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(COL_W, body_h),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
                                     let (exp_out, exp_rect, sub_rect) = self.draw_export_card(
                                         ui,
                                         settings,
@@ -664,10 +658,33 @@ impl SettingsUiState {
                                     outcome = outcome.merge(exp_out);
                                     export_rect = exp_rect;
                                     subtab_rect = sub_rect;
+                                },
+                            );
+                            ui.add_space(GAP);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(COL_W, body_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let (beh_out, beh_rect) = self.draw_behavior_card(
+                                        ui,
+                                        settings,
+                                        t,
+                                        &theme,
+                                        right_row_gap,
+                                    );
+                                    outcome = outcome.merge(beh_out);
+                                    behavior_rect = beh_rect;
                                     ui.add_space(GAP);
                                     hotkeys_rect = ui
                                         .push_id("settings_hotkeys_card", |ui| {
-                                            self.draw_hotkeys_card(ui, settings, t, &theme)
+                                            self.draw_hotkeys_card(
+                                                ui,
+                                                settings,
+                                                t,
+                                                &theme,
+                                                right_row_gap,
+                                            )
                                         })
                                         .inner;
                                 },
@@ -696,11 +713,13 @@ impl SettingsUiState {
                 for lang in Language::ALL {
                     let selected = settings.language == lang;
                     if dropdown_item(ui, lang.label(), 13.0, selected, &theme) {
-                        settings.language = lang;
-                        settings.save();
+                        if !selected {
+                            settings.language = lang;
+                            settings.save();
+                            outcome = outcome.merge(SettingsOutcome::TrayMenuChanged);
+                            lang_changed = true;
+                        }
                         self.lang_dropdown_open = false;
-                        outcome = outcome.merge(SettingsOutcome::TrayMenuChanged);
-                        lang_changed = true;
                     }
                 }
             },
@@ -717,10 +736,12 @@ impl SettingsUiState {
                 for tf in TextFont::ALL {
                     let selected = settings.text_font == tf;
                     if dropdown_item(ui, tf.label(), 12.5, selected, &theme) {
-                        settings.text_font = tf;
-                        settings.save();
+                        if !selected {
+                            settings.text_font = tf;
+                            settings.save();
+                            outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+                        }
                         self.font_dropdown_open = false;
-                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
                     }
                 }
             },
@@ -796,7 +817,7 @@ impl SettingsUiState {
         let icon_col = muted_text_color(theme.on_surface);
         let card_rect = m3_card(ui, theme, |ui| {
             section_heading(ui, t.settings_section_appearance, theme);
-            ui.add_space(8.0);
+            ui.add_space(HEADING_GAP);
 
             settings_row(ui, icons::draw_settings_lang_icon, t.settings_lang, icon_col, theme, |ui| {
                 let arrow = if self.lang_dropdown_open { "^" } else { "v" };
@@ -889,10 +910,10 @@ impl SettingsUiState {
         let icon_col = muted_text_color(theme.on_surface);
         let card_rect = m3_card(ui, theme, |ui| {
             section_heading(ui, t.settings_section_behavior, theme);
-            ui.add_space(8.0);
+            ui.add_space(HEADING_GAP);
 
             settings_row(ui, icons::draw_settings_angle_icon, t.settings_shift_angle, icon_col, theme, |ui| {
-                if angle_step_widget(
+                let (changed, committed) = angle_step_widget(
                     ui,
                     &mut settings.snap_angle_deg,
                     &mut self.angle_editing,
@@ -901,11 +922,83 @@ impl SettingsUiState {
                     &mut self.angle_drag_accum,
                     t.settings_angle_hint,
                     theme,
-                ) {
-                    settings.save();
-                    outcome = outcome.merge(SettingsOutcome::PrefsChanged);
-                }
+                );
+                self.apply_slider_save(changed, committed, settings, &mut outcome);
             });
+            ui.add_space(row_gap);
+
+            settings_row(
+                ui,
+                icons::draw_settings_ruler_icon,
+                t.settings_ruler_unit,
+                icon_col,
+                theme,
+                |ui| {
+                    let options = [
+                        (RulerUnit::Px, "px"),
+                        (RulerUnit::Mm, t.ruler_unit_mm),
+                        (RulerUnit::Cm, t.ruler_unit_cm),
+                        (RulerUnit::Inch, t.ruler_unit_in_btn),
+                    ];
+                    let hit_ids = [
+                        egui::Id::new(("settings_ruler_unit", 0usize)),
+                        egui::Id::new(("settings_ruler_unit", 1usize)),
+                        egui::Id::new(("settings_ruler_unit", 2usize)),
+                        egui::Id::new(("settings_ruler_unit", 3usize)),
+                    ];
+                    if let Some(next) = m3_segmented_control(
+                        ui,
+                        "settings_ruler_unit_slide",
+                        None,
+                        settings.ruler_unit,
+                        &options,
+                        &hit_ids,
+                        11.5,
+                        0.34,
+                        0.80,
+                        theme,
+                    ) {
+                        settings.ruler_unit = next;
+                        settings.save();
+                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+                    }
+                },
+            );
+            ui.add_space(row_gap);
+
+            settings_row(
+                ui,
+                icons::draw_settings_decimals_icon,
+                t.settings_ruler_decimals,
+                icon_col,
+                theme,
+                |ui| {
+                    let options = [(0u8, "0"), (1, "1"), (2, "2"), (3, "3"), (4, "4")];
+                    let hit_ids = [
+                        egui::Id::new(("settings_ruler_dec", 0usize)),
+                        egui::Id::new(("settings_ruler_dec", 1usize)),
+                        egui::Id::new(("settings_ruler_dec", 2usize)),
+                        egui::Id::new(("settings_ruler_dec", 3usize)),
+                        egui::Id::new(("settings_ruler_dec", 4usize)),
+                    ];
+                    if let Some(next) = m3_segmented_control(
+                        ui,
+                        "settings_ruler_dec_slide",
+                        None,
+                        settings.ruler_decimals,
+                        &options,
+                        &hit_ids,
+                        12.0,
+                        0.34,
+                        0.80,
+                        theme,
+                    ) {
+                        settings.ruler_decimals = next;
+                        settings.save();
+                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+                    }
+                },
+            );
             ui.add_space(row_gap);
 
             settings_row(
@@ -987,9 +1080,12 @@ impl SettingsUiState {
             settings_row(ui, icons::draw_tray_folder_icon, t.settings_folder, icon_col, theme, |ui| {
                 let half_btn = (CONTROL_W - 8.0) * 0.5;
                 if m3_sized_pill_btn(ui, half_btn, t.settings_desktop, false, true, theme) {
-                    settings.save_dir = default_desktop_dir();
-                    settings.save();
-                    outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+                    let desktop = default_desktop_dir();
+                    if settings.save_dir != desktop {
+                        settings.save_dir = desktop;
+                        settings.save();
+                        outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+                    }
                 }
                 ui.add_space(8.0);
                 let can_pick = !self.picking_folder;
@@ -1005,21 +1101,29 @@ impl SettingsUiState {
             });
             ui.add_space(EXPORT_PATH_TOP_GAP);
 
-            let path_str = settings.save_dir.display().to_string();
-            let display_path = truncate_path_middle(&path_str, 44);
+            let need_refresh = self
+                .cached_save_dir
+                .as_ref()
+                .is_none_or(|(p, _, _)| p != &settings.save_dir);
+            if need_refresh {
+                let full = settings.save_dir.display().to_string();
+                let trunc = truncate_path_middle(&full, 44);
+                self.cached_save_dir = Some((settings.save_dir.clone(), full, trunc));
+            }
+            let (_, path_str, display_path) = self.cached_save_dir.as_ref().unwrap();
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), PATH_H),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(display_path)
+                            egui::RichText::new(display_path.as_str())
                                 .size(11.5)
                                 .color(theme.accent),
                         )
                         .truncate(),
                     )
-                    .on_hover_text(path_str);
+                    .on_hover_text(path_str.as_str());
                 },
             );
 
@@ -1158,6 +1262,7 @@ impl SettingsUiState {
         settings: &AppSettings,
         t: &Strings,
         theme: &ThemeColors,
+        row_gap: f32,
     ) -> Rect {
         m3_card(ui, theme, |ui| {
             ui.allocate_ui_with_layout(
@@ -1215,7 +1320,7 @@ impl SettingsUiState {
             ];
             for (idx, (slot, label, spec, icon_fn)) in slots.into_iter().enumerate() {
                 if idx > 0 {
-                    ui.add_space(HOTKEY_ROW_GAP);
+                    ui.add_space(row_gap);
                 }
                 hotkey_row(
                     ui,
@@ -1510,17 +1615,19 @@ fn m3_segmented_control<T: Copy + PartialEq>(
     let mut chosen = None;
     for (i, ((val, label), (btn_rect, resp))) in options.iter().zip(resps.iter()).enumerate() {
         let selected = i == active_idx;
-        ui.painter().text(
-            btn_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            *label,
-            egui::FontId::proportional(font_size),
-            if selected {
-                theme.on_accent
-            } else {
-                theme.on_surface
-            },
-        );
+        ui.painter()
+            .with_clip_rect(btn_rect.shrink2(Vec2::new(2.0, 0.0)))
+            .text(
+                btn_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                *label,
+                egui::FontId::proportional(font_size),
+                if selected {
+                    theme.on_accent
+                } else {
+                    theme.on_surface
+                },
+            );
         if resp.clicked() && !selected {
             chosen = Some(*val);
         }
@@ -1792,7 +1899,7 @@ fn angle_step_widget(
     drag_accum: &mut f32,
     hint: &str,
     theme: &ThemeColors,
-) -> bool {
+) -> (bool, bool) {
     let mut changed = false;
 
     if *editing {
@@ -1832,10 +1939,11 @@ fn angle_step_widget(
                 }
             }
             *editing = false;
+            return (changed, changed);
         } else if esc {
             *editing = false;
         }
-        return changed;
+        return (false, false);
     }
 
     let (rect, resp) =
@@ -1896,8 +2004,9 @@ fn angle_step_widget(
         egui::FontId::proportional(12.5),
         fg,
     );
+    let committed = resp.drag_stopped();
     resp.on_hover_text(hint);
-    changed
+    (changed, committed)
 }
 
 fn m3_card(ui: &mut egui::Ui, theme: &ThemeColors, add_contents: impl FnOnce(&mut egui::Ui)) -> Rect {
@@ -2078,10 +2187,12 @@ fn hotkey_row(
                 };
                 let gap = 4.0;
                 let mut widths = [0.0_f32; 5];
+                let mut galleys: [Option<std::sync::Arc<egui::Galley>>; 5] = Default::default();
                 let count = parts.len().min(widths.len());
                 for (i, &part) in parts.iter().take(count).enumerate() {
                     let galley = ui.painter().layout_no_wrap(part.to_string(), font.clone(), text_col);
                     widths[i] = (galley.size().x + 11.0).max(22.0);
+                    galleys[i] = Some(galley);
                 }
                 let total_w: f32 =
                     widths[..count].iter().sum::<f32>() + gap * (count.saturating_sub(1) as f32);
@@ -2089,7 +2200,7 @@ fn hotkey_row(
                 let cap_h = 21.0;
                 let cap_top = draw_rect.center().y - cap_h * 0.5;
                 let clipped = ui.painter().with_clip_rect(draw_rect.shrink2(Vec2::new(4.0, 1.0)));
-                for (part, &w) in parts.iter().zip(widths[..count].iter()) {
+                for (g_opt, &w) in galleys[..count].iter_mut().zip(widths[..count].iter()) {
                     let cap_rect = Rect::from_min_size(Pos2::new(x, cap_top), Vec2::new(w, cap_h));
                     clipped.rect_filled(cap_rect, 5.0, theme.surface);
                     clipped.rect_stroke(
@@ -2098,13 +2209,14 @@ fn hotkey_row(
                         Stroke::new(0.9_f32, theme.outline),
                         egui::StrokeKind::Inside,
                     );
-                    clipped.text(
-                        cap_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        *part,
-                        font.clone(),
-                        text_col,
-                    );
+                    if let Some(galley) = g_opt.take() {
+                        let gsz = galley.size();
+                        let pos = Pos2::new(
+                            cap_rect.center().x - gsz.x * 0.5,
+                            cap_rect.center().y - gsz.y * 0.5,
+                        );
+                        clipped.galley(pos, galley, text_col);
+                    }
                     x += w + gap;
                 }
             }
@@ -2218,6 +2330,7 @@ mod tests {
             angle_just_opened: false,
             angle_buf: String::new(),
             angle_drag_accum: 0.0,
+            cached_save_dir: None,
             pending_slider_save: false,
             is_wayland,
             update_state: UpdateState::Idle,
@@ -2271,25 +2384,25 @@ mod tests {
 
             // Inner surface padding around cards and footer
             assert_close(m.appearance_rect.left() - m.surface_rect.left(), inner_pad, "inner left");
-            assert_close(m.surface_rect.right() - m.export_rect.right(), inner_pad, "inner right");
+            assert_close(m.surface_rect.right() - m.behavior_rect.right(), inner_pad, "inner right");
             assert_close(m.appearance_rect.top() - m.surface_rect.top(), inner_pad, "inner top");
             assert_close(m.surface_rect.bottom() - m.footer_rect.bottom(), inner_pad, "inner bottom");
 
             // Exact 6px gaps between all blocks
-            assert_close(m.export_rect.left() - m.appearance_rect.right(), GAP, "col gap");
-            assert_close(m.behavior_rect.top() - m.appearance_rect.bottom(), GAP, "left cards gap");
-            let right_upper_bottom = m
+            assert_close(m.behavior_rect.left() - m.appearance_rect.right(), GAP, "col gap");
+            assert_close(m.export_rect.top() - m.appearance_rect.bottom(), GAP, "left cards gap");
+            assert_close(m.hotkeys_rect.top() - m.behavior_rect.bottom(), GAP, "right cards gap");
+            let left_lower_bottom = m
                 .subtab_rect
                 .map_or(m.export_rect.bottom(), |r| r.bottom());
-            assert_close(m.hotkeys_rect.top() - right_upper_bottom, GAP, "right cards gap");
-            assert_close(m.footer_rect.top() - m.behavior_rect.bottom(), GAP, "left footer gap");
+            assert_close(m.footer_rect.top() - left_lower_bottom, GAP, "left footer gap");
             assert_close(m.footer_rect.top() - m.hotkeys_rect.bottom(), GAP, "right footer gap");
 
             // Column alignment
-            assert_close(m.appearance_rect.top(), m.export_rect.top(), "top align");
-            assert_close(m.behavior_rect.bottom(), m.hotkeys_rect.bottom(), "bottom align");
+            assert_close(m.appearance_rect.top(), m.behavior_rect.top(), "top align");
+            assert_close(left_lower_bottom, m.hotkeys_rect.bottom(), "bottom align");
             assert_close(m.footer_rect.left(), m.appearance_rect.left(), "footer left");
-            assert_close(m.footer_rect.right(), m.export_rect.right(), "footer right");
+            assert_close(m.footer_rect.right(), m.behavior_rect.right(), "footer right");
         }
     }
 
@@ -2298,14 +2411,14 @@ mod tests {
         let png = run_settings_layout(ExportFormat::Png, 0.0, Language::Uk, false);
         let jpeg = run_settings_layout(ExportFormat::Jpeg, 1.0, Language::Uk, false);
 
-        assert_close(jpeg.hotkeys_rect.height(), png.hotkeys_rect.height(), "hotkeys height unchanged");
+        assert_close(jpeg.appearance_rect.height(), png.appearance_rect.height(), "appearance height unchanged");
         assert_close(jpeg.export_rect.height(), png.export_rect.height(), "export height unchanged");
 
-        let app_grow = jpeg.appearance_rect.height() - png.appearance_rect.height();
         let beh_grow = jpeg.behavior_rect.height() - png.behavior_rect.height();
-        assert!(app_grow > 30.0, "appearance card should stretch ~33.6px, got {app_grow}");
-        assert!(beh_grow > 7.0, "behavior card should stretch ~8.4px, got {beh_grow}");
-        assert_close(app_grow + beh_grow, SUBTAB_H, "combined left stretch == SUBTAB_H");
+        let hk_grow = jpeg.hotkeys_rect.height() - png.hotkeys_rect.height();
+        assert!(beh_grow > 19.0, "behavior card should stretch ~21.0px, got {beh_grow}");
+        assert!(hk_grow > 19.0, "hotkeys card should stretch ~21.0px, got {hk_grow}");
+        assert_close(beh_grow + hk_grow, SUBTAB_H, "combined right stretch == SUBTAB_H");
         assert_close(
             jpeg.screen_rect.height() - png.screen_rect.height(),
             SUBTAB_H,

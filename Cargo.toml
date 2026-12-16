@@ -1,6 +1,6 @@
 [package]
 name = "shotcraft"
-version = "0.7.7"
+version = "0.7.8"
 edition = "2024"
 license = "MIT"
 description = "Lightweight, fast cross-platform screenshot and annotation app in Rust"
@@ -102,10 +102,4 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.ab_glyph]
-opt-level = 3
-
-[profile.release.package.epaint]
-opt-level = 3
-
-[profile.release.package.ecolor]
 opt-level = 3

@@ -904,6 +904,49 @@ pub fn draw_settings_format_icon(p: &egui::Painter, r: Rect, c: Color32) {
     );
 }
 
+pub fn draw_ruler_icon(p: &egui::Painter, r: Rect, c: Color32, calibrate_mode: bool) {
+    let g = IconGrid::new(r);
+    if calibrate_mode {
+        // Calibration visual: thin diagonal line with crisp '+' crosshairs at both endpoints
+        let a = g.pt(5.8, 18.2);
+        let b = g.pt(18.2, 5.8);
+        let sw = g.sw(1.8);
+        stroke_round_segment(p, a, b, sw, c);
+        let arm = 2.6 * g.u;
+        for pt in [a, b] {
+            stroke_round_segment(p, Pos2::new(pt.x - arm, pt.y), Pos2::new(pt.x + arm, pt.y), sw, c);
+            stroke_round_segment(p, Pos2::new(pt.x, pt.y - arm), Pos2::new(pt.x, pt.y + arm), sw, c);
+        }
+        return;
+    }
+    let body = [
+        g.pt(15.6, 3.6),
+        g.pt(20.4, 8.4),
+        g.pt(8.4, 20.4),
+        g.pt(3.6, 15.6),
+    ];
+    stroke_round_closed(p, &body, g.sw(1.9), 1.6 * g.u, c);
+    let tick_sw = g.sw(1.7);
+    stroke_round_segment(p, g.pt(12.6, 6.6), g.pt(14.8, 8.8), tick_sw, c);
+    stroke_round_segment(p, g.pt(9.6, 9.6), g.pt(12.2, 12.2), tick_sw, c);
+    stroke_round_segment(p, g.pt(6.6, 12.6), g.pt(8.8, 14.8), tick_sw, c);
+}
+
+pub fn draw_settings_ruler_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    draw_ruler_icon(p, r, c, false);
+}
+
+pub fn draw_settings_decimals_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    // Crisp ".00" decimal precision vector glyph
+    p.circle_filled(g.pt(4.5, 16.5), 1.5 * g.u, c);
+    let sw = g.sw(1.9);
+    let z1 = Rect::from_min_max(g.pt(8.2, 7.2), g.pt(13.2, 17.2));
+    let z2 = Rect::from_min_max(g.pt(15.2, 7.2), g.pt(20.2, 17.2));
+    p.rect_stroke(z1, 2.4 * g.u, Stroke::new(sw, c), egui::StrokeKind::Middle);
+    p.rect_stroke(z2, 2.4 * g.u, Stroke::new(sw, c), egui::StrokeKind::Middle);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

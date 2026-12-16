@@ -821,7 +821,6 @@ fn tessellate_polylines_aa_caps_match_radius_without_dot_artifacts() {
 
 #[test]
 fn paint_annotations_headless_emits_dashed_segments_and_callout_handles() {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     let ctx = egui::Context::default();
@@ -857,7 +856,7 @@ fn paint_annotations_headless_emits_dashed_segments_and_callout_handles() {
         },
     ];
 
-    let empty_blurs = HashMap::new();
+    let empty_blurs = std::collections::HashMap::new();
     let full_output = ctx.run(egui::RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             paint_annotations(
@@ -870,6 +869,7 @@ fn paint_annotations_headless_emits_dashed_segments_and_callout_handles() {
                 &empty_blurs,
                 Color32::from_rgb(94, 234, 212),
                 None,
+                Rect::EVERYTHING,
             );
         });
     });
@@ -884,7 +884,6 @@ fn paint_annotations_headless_emits_dashed_segments_and_callout_handles() {
 
 #[test]
 fn paint_vs_raster_parity_all_tools() {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     let ctx = egui::Context::default();
@@ -1023,7 +1022,7 @@ fn paint_vs_raster_parity_all_tools() {
         ),
     ];
 
-    let empty_blurs = HashMap::new();
+    let empty_blurs = std::collections::HashMap::new();
     for (name, ann, tol) in cases {
         let single = [ann];
         let raw_input = egui::RawInput {
@@ -1044,6 +1043,7 @@ fn paint_vs_raster_parity_all_tools() {
                         &empty_blurs,
                         Color32::from_rgb(94, 234, 212),
                         None,
+                        bounds,
                     );
                 });
         });
@@ -1223,7 +1223,6 @@ fn text_blur_tightly_wraps_glyph_pixels_for_all_placements_and_fonts() {
 
 #[test]
 fn text_gpu_vs_cpu_parity_across_placements_and_fonts() {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     let placements = [
@@ -1281,7 +1280,7 @@ fn text_gpu_vs_cpu_parity_across_placements_and_fonts() {
         }
     }
     let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 260.0));
-    let empty_blurs = HashMap::new();
+    let empty_blurs = std::collections::HashMap::new();
 
     for tf in fonts_to_test {
         for &placement in &placements {
@@ -1315,6 +1314,7 @@ fn text_gpu_vs_cpu_parity_across_placements_and_fonts() {
                             &empty_blurs,
                             Color32::from_rgb(94, 234, 212),
                             None,
+                            bounds,
                         );
                     });
             });
@@ -1375,4 +1375,222 @@ fn roboto_subset_covers_all_ui_non_ascii_chars() {
             ch as u32
         );
     }
+}
+
+#[test]
+fn ruler_tool_code_and_annotation_mechanics() {
+    assert_eq!(Tool::from_code(Tool::Ruler.code()), Tool::Ruler);
+
+    let mut ann = Annotation::Ruler {
+        start: Pos2::new(20.0, 40.0),
+        end: Pos2::new(120.0, 40.0),
+        color: Color32::from_rgb(255, 80, 80),
+        font_size: ruler_font_size_for_thickness(5.0),
+        label: "100 px".to_string(),
+        mode: RulerMode::Pixels,
+    };
+
+    assert_eq!(ann.control_points(), vec![Pos2::new(20.0, 40.0), Pos2::new(120.0, 40.0)]);
+    assert!(ann.hit_test(Pos2::new(70.0, 40.0)));
+    assert!(ann.hit_test(Pos2::new(20.0, 40.0)));
+    assert!(!ann.hit_test(Pos2::new(200.0, 200.0)));
+
+    ann.move_control_point(1, Pos2::new(220.0, 40.0));
+    assert_eq!(ann.control_points()[1], Pos2::new(220.0, 40.0));
+
+    ann.apply_thickness(15.0);
+    if let Annotation::Ruler { font_size, .. } = &ann {
+        assert_eq!(*font_size, ruler_font_size_for_thickness(15.0));
+    } else {
+        panic!("expected Ruler");
+    }
+
+    ann.translate(Vec2::new(10.0, -5.0));
+    assert_eq!(ann.control_points(), vec![Pos2::new(30.0, 35.0), Pos2::new(230.0, 35.0)]);
+}
+
+#[test]
+fn format_ruler_label_and_calibration_parser() {
+    assert_eq!(
+        format_ruler_label(123.6, 3.25, &RulerMode::Pixels, 2, "мм", "см", "in"),
+        "124 px"
+    );
+    assert_eq!(
+        format_ruler_label(123.6, 3.256, &RulerMode::Millimeters, 1, "мм", "см", "in"),
+        "32.6 мм"
+    );
+    assert_eq!(
+        format_ruler_label(123.6, 3.256, &RulerMode::Centimeters, 1, "мм", "см", "in"),
+        "3.3 см"
+    );
+    assert_eq!(
+        format_ruler_label(123.6, 3.256, &RulerMode::Centimeters, 0, "mm", "cm", "in"),
+        "3 cm"
+    );
+    assert_eq!(
+        format_ruler_label(123.6, 5.08, &RulerMode::Inches, 2, "mm", "cm", "in"),
+        "2.00 in"
+    );
+    assert_eq!(
+        format_ruler_label(
+            200.0,
+            0.0,
+            &RulerMode::Calibrated {
+                units_per_px: 0.015,
+                unit: "м".to_string(),
+            },
+            2,
+            "мм",
+            "см",
+            "in",
+        ),
+        "3.00 м"
+    );
+    assert_eq!(
+        format_ruler_label(
+            200.0,
+            0.0,
+            &RulerMode::Calibrated {
+                units_per_px: 0.015,
+                unit: String::new(),
+            },
+            1,
+            "mm",
+            "cm",
+            "in",
+        ),
+        "3.0"
+    );
+
+    assert_eq!(parse_calibration_input(""), CalibrationParse::Reset);
+    assert_eq!(parse_calibration_input("0"), CalibrationParse::Reset);
+    assert_eq!(parse_calibration_input("0.0 см"), CalibrationParse::Reset);
+    assert_eq!(parse_calibration_input("abc"), CalibrationParse::Invalid);
+    assert_eq!(
+        parse_calibration_input("3"),
+        CalibrationParse::Value {
+            value: 3.0,
+            unit: String::new(),
+        }
+    );
+    assert_eq!(
+        parse_calibration_input("3,5 м"),
+        CalibrationParse::Value {
+            value: 3.5,
+            unit: "м".to_string(),
+        }
+    );
+    assert_eq!(
+        parse_calibration_input("12.25mm"),
+        CalibrationParse::Value {
+            value: 12.25,
+            unit: "mm".to_string(),
+        }
+    );
+}
+
+#[test]
+fn compute_ruler_label_rect_auto_attaches_inside_bounds() {
+    let bounds = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(400.0, 300.0));
+
+    // Horizontal line near top edge -> must flip to Bottom so it stays inside bounds
+    let top_line_pill = compute_ruler_label_rect(
+        Pos2::new(100.0, 10.0),
+        Pos2::new(300.0, 10.0),
+        "200 px",
+        16.0,
+        bounds,
+    );
+    assert!(bounds.contains_rect(top_line_pill), "pill {top_line_pill:?} escaped {bounds:?}");
+    assert!(top_line_pill.top() > 10.0, "expected Bottom placement, got {top_line_pill:?}");
+
+    // Horizontal line in center -> prefers Top
+    let mid_line_pill = compute_ruler_label_rect(
+        Pos2::new(100.0, 150.0),
+        Pos2::new(300.0, 150.0),
+        "200 px",
+        16.0,
+        bounds,
+    );
+    assert!(bounds.contains_rect(mid_line_pill));
+    assert!(mid_line_pill.bottom() < 150.0, "expected Top placement, got {mid_line_pill:?}");
+
+    // Vertical line near right edge -> must flip to Left
+    let right_line_pill = compute_ruler_label_rect(
+        Pos2::new(390.0, 50.0),
+        Pos2::new(390.0, 250.0),
+        "200 px",
+        16.0,
+        bounds,
+    );
+    assert!(bounds.contains_rect(right_line_pill));
+    assert!(right_line_pill.right() < 390.0, "expected Left placement, got {right_line_pill:?}");
+}
+
+#[test]
+fn render_export_draws_ruler_crosshairs_line_and_label() {
+    let mut bg = RgbaImage::from_pixel(240, 160, image::Rgba([20, 20, 20, 255]));
+    for y in 0..160u32 {
+        for x in 0..240u32 {
+            if ((x / 4) + (y / 4)) % 2 == 0 {
+                bg.put_pixel(x, y, image::Rgba([80, 90, 110, 255]));
+            }
+        }
+    }
+    let sel = Rect::from_min_max(Pos2::ZERO, Pos2::new(240.0, 160.0));
+    let ruler = Annotation::Ruler {
+        start: Pos2::new(40.0, 80.0),
+        end: Pos2::new(200.0, 80.0),
+        color: Color32::from_rgb(80, 240, 180),
+        font_size: 16.0,
+        label: "160 px".to_string(),
+        mode: RulerMode::Pixels,
+    };
+    let out = render_export(&bg, sel, 1.0, &[ruler]);
+    let changed = out
+        .pixels()
+        .zip(bg.pixels())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(changed > 200, "expected ruler line, crosshairs, blur and text pixels, got {changed}");
+}
+
+#[test]
+fn paint_ruler_works_with_base_proportional_fonts_only() {
+    let ctx = egui::Context::default();
+    crate::render::configure_egui_dark_fonts(&ctx);
+    let bounds = Rect::from_min_max(Pos2::ZERO, Pos2::new(320.0, 200.0));
+    let ruler = [Annotation::Ruler {
+        start: Pos2::new(40.0, 100.0),
+        end: Pos2::new(240.0, 100.0),
+        color: Color32::from_rgb(80, 240, 180),
+        font_size: 17.0,
+        label: "200 px".to_string(),
+        mode: RulerMode::Pixels,
+    }];
+    let empty_blurs = std::collections::HashMap::new();
+    let full_output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(bounds),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_annotations(
+                    ui.painter(),
+                    &ruler,
+                    None,
+                    None,
+                    Vec2::ZERO,
+                    1.0,
+                    &empty_blurs,
+                    Color32::from_rgb(94, 234, 212),
+                    None,
+                    bounds,
+                );
+            });
+        },
+    );
+    let clipped = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+    assert!(!clipped.is_empty());
 }

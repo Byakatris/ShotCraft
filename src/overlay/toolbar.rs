@@ -249,9 +249,9 @@ pub(super) fn draw_floating_toolbar(
     let is_vert = shared.toolbar_layout == ToolbarLayout::Vertical;
     let grip_pad = 10.0;
     let (bar_w, bar_h) = if is_vert {
-        (96.0, 596.0 + grip_pad)
+        (96.0, 632.0 + grip_pad)
     } else {
-        (629.0 + grip_pad, 84.0)
+        (666.0 + grip_pad, 84.0)
     };
 
     let (default_x, default_y) = if is_vert {
@@ -361,6 +361,7 @@ pub(super) fn draw_floating_toolbar(
             let tip_ellipse = Strings::with_mod(t.tool_ellipse);
             let tip_rect = Strings::with_mod(t.tool_rect);
             let tip_blur = Strings::with_mod(t.tool_blur);
+            let tip_ruler = Strings::with_mod(t.tool_ruler);
 
             let tools: Vec<ToolEntry<'_>> = vec![
                 (Tool::Move, "t_move", t.tool_move, ToolIconKind::Static(icons::draw_move_icon)),
@@ -374,6 +375,7 @@ pub(super) fn draw_floating_toolbar(
                 (Tool::Step, "t_step", t.tool_step, ToolIconKind::Static(icons::draw_step_icon)),
                 (Tool::Blur, "t_blur", &tip_blur, ToolIconKind::Mod(icons::draw_blur_icon)),
                 (Tool::Ocr, "t_ocr", t.tool_ocr, ToolIconKind::Static(icons::draw_ocr_icon)),
+                (Tool::Ruler, "t_ruler", &tip_ruler, ToolIconKind::Mod(icons::draw_ruler_icon)),
             ];
 
             let prev_color_pos = shared.tools.color_pos;
@@ -426,7 +428,7 @@ pub(super) fn draw_floating_toolbar(
                                 ui.spacing_mut().item_spacing.y = 10.0;
                                 let (col, c_drag) = m3_color_slider_vertical(
                                     ui,
-                                    376.0,
+                                    412.0,
                                     &mut shared.tools.color_pos,
                                     t.slider_color,
                                     &shared.theme,
@@ -533,18 +535,40 @@ pub(super) fn draw_floating_toolbar(
                 if thick_changed {
                     ann.apply_thickness(shared.tools.thickness);
                 }
-                let affects_blur = shared
-                    .annotations
-                    .iter()
-                    .skip(idx)
-                    .any(|a| matches!(a, Annotation::Blur { .. } | Annotation::Text { .. }));
-                if affects_blur {
+                let is_self_blur = matches!(
+                    ann,
+                    Annotation::Blur { .. } | Annotation::Text { .. } | Annotation::Ruler { .. }
+                );
+                let is_blur_ann = matches!(ann, Annotation::Blur { .. });
+                let self_blur_dirty = thick_changed && is_self_blur;
+                let later_blur_dirty = !is_blur_ann
+                    && shared
+                        .annotations
+                        .iter()
+                        .skip(idx + 1)
+                        .any(|a| {
+                            matches!(
+                                a,
+                                Annotation::Blur { .. }
+                                    | Annotation::Text { .. }
+                                    | Annotation::Ruler { .. }
+                            )
+                        });
+                if self_blur_dirty || later_blur_dirty {
+                    let rebake_from = if self_blur_dirty { idx } else { idx + 1 };
                     if slider_dragging {
-                        shared.blur.defer_blur_idx = Some(idx);
-                        shared.blur.pending_blur_rebake = Some(idx);
+                        if self_blur_dirty {
+                            shared.blur.defer_blur_idx = Some(idx);
+                        }
+                        shared.blur.pending_blur_rebake = Some(
+                            shared
+                                .blur
+                                .pending_blur_rebake
+                                .map_or(rebake_from, |prev| prev.min(rebake_from)),
+                        );
                     } else {
                         shared.blur.clear_deferred();
-                        shared.rebake_blurs_from(idx);
+                        shared.rebake_blurs_from(rebake_from);
                     }
                 }
             }
@@ -592,6 +616,7 @@ fn render_tool_and_action_buttons(
         };
         if resp.clicked() {
             shared.commit_pending_text();
+            shared.cancel_pending_ruler_cal();
             shared.tools.active_tool = tool;
             if tool == Tool::Ocr {
                 shared.ocr.error = None;
@@ -867,6 +892,192 @@ pub(super) fn draw_ocr_floating_ui(
         });
     if clicked {
         shared.copy_selected_ocr_text();
+        ctx.request_repaint();
+    }
+}
+
+pub(super) fn draw_ruler_calibration_popup(
+    ctx: &egui::Context,
+    shared: &mut OverlayShared,
+    local_rect: Rect,
+    toolbar_rect: Option<Rect>,
+    offset: Vec2,
+    view_scale: f32,
+) {
+    let (mid_global, px_len, just_opened, invalid_input) = match &shared.input.pending_ruler_cal {
+        Some(cal) => (
+            Pos2::new((cal.start.x + cal.end.x) * 0.5, (cal.start.y + cal.end.y) * 0.5),
+            cal.px_len,
+            cal.just_opened,
+            cal.invalid_input,
+        ),
+        None => return,
+    };
+
+    let shifted = mid_global + offset;
+    let mid_local = Pos2::new(shifted.x * view_scale, shifted.y * view_scale);
+    if !local_rect.contains(mid_local) {
+        return;
+    }
+
+    let t = Strings::for_lang(shared.lang);
+    let pop_w = 228.0;
+    let pop_h = 84.0;
+    let min_x = (mid_local.x - pop_w * 0.5).clamp(12.0, (local_rect.max.x - pop_w - 12.0).max(12.0));
+    let min_y = if mid_local.y + 18.0 + pop_h <= local_rect.max.y - 12.0 {
+        mid_local.y + 18.0
+    } else {
+        (mid_local.y - pop_h - 18.0).clamp(12.0, (local_rect.max.y - pop_h - 12.0).max(12.0))
+    };
+    let pop_rect = Rect::from_min_size(Pos2::new(min_x.round(), min_y.round()), Vec2::new(pop_w, pop_h));
+
+    let mut should_commit = false;
+    let mut should_cancel = false;
+
+    egui::Area::new(egui::Id::new("ruler_calibration_popup"))
+        .fixed_pos(pop_rect.min)
+        .constrain(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            draw_m3_panel(ui.painter(), pop_rect, 12.0, &shared.theme);
+            let inner = pop_rect.shrink2(Vec2::new(10.0, 8.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(
+                    egui::RichText::new(format!("{}  ({} px)", t.ruler_cal_title, px_len.round() as u32))
+                        .size(11.5)
+                        .color(with_alpha(shared.theme.on_surface, 190)),
+                );
+
+                let stroke_col = if invalid_input {
+                    Color32::from_rgb(240, 100, 100)
+                } else {
+                    shared.theme.accent
+                };
+                egui::Frame::NONE
+                    .fill(shared.theme.surface_container_high)
+                    .stroke(Stroke::new(1.3_f32, stroke_col))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(inner.width() - 16.0);
+                        if let Some(cal) = &mut shared.input.pending_ruler_cal {
+                            cal.just_opened = false;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut cal.buf)
+                                    .desired_width(inner.width() - 16.0)
+                                    .font(egui::FontId::proportional(13.5))
+                                    .text_color(shared.theme.on_surface)
+                                    .frame(false),
+                            );
+                            if resp.changed() {
+                                cal.invalid_input = false;
+                            }
+                            if just_opened {
+                                resp.request_focus();
+                            }
+                        }
+                    });
+
+                ui.label(
+                    egui::RichText::new(t.ruler_cal_hint)
+                        .size(10.5)
+                        .color(with_alpha(shared.theme.on_surface, 150)),
+                );
+            });
+        });
+
+    let clicked_outside = !just_opened
+        && ctx.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer.interact_pos().is_some_and(|p| {
+                    !pop_rect.contains(p) && toolbar_rect.is_none_or(|tb| !tb.contains(p))
+                })
+        });
+    if clicked_outside {
+        let is_empty = shared
+            .input
+            .pending_ruler_cal
+            .as_ref()
+            .is_some_and(|c| c.buf.trim().is_empty());
+        if is_empty {
+            should_cancel = true;
+        } else {
+            should_commit = true;
+        }
+    }
+
+    if should_commit {
+        shared.commit_pending_ruler_cal();
+    } else if should_cancel {
+        shared.cancel_pending_ruler_cal();
+    }
+}
+
+pub(super) fn draw_ruler_cal_status_pill(
+    ctx: &egui::Context,
+    shared: &mut OverlayShared,
+    local_rect: Rect,
+    toolbar_rect: Option<Rect>,
+) {
+    if shared.tools.active_tool != Tool::Ruler
+        || shared.input.mode != super::Mode::Annotating
+        || shared.input.pending_ruler_cal.is_some()
+    {
+        return;
+    }
+    let Some(cal) = &shared.tools.ruler_calibration else {
+        return;
+    };
+
+    let t = Strings::for_lang(shared.lang);
+    let label = if cal.unit.is_empty() {
+        format!("{}  •  {}", t.ruler_cal_active, t.ruler_cal_reset)
+    } else {
+        format!("{} ({})  •  {}", t.ruler_cal_active, cal.unit, t.ruler_cal_reset)
+    };
+    let w = (label.chars().count() as f32 * 7.2 + 28.0).clamp(132.0, 280.0);
+    let h = 28.0;
+    let (x, y) = if let Some(tb) = toolbar_rect {
+        let cx = (tb.center().x - w * 0.5).clamp(12.0, (local_rect.max.x - w - 12.0).max(12.0));
+        let cy = if tb.top() > h + 18.0 {
+            tb.top() - h - 8.0
+        } else {
+            (tb.bottom() + 8.0).clamp(12.0, (local_rect.max.y - h - 12.0).max(12.0))
+        };
+        (cx, cy)
+    } else {
+        ((local_rect.center().x - w * 0.5).max(12.0), 14.0)
+    };
+    let pos = Pos2::new(x, y);
+    let mut reset_clicked = false;
+    egui::Area::new(egui::Id::new("ruler_cal_status_pill"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let r = Rect::from_min_size(pos, Vec2::new(w, h));
+            let resp = ui.interact(r, egui::Id::new("ruler_cal_reset_btn"), egui::Sense::click());
+            draw_m3_panel(ui.painter(), r, 9.0, &shared.theme);
+            if resp.hovered() {
+                ui.painter().rect_filled(
+                    r.shrink(1.0),
+                    CornerRadius::same(8),
+                    with_alpha(shared.theme.accent, 34),
+                );
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            ui.painter().text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                &label,
+                egui::FontId::proportional(12.0),
+                shared.theme.accent,
+            );
+            reset_clicked = resp.clicked();
+        });
+    if reset_clicked {
+        shared.tools.ruler_calibration = None;
+        ctx.request_repaint();
     }
 }
 
@@ -906,6 +1117,11 @@ pub(super) fn compute_pending_editor_metrics(
     view_scale: f32,
 ) -> Option<(PendingEditorMetrics, Rect)> {
     let pending = shared.input.pending_text.as_ref()?;
+    let shifted = pending.pos + offset;
+    let local_pt = Pos2::new(shifted.x * view_scale, shifted.y * view_scale);
+    if !local_rect.contains(local_pt) {
+        return None;
+    }
     let (font_size, edit_font, orig_wrap) = match &pending.original {
         Some((_, Annotation::Text { size, font, box_size, .. })) => {
             (*size, *font, box_size.map(|s| s.x))

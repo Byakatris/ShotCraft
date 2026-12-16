@@ -8,9 +8,10 @@ use crate::material::draw_rounded_texture_uv;
 use crate::render::MarkerGlState;
 
 use super::{
-    callout_anchor, compute_arrow_geometry, contrasting_fg, dash_params, ellipse_points,
-    rect_corner_radius, sample_dashed_polyline, smooth_chaikin, text_blur_rect,
-    text_box_and_content_rects, Annotation, MARKER_ALPHA, MARKER_WIDTH_MULT, TEXT_BG_RADIUS,
+    callout_anchor, compute_arrow_geometry, compute_ruler_label_rect, contrasting_fg, dash_params,
+    ellipse_points, rect_corner_radius, sample_dashed_polyline, smooth_chaikin, text_blur_rect,
+    text_box_and_content_rects, Annotation, MARKER_ALPHA, MARKER_WIDTH_MULT, RULER_CROSS_HALF,
+    RULER_LINE_WIDTH, RULER_PILL_RADIUS, TEXT_BG_RADIUS,
 };
 
 fn emit_aa_disc(
@@ -173,8 +174,8 @@ fn emit_aa_segment(
 }
 
 /// Tessellate polylines into seamless anti-aliased stadium/capsule geometry (`[x, y, coverage]`, triangle indices, and bounding rect).
-pub(crate) fn tessellate_polylines_aa(
-    polylines: &[Vec<Pos2>],
+pub(crate) fn tessellate_polylines_aa<S: AsRef<[Pos2]>>(
+    polylines: &[S],
     width: f32,
     round_caps: bool,
     feather_px: f32,
@@ -197,7 +198,8 @@ pub(crate) fn tessellate_polylines_aa(
     let cap_arc_segs = ((r_out * 0.65).ceil() as usize).clamp(8, 20);
     let join_arc_segs = ((r_out * 0.35).ceil() as usize).clamp(4, 10);
 
-    for pts in polylines {
+    for pts_ref in polylines {
+        let pts = pts_ref.as_ref();
         if pts.is_empty() {
             continue;
         }
@@ -301,6 +303,7 @@ pub fn paint_annotations(
     blur_patches: &HashMap<usize, TextureId>,
     accent: Color32,
     marker_gl: Option<&Arc<Mutex<MarkerGlState>>>,
+    label_bounds: Rect,
 ) {
     let map_pt = |p: Pos2| -> Pos2 {
         let s = p + offset;
@@ -443,13 +446,22 @@ pub fn paint_annotations(
                 dashed,
             } => {
                 let lw = *thickness * view_scale;
-                let polylines = if *dashed {
+                let local_bounds = map_rect(ann.bounding_rect()).expand(lw + 4.0);
+                if !local_bounds.intersects(clip_rect) && selected_idx != Some(idx) {
+                    continue;
+                }
+                if *dashed {
                     let (dash_len, gap_len) = dash_params(*thickness, false);
-                    sample_dashed_polyline(&[*start, *end], dash_len, gap_len)
+                    let polylines = sample_dashed_polyline(&[*start, *end], dash_len, gap_len);
+                    paint_polyline_group(painter, polylines, &map_pt, lw, *color, true);
                 } else {
-                    vec![vec![*start, *end]]
-                };
-                paint_polyline_group(painter, polylines, &map_pt, lw, *color, true);
+                    let segs = [[map_pt(*start), map_pt(*end)]];
+                    let feather_px = 1.0 / painter.ctx().pixels_per_point().max(1.0);
+                    let (verts, indices, _) = tessellate_polylines_aa(&segs, lw, true, feather_px);
+                    if !verts.is_empty() && !indices.is_empty() {
+                        painter.add(egui::Shape::mesh(mesh_from_cov_verts(&verts, &indices, *color)));
+                    }
+                }
             }
             Annotation::Arrow {
                 start,
@@ -458,6 +470,11 @@ pub fn paint_annotations(
                 thickness,
                 dashed,
             } => {
+                let lw = *thickness * view_scale;
+                let local_bounds = map_rect(ann.bounding_rect()).expand(lw * 2.0 + 16.0);
+                if !local_bounds.intersects(clip_rect) && selected_idx != Some(idx) {
+                    continue;
+                }
                 if *dashed {
                     let (dash_len, gap_len) = dash_params(*thickness, false);
                     draw_egui_arrow_dashed(
@@ -601,6 +618,80 @@ pub fn paint_annotations(
                     egui::FontId::proportional((rad * 1.05).max(11.0)),
                     text_color,
                 );
+            }
+            Annotation::Ruler {
+                start,
+                end,
+                color,
+                font_size,
+                label,
+                ..
+            } => {
+                let lw = RULER_LINE_WIDTH * view_scale;
+                let h = RULER_CROSS_HALF;
+                let pill_global = (!label.is_empty()).then(|| {
+                    compute_ruler_label_rect(*start, *end, label, *font_size, label_bounds)
+                });
+                let mut gbounds = Rect::from_two_pos(*start, *end).expand(h + 4.0);
+                if let Some(pg) = pill_global {
+                    gbounds = gbounds.union(pg);
+                }
+                if !map_rect(gbounds).expand(4.0).intersects(clip_rect) && selected_idx != Some(idx)
+                {
+                    continue;
+                }
+                let segs = [
+                    [map_pt(*start), map_pt(*end)],
+                    [
+                        map_pt(Pos2::new(start.x - h, start.y)),
+                        map_pt(Pos2::new(start.x + h, start.y)),
+                    ],
+                    [
+                        map_pt(Pos2::new(start.x, start.y - h)),
+                        map_pt(Pos2::new(start.x, start.y + h)),
+                    ],
+                    [
+                        map_pt(Pos2::new(end.x - h, end.y)),
+                        map_pt(Pos2::new(end.x + h, end.y)),
+                    ],
+                    [
+                        map_pt(Pos2::new(end.x, end.y - h)),
+                        map_pt(Pos2::new(end.x, end.y + h)),
+                    ],
+                ];
+                let feather_px = 1.0 / painter.ctx().pixels_per_point().max(1.0);
+                let (verts, indices, _) = tessellate_polylines_aa(&segs, lw, true, feather_px);
+                if !verts.is_empty() && !indices.is_empty() {
+                    painter.add(egui::Shape::mesh(mesh_from_cov_verts(&verts, &indices, *color)));
+                }
+                if let Some(pill_global) = pill_global {
+                    let pill_local = map_rect(pill_global);
+                    let cr = RULER_PILL_RADIUS * view_scale;
+                    if !skip_baked && let Some(&patch_tex) = blur_patches.get(&idx) {
+                        draw_rounded_texture_uv(
+                            painter,
+                            patch_tex,
+                            pill_global.size(),
+                            Rect::from_min_size(Pos2::ZERO, pill_global.size()),
+                            pill_local,
+                            cr,
+                            Color32::WHITE,
+                        );
+                    } else {
+                        painter.rect_filled(
+                            pill_local,
+                            cr,
+                            Color32::from_rgba_unmultiplied(14, 18, 28, 125),
+                        );
+                    }
+                    painter.text(
+                        pill_local.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(*font_size * view_scale),
+                        *color,
+                    );
+                }
             }
         }
 

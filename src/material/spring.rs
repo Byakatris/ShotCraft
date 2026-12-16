@@ -113,8 +113,8 @@ pub fn spring_animate(
     if !target.is_finite() {
         return 0.0;
     }
-    let now = Instant::now();
     let Some(mut state) = ctx.data(|d| d.get_temp::<SpringState>(id)) else {
+        let now = Instant::now();
         ctx.data_mut(|d| {
             d.insert_temp(
                 id,
@@ -133,13 +133,14 @@ pub fn spring_animate(
         if (target - state.x).abs() < 0.0008 {
             return target;
         }
-        state.last_t = now;
+        state.last_t = Instant::now();
         state.settled = false;
         ctx.data_mut(|d| d.insert_temp(id, state));
         ctx.request_repaint();
         return state.x;
     }
 
+    let now = Instant::now();
     let raw_dt = now.saturating_duration_since(state.last_t).as_secs_f32();
     if raw_dt < 1e-6 {
         ctx.request_repaint();

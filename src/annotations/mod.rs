@@ -25,6 +25,9 @@ pub(crate) const MARKER_ALPHA: u8 = 105;
 pub(crate) const MARKER_WIDTH_MULT: f32 = 3.8;
 pub(crate) const TEXT_BG_RADIUS: f32 = 8.0;
 pub(crate) const ARROW_HEAD_HALF_WIDTH_RATIO: f32 = 0.62;
+pub(crate) const RULER_LINE_WIDTH: f32 = 1.6;
+pub(crate) const RULER_CROSS_HALF: f32 = 6.5;
+pub(crate) const RULER_PILL_RADIUS: f32 = 7.0;
 
 #[derive(Clone)]
 pub struct PositionedLine {
@@ -82,6 +85,7 @@ pub enum Tool {
     Step,
     Blur,
     Ocr,
+    Ruler,
 }
 
 impl Tool {
@@ -99,6 +103,7 @@ impl Tool {
             Self::Step => "step",
             Self::Blur => "blur",
             Self::Ocr => "ocr",
+            Self::Ruler => "ruler",
         }
     }
 
@@ -115,6 +120,7 @@ impl Tool {
             "step" => Self::Step,
             "blur" => Self::Blur,
             "ocr" => Self::Ocr,
+            "ruler" => Self::Ruler,
             _ => Self::Arrow,
         }
     }
@@ -194,6 +200,18 @@ impl TextPlacement {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum RulerMode {
+    Pixels,
+    Millimeters,
+    Centimeters,
+    Inches,
+    Calibrated {
+        units_per_px: f32,
+        unit: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Annotation {
     Pen {
         points: Vec<Pos2>,
@@ -254,6 +272,14 @@ pub enum Annotation {
         rect: Rect,
         radius: f32,
         pixelate: bool,
+    },
+    Ruler {
+        start: Pos2,
+        end: Pos2,
+        color: Color32,
+        font_size: f32,
+        label: String,
+        mode: RulerMode,
     },
 }
 
@@ -318,6 +344,20 @@ impl Annotation {
                 Rect::from_center_size(*pos, Vec2::splat(*radius * 2.0 + 4.0))
             }
             Self::Blur { rect, .. } => *rect,
+            Self::Ruler {
+                start,
+                end,
+                font_size,
+                label,
+                ..
+            } => {
+                let mut r = Rect::from_two_pos(*start, *end).expand(RULER_CROSS_HALF + 4.0);
+                if !label.is_empty() {
+                    let pill = compute_ruler_label_rect(*start, *end, label, *font_size, Rect::EVERYTHING);
+                    r = r.union(pill.expand(4.0));
+                }
+                r
+            }
         }
     }
 
@@ -325,6 +365,27 @@ impl Annotation {
         match self {
             Self::Line { start, end, .. } | Self::Arrow { start, end, .. } => {
                 dist_to_segment(p, *start, *end) <= 12.0
+            }
+            Self::Ruler {
+                start,
+                end,
+                font_size,
+                label,
+                ..
+            } => {
+                if dist_to_segment(p, *start, *end) <= 12.0
+                    || p.distance(*start) <= 12.0
+                    || p.distance(*end) <= 12.0
+                {
+                    return true;
+                }
+                if !label.is_empty() {
+                    let pill = compute_ruler_label_rect(*start, *end, label, *font_size, Rect::EVERYTHING);
+                    if pill.expand(4.0).contains(p) {
+                        return true;
+                    }
+                }
+                false
             }
             Self::Pen {
                 points, thickness, ..
@@ -375,7 +436,9 @@ impl Annotation {
                     *pt += delta;
                 }
             }
-            Self::Line { start, end, .. } | Self::Arrow { start, end, .. } => {
+            Self::Line { start, end, .. }
+            | Self::Arrow { start, end, .. }
+            | Self::Ruler { start, end, .. } => {
                 *start += delta;
                 *end += delta;
             }
@@ -466,13 +529,25 @@ impl Annotation {
                 sc(&mut rect.max);
                 *radius *= factor;
             }
+            Self::Ruler {
+                start,
+                end,
+                font_size,
+                ..
+            } => {
+                sc(start);
+                sc(end);
+                *font_size *= factor;
+            }
         }
     }
 
-    /// Control handles: 2 endpoints for Line/Arrow, 4 corners for Rect/Ellipse/Blur, and 2 independent points (text card + arrow tip) for Text callouts.
+    /// Control handles: 2 endpoints for Line/Arrow/Ruler, 4 corners for Rect/Ellipse/Blur, and 2 independent points (text card + arrow tip) for Text callouts.
     pub fn control_points(&self) -> Vec<Pos2> {
         match self {
-            Self::Line { start, end, .. } | Self::Arrow { start, end, .. } => vec![*start, *end],
+            Self::Line { start, end, .. }
+            | Self::Arrow { start, end, .. }
+            | Self::Ruler { start, end, .. } => vec![*start, *end],
             Self::Rect { rect, .. } | Self::Ellipse { rect, .. } | Self::Blur { rect, .. } => {
                 vec![
                     rect.left_top(),
@@ -512,7 +587,9 @@ impl Annotation {
 
     pub fn move_control_point(&mut self, handle_idx: usize, new_pos: Pos2) {
         match self {
-            Self::Line { start, end, .. } | Self::Arrow { start, end, .. } => {
+            Self::Line { start, end, .. }
+            | Self::Arrow { start, end, .. }
+            | Self::Ruler { start, end, .. } => {
                 if handle_idx == 0 {
                     *start = new_pos;
                 } else if handle_idx == 1 {
@@ -598,7 +675,8 @@ impl Annotation {
             | Self::Text { color, .. }
             | Self::Ellipse { color, .. }
             | Self::Rect { color, .. }
-            | Self::Step { color, .. } => *color = new_color,
+            | Self::Step { color, .. }
+            | Self::Ruler { color, .. } => *color = new_color,
             Self::Blur { .. } => {}
         }
     }
@@ -623,8 +701,200 @@ impl Annotation {
             Self::Blur { radius, .. } => {
                 *radius = blur_radius_for_thickness(new_t);
             }
+            Self::Ruler { font_size, .. } => {
+                *font_size = ruler_font_size_for_thickness(new_t);
+            }
         }
     }
+}
+
+pub fn ruler_font_size_for_thickness(thickness: f32) -> f32 {
+    (10.0 + thickness * 1.4).clamp(11.0, 38.0)
+}
+
+pub fn ruler_blur_radius(font_size: f32) -> f32 {
+    (font_size * 0.75 + 6.0).clamp(12.0, 26.0)
+}
+
+pub(crate) fn compute_ruler_label_layout(
+    start: Pos2,
+    end: Pos2,
+    label: &str,
+    font_size: f32,
+    bounds: Rect,
+) -> (Rect, f32, f32) {
+    let text_w = measure_line_width(label, font_size, TextFont::Roboto).max(font_size * 0.6);
+    let text_h = text_line_height(font_size, TextFont::Roboto);
+    let pad_x = (font_size * 0.32).clamp(6.0, 12.0);
+    let pad_y = (font_size * 0.20).clamp(4.0, 8.0);
+    let pill_w = text_w + pad_x * 2.0;
+    let pill_h = text_h + pad_y * 2.0;
+    let sz = Vec2::new(pill_w, pill_h);
+    let mid = Pos2::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
+    let gap = 8.0;
+
+    #[derive(Clone, Copy)]
+    enum Side {
+        Top,
+        Bottom,
+        Right,
+        Left,
+    }
+
+    let make_rect = |side: Side| -> Rect {
+        match side {
+            Side::Top => Rect::from_center_size(Pos2::new(mid.x, mid.y - gap - pill_h * 0.5), sz),
+            Side::Bottom => Rect::from_center_size(Pos2::new(mid.x, mid.y + gap + pill_h * 0.5), sz),
+            Side::Right => Rect::from_center_size(Pos2::new(mid.x + gap + pill_w * 0.5, mid.y), sz),
+            Side::Left => Rect::from_center_size(Pos2::new(mid.x - gap - pill_w * 0.5, mid.y), sz),
+        }
+    };
+
+    let horizontal = (end.x - start.x).abs() >= (end.y - start.y).abs();
+    let order = if horizontal {
+        [Side::Top, Side::Bottom, Side::Right, Side::Left]
+    } else {
+        [Side::Right, Side::Left, Side::Top, Side::Bottom]
+    };
+
+    if !bounds.is_finite() || !bounds.is_positive() {
+        return (make_rect(order[0]), text_w, text_h);
+    }
+
+    let safe = if bounds.width() > 16.0 && bounds.height() > 16.0 {
+        bounds.shrink(4.0)
+    } else {
+        bounds
+    };
+
+    for side in order {
+        let cand = make_rect(side);
+        if safe.contains_rect(cand) {
+            return (cand, text_w, text_h);
+        }
+    }
+
+    for side in order {
+        let cand = make_rect(side);
+        let primary_ok = match side {
+            Side::Top => cand.top() >= safe.top() && cand.bottom() <= safe.bottom(),
+            Side::Bottom => cand.bottom() <= safe.bottom() && cand.top() >= safe.top(),
+            Side::Right => cand.right() <= safe.right() && cand.left() >= safe.left(),
+            Side::Left => cand.left() >= safe.left() && cand.right() <= safe.right(),
+        };
+        if primary_ok {
+            let min_x = cand
+                .min
+                .x
+                .clamp(safe.left(), (safe.right() - pill_w).max(safe.left()));
+            let min_y = cand
+                .min
+                .y
+                .clamp(safe.top(), (safe.bottom() - pill_h).max(safe.top()));
+            return (Rect::from_min_size(Pos2::new(min_x, min_y), sz), text_w, text_h);
+        }
+    }
+
+    let first = make_rect(order[0]);
+    let min_x = first
+        .min
+        .x
+        .clamp(safe.left(), (safe.right() - pill_w).max(safe.left()));
+    let min_y = first
+        .min
+        .y
+        .clamp(safe.top(), (safe.bottom() - pill_h).max(safe.top()));
+    (Rect::from_min_size(Pos2::new(min_x, min_y), sz), text_w, text_h)
+}
+
+/// Auto-place the ruler measurement badge around the segment midpoint (Top/Bottom/Right/Left)
+/// so it avoids overlapping the line and stays inside `bounds` (selection or screen rect).
+pub fn compute_ruler_label_rect(
+    start: Pos2,
+    end: Pos2,
+    label: &str,
+    font_size: f32,
+    bounds: Rect,
+) -> Rect {
+    compute_ruler_label_layout(start, end, label, font_size, bounds).0
+}
+
+/// Format ruler measurement text according to mode and decimal precision.
+/// Pixel mode is always whole integers; cm, inch and calibrated modes use `decimals` (0..=4).
+pub fn format_ruler_label(
+    px_len: f32,
+    cm_len: f32,
+    mode: &RulerMode,
+    decimals: u8,
+    mm_unit: &str,
+    cm_unit: &str,
+    in_unit: &str,
+) -> String {
+    let prec = usize::from(decimals.min(4));
+    match mode {
+        RulerMode::Pixels => format!("{} px", px_len.round().max(0.0) as u32),
+        RulerMode::Millimeters => format!("{:.prec$} {}", (cm_len * 10.0).max(0.0), mm_unit),
+        RulerMode::Centimeters => format!("{:.prec$} {}", cm_len.max(0.0), cm_unit),
+        RulerMode::Inches => format!("{:.prec$} {}", (cm_len / 2.54).max(0.0), in_unit),
+        RulerMode::Calibrated { units_per_px, unit } => {
+            let val = (px_len * *units_per_px).max(0.0);
+            if unit.is_empty() {
+                format!("{val:.prec$}")
+            } else {
+                format!("{val:.prec$} {unit}")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CalibrationParse {
+    Reset,
+    Value { value: f32, unit: String },
+    Invalid,
+}
+
+/// Parse user calibration input like `"3"`, `"3.5"`, `"3,5 м"`, `"12mm"`, `""`, or `"0"`.
+pub fn parse_calibration_input(raw: &str) -> CalibrationParse {
+    let s = raw.trim();
+    if s.is_empty() {
+        return CalibrationParse::Reset;
+    }
+
+    let mut num_end = 0usize;
+    let mut seen_digit = false;
+    let mut seen_sep = false;
+    for (idx, ch) in s.char_indices() {
+        if idx == 0 && (ch == '+' || ch == '-') {
+            num_end = idx + ch.len_utf8();
+        } else if ch.is_ascii_digit() {
+            seen_digit = true;
+            num_end = idx + ch.len_utf8();
+        } else if (ch == '.' || ch == ',') && !seen_sep {
+            seen_sep = true;
+            num_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    if !seen_digit {
+        return CalibrationParse::Invalid;
+    }
+
+    let num_str = s[..num_end].replace(',', ".");
+    let Ok(val) = num_str.parse::<f32>() else {
+        return CalibrationParse::Invalid;
+    };
+    if !val.is_finite() {
+        return CalibrationParse::Invalid;
+    }
+    if val <= 0.0 {
+        return CalibrationParse::Reset;
+    }
+
+    let unit: String = s[num_end..].trim().chars().take(16).collect();
+    CalibrationParse::Value { value: val, unit }
 }
 
 pub fn text_font_size_for_thickness(thickness: f32) -> f32 {
@@ -1045,19 +1315,23 @@ pub fn text_box_and_content_rects(
         static LAYOUT_CACHE: RefCell<Vec<(TextLayoutCacheKey, TextLayout)>> = const { RefCell::new(Vec::new()) };
     }
 
-    let key = TextLayoutCacheKey {
-        text: text.to_string(),
-        size_bits: size.to_bits(),
-        placement: placement as u8,
-        font: tf as u8,
-        box_w_bits: box_size.map(|v| v.x.to_bits()),
-        box_h_bits: box_size.map(|v| v.y.to_bits()),
-    };
+    let size_bits = size.to_bits();
+    let placement_u8 = placement as u8;
+    let font_u8 = tf as u8;
+    let box_w_bits = box_size.map(|v| v.x.to_bits());
+    let box_h_bits = box_size.map(|v| v.y.to_bits());
 
     if let Some(mut cached) = LAYOUT_CACHE.with(|cell| {
         cell.borrow()
             .iter()
-            .find(|(k, _)| k == &key)
+            .find(|(k, _)| {
+                k.size_bits == size_bits
+                    && k.placement == placement_u8
+                    && k.font == font_u8
+                    && k.box_w_bits == box_w_bits
+                    && k.box_h_bits == box_h_bits
+                    && k.text == text
+            })
             .map(|(_, v)| v.clone())
     }) {
         let delta = pos.to_vec2();
@@ -1068,6 +1342,15 @@ pub fn text_box_and_content_rects(
         }
         return cached;
     }
+
+    let key = TextLayoutCacheKey {
+        text: text.to_string(),
+        size_bits,
+        placement: placement_u8,
+        font: font_u8,
+        box_w_bits,
+        box_h_bits,
+    };
 
     let layout_zero = text_box_and_content_rects_uncached(Pos2::ZERO, text, size, placement, tf, box_size);
     LAYOUT_CACHE.with(|cell| {

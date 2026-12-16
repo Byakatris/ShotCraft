@@ -1,10 +1,12 @@
-use egui::{Pos2, Rect, Vec2};
-use winit::window::{CursorIcon, Window};
+use egui::{CursorIcon, Pos2, Rect, Vec2};
 
 use crate::annotations::history::AnnotationCommand;
-use crate::annotations::{text_box_and_content_rects, Annotation, TextPlacement, Tool};
+use crate::annotations::{text_box_and_content_rects, Annotation, RulerMode, TextPlacement, Tool};
+use crate::settings::RulerUnit;
 
-use super::{DragAction, Mode, OverlayShared, PendingText, ResizeHandle};
+use super::{
+    DragAction, Mode, OverlayShared, PendingRulerCalibration, PendingText, ResizeHandle,
+};
 
 #[allow(clippy::too_many_arguments)]
 fn place_step_annotation(shared: &mut OverlayShared, pos: Pos2) {
@@ -48,7 +50,6 @@ fn hit_selected_control_point(
 pub(super) fn handle_canvas_pointer(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
-    window: &Window,
     shared: &mut OverlayShared,
     local_rect: Rect,
     virtual_rect: Rect,
@@ -61,7 +62,7 @@ pub(super) fn handle_canvas_pointer(
     let to_global = |p: Pos2| -> Pos2 { (mon_offset + p.to_vec2() * mon_scale).to_pos2() };
 
     if shared.input.mode == Mode::WindowSelect {
-        window.set_cursor(CursorIcon::Pointer);
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
         if let Some(hover_global) = shared.input.hover_pos {
             if let Some(win) = shared.windows.iter().find(|w| w.rect.contains(hover_global)) {
                 shared.input.selection = Some(win.rect);
@@ -78,7 +79,7 @@ pub(super) fn handle_canvas_pointer(
     }
 
     if shared.input.mode == Mode::Selecting {
-        window.set_cursor(CursorIcon::Crosshair);
+        ctx.set_cursor_icon(CursorIcon::Crosshair);
         if resp.drag_started() {
             shared.input.drag_start = ctx
                 .input(|i| i.pointer.press_origin())
@@ -107,6 +108,11 @@ pub(super) fn handle_canvas_pointer(
     }
 
     // Mode::Annotating
+    if shared.input.pending_ruler_cal.is_some() {
+        ctx.set_cursor_icon(CursorIcon::Default);
+        return;
+    }
+
     if shared.tools.active_tool == Tool::Ocr {
         let over_text = shared.input.hover_pos.is_some_and(|hp| {
             shared
@@ -116,11 +122,11 @@ pub(super) fn handle_canvas_pointer(
                 .any(|l| l.rect.expand(4.0).contains(hp))
         });
         if shared.is_ocr_busy() && shared.ocr.lines.is_empty() {
-            window.set_cursor(CursorIcon::Progress);
+            ctx.set_cursor_icon(CursorIcon::Progress);
         } else if over_text || resp.dragged() {
-            window.set_cursor(CursorIcon::Text);
+            ctx.set_cursor_icon(CursorIcon::Text);
         } else {
-            window.set_cursor(CursorIcon::Default);
+            ctx.set_cursor_icon(CursorIcon::Default);
         }
         if resp.triple_clicked()
             && let Some(pos) = resp.interact_pointer_pos().map(to_global)
@@ -315,7 +321,7 @@ pub(super) fn handle_canvas_pointer(
         Tool::Text => CursorIcon::Text,
         _ => CursorIcon::Crosshair,
     };
-    window.set_cursor(cursor);
+    ctx.set_cursor_icon(cursor);
 
     if resp.drag_started() {
         let start_pos = ctx
@@ -409,6 +415,13 @@ pub(super) fn handle_canvas_pointer(
                 Tool::Line | Tool::Arrow | Tool::Ellipse | Tool::Rect => {
                     shared.input.drag_action = Some(DragAction::DrawAnnotation);
                 }
+                Tool::Ruler => {
+                    shared.input.drag_action = Some(if cmd_held {
+                        DragAction::DrawRulerCalibrate
+                    } else {
+                        DragAction::DrawAnnotation
+                    });
+                }
                 Tool::Ocr => {}
             }
         }
@@ -425,7 +438,8 @@ pub(super) fn handle_canvas_pointer(
                     let target_pos = if shift_held {
                         match ann {
                             Annotation::Line { start, end, .. }
-                            | Annotation::Arrow { start, end, .. } => {
+                            | Annotation::Arrow { start, end, .. }
+                            | Annotation::Ruler { start, end, .. } => {
                                 let anchor = if handle_idx == 0 { *end } else { *start };
                                 snap_angle(anchor, curr, snap_deg)
                             }
@@ -450,9 +464,14 @@ pub(super) fn handle_canvas_pointer(
                     };
                     ann.move_control_point(handle_idx, target_pos);
                 }
+                shared.refresh_ruler_label(idx);
                 if matches!(
                     shared.annotations.get(idx),
-                    Some(Annotation::Blur { .. } | Annotation::Text { .. })
+                    Some(
+                        Annotation::Blur { .. }
+                            | Annotation::Text { .. }
+                            | Annotation::Ruler { .. }
+                    )
                 ) {
                     shared.blur.defer_blur_idx = Some(idx);
                     shared.blur.pending_blur_rebake = Some(idx);
@@ -491,7 +510,11 @@ pub(super) fn handle_canvas_pointer(
                 shared.input.drag_action = Some(DragAction::MoveAnnotation { idx, last_pos: curr });
                 if matches!(
                     shared.annotations.get(idx),
-                    Some(Annotation::Blur { .. } | Annotation::Text { .. })
+                    Some(
+                        Annotation::Blur { .. }
+                            | Annotation::Text { .. }
+                            | Annotation::Ruler { .. }
+                    )
                 ) {
                     shared.blur.defer_blur_idx = Some(idx);
                     shared.blur.pending_blur_rebake = Some(idx);
@@ -503,6 +526,24 @@ pub(super) fn handle_canvas_pointer(
                         snap_angle(start, curr, shared.snap_angle_deg as f32)
                     } else {
                         curr
+                    });
+                }
+            }
+            Some(DragAction::DrawRulerCalibrate) => {
+                if let Some(start) = shared.input.drag_start {
+                    let end = if shift_held {
+                        snap_angle(start, curr, shared.snap_angle_deg as f32)
+                    } else {
+                        curr
+                    };
+                    let px_len = shared.measure_segment_px(start, end);
+                    shared.input.in_progress = Some(Annotation::Ruler {
+                        start,
+                        end,
+                        color: shared.tools.active_color,
+                        font_size: shared.ruler_font_size(),
+                        label: format!("{} px → ?", px_len.round() as u32),
+                        mode: RulerMode::Pixels,
                     });
                 }
             }
@@ -604,6 +645,35 @@ pub(super) fn handle_canvas_pointer(
                                 pixelate: cmd_held,
                             });
                         }
+                        Tool::Ruler => {
+                            let end = if shift_held {
+                                snap_angle(start, curr, snap_deg)
+                            } else {
+                                curr
+                            };
+                            let mode = if let Some(cal) = &shared.tools.ruler_calibration {
+                                RulerMode::Calibrated {
+                                    units_per_px: cal.units_per_px,
+                                    unit: cal.unit.clone(),
+                                }
+                            } else {
+                                match shared.ruler_unit {
+                                    RulerUnit::Px => RulerMode::Pixels,
+                                    RulerUnit::Mm => RulerMode::Millimeters,
+                                    RulerUnit::Cm => RulerMode::Centimeters,
+                                    RulerUnit::Inch => RulerMode::Inches,
+                                }
+                            };
+                            let label = shared.format_ruler_for(start, end, &mode);
+                            shared.input.in_progress = Some(Annotation::Ruler {
+                                start,
+                                end,
+                                color: shared.tools.active_color,
+                                font_size: shared.ruler_font_size(),
+                                label,
+                                mode,
+                            });
+                        }
                         _ => {}
                     }
                 }
@@ -613,7 +683,31 @@ pub(super) fn handle_canvas_pointer(
     }
 
     if resp.drag_stopped() {
-        if matches!(shared.input.drag_action, Some(DragAction::TextCallout))
+        if matches!(shared.input.drag_action, Some(DragAction::DrawRulerCalibrate)) {
+            let preview = shared.input.in_progress.take();
+            if let Some(Annotation::Ruler {
+                start,
+                end,
+                color,
+                font_size,
+                ..
+            }) = preview
+            {
+                let px_len = shared.measure_segment_px(start, end);
+                if px_len >= 2.0 {
+                    shared.input.pending_ruler_cal = Some(PendingRulerCalibration {
+                        start,
+                        end,
+                        px_len,
+                        color,
+                        font_size,
+                        buf: String::new(),
+                        just_opened: true,
+                        invalid_input: false,
+                    });
+                }
+            }
+        } else if matches!(shared.input.drag_action, Some(DragAction::TextCallout))
             && let (Some(start), Some(curr)) = (shared.input.drag_start, shared.input.drag_curr)
         {
             let (text_pos, arrow_to, placement) = if start.distance(curr) >= 10.0 {
@@ -679,6 +773,15 @@ pub(super) fn handle_canvas_pointer(
                     }
                     shared.blur.clear_deferred();
                     shared.rebake_blurs_from(0);
+                }
+                DragAction::ResizeSelection { .. }
+                    if shared
+                        .annotations
+                        .iter()
+                        .any(|a| matches!(a, Annotation::Ruler { .. })) =>
+                {
+                    shared.blur.clear_deferred();
+                    shared.rebake_ruler_blurs();
                 }
                 _ => {}
             }
