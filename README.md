@@ -6,7 +6,7 @@
 
 **Ultra-fast, ~1.9 MB cross-platform screenshot & live screen-annotation app in Rust.**
 
-[![Release v0.7.7](https://img.shields.io/badge/release-v0.7.7-5EEAD4?style=flat-square&logo=github&logoColor=white)](https://github.com/Byakatris/ShotCraft/releases/latest)
+[![Release v0.7.8](https://img.shields.io/badge/release-v0.7.8-5EEAD4?style=flat-square&logo=github&logoColor=white)](https://github.com/Byakatris/ShotCraft/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Byakatris/ShotCraft/ci.yml?branch=main&style=flat-square&label=CI%20(macOS%20%7C%20Win%20%7C%20Linux))](https://github.com/Byakatris/ShotCraft/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -14,25 +14,26 @@
 
 ---
 
-## Download `v0.7.7`
+## Download `v0.7.8`
 
 Pick your platform for a direct 1-click installer (or view [all releases](https://github.com/Byakatris/ShotCraft/releases/latest)):
 
 | Platform | Direct Installer | Architecture |
 | :--- | :--- | :--- |
-| **macOS** | [**Download `ShotCraft-v0.7.7.dmg`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.7/ShotCraft-v0.7.7.dmg) | Apple Silicon (`arm64`) |
-| **Windows (x64)** | [**Download `ShotCraft-v0.7.7-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.7/ShotCraft-v0.7.7-Setup.exe) | Windows 10/11 (`x64`) |
-| **Windows (ARM64)** | [**Download `ShotCraft-v0.7.7-arm64-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.7/ShotCraft-v0.7.7-arm64-Setup.exe) | Windows 11 (`arm64`) |
-| **Linux (Debian / Ubuntu)** | [**Download `ShotCraft-v0.7.7-linux-amd64.deb`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.7/ShotCraft-v0.7.7-linux-amd64.deb) | Ubuntu / Debian (`amd64`) |
-| **Linux (Universal)** | [**Download `ShotCraft-v0.7.7-linux-x86_64.tar.gz`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.7/ShotCraft-v0.7.7-linux-x86_64.tar.gz) | Any x86_64 distro |
+| **macOS** | [**Download `ShotCraft-v0.7.8.dmg`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.8/ShotCraft-v0.7.8.dmg) | Apple Silicon (`arm64`) |
+| **Windows (x64)** | [**Download `ShotCraft-v0.7.8-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.8/ShotCraft-v0.7.8-Setup.exe) | Windows 10/11 (`x64`) |
+| **Windows (ARM64)** | [**Download `ShotCraft-v0.7.8-arm64-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.8/ShotCraft-v0.7.8-arm64-Setup.exe) | Windows 11 (`arm64`) |
+| **Linux (Debian / Ubuntu)** | [**Download `ShotCraft-v0.7.8-linux-amd64.deb`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.8/ShotCraft-v0.7.8-linux-amd64.deb) | Ubuntu / Debian (`amd64`) |
+| **Linux (Universal)** | [**Download `ShotCraft-v0.7.8-linux-x86_64.tar.gz`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.8/ShotCraft-v0.7.8-linux-x86_64.tar.gz) | Any x86_64 distro |
 
 ---
 
-## What's New in `v0.7.7`
+## What's New in `v0.7.8`
 
-- **Windows HDR / Auto Color Management (ACM) Screenshot Fix:** Upgraded Windows DXGI Desktop Duplication from 8-bit `IDXGIOutput1::DuplicateOutput` to `IDXGIOutput5::DuplicateOutput1` with `DXGI_FORMAT_R16G16B16A16_FLOAT` priority (and `DXGI_FORMAT_B8G8R8A8_UNORM` fallback), preventing washed-out / overexposed screenshots on HDR and WCG/ACM displays.
-- **Per-Monitor SDR White Level Normalization:** Queries each monitor's exact Windows SDR white level via `QueryDisplayConfig` / `DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL` and converts FP16 scRGB frames to exact sRGB via a fast 65K LUT.
-- **More Reliable DXGI Frame Acquisition:** Retries `AcquireNextFrame(50ms)` up to 4 times on `DXGI_ERROR_WAIT_TIMEOUT` to avoid unnecessary fallbacks to 8-bit WGC capture on static desktops.
+- **Ruler Tool (`=`):** Measure distances on any screenshot or live screen with `+` crosshairs at both ends, a thin precision line, adjustable label size, smart auto-placement (Top/Bottom/Left/Right inside selection/screen bounds), and a clean frosted-glass blur behind the digits (matching Text annotations on GPU & CPU export).
+- **Physical Units (`px | mm | cm | in`) & Decimal Precision:** Automatically reads monitor physical dimensions across Windows (EDID + `GetDeviceCaps`), macOS (`CGDisplayScreenSize`), and Linux (`gdk::Monitor`), with unit switching and `0–4` decimal places in Settings (`Shift` snaps angle cleanly).
+- **`Ctrl`/`Cmd` Scale Calibration:** Hold `Ctrl` (Windows/Linux) or `Cmd` (macOS) and drag a reference segment, enter its real-world length (e.g. `3` or `3 m`), and measure everything else in the current overlay session relative to that scale.
+- **Settings Layout Polish & Multi-Agent Performance Optimizations:** Balanced **Behavior** / **Export** card layout, faster blur/rasterization and zero-alloc hot paths, reduced Windows overlay redraws and cursor flicker, cached HDR LUT & EDID lookups, and smaller release binaries.
 
 > [!NOTE]
 > **macOS first launch:** Unsigned GitHub builds trigger macOS Gatekeeper. After moving **ShotCraft.app** to Applications, run once in Terminal:
@@ -51,7 +52,7 @@ Pick your platform for a direct 1-click installer (or view [all releases](https:
 ## Highlights
 
 - **4 Capture Modes:** Instant Fullscreen, Multi-Monitor Area Selection, animated Window Picker, and transparent **Screen Draw** overlay over live apps or calls (with Windows DXGI Desktop Duplication + DirectComposition GPU presentation and `WDA_EXCLUDEFROMCAPTURE`).
-- **10 Annotation Tools + OCR Text Selection (`[-]`):** Move/Resize, Pen (`Cmd/Ctrl` dashed, `Shift` angle snap), Highlighter Marker (uniform alpha + dashed), Line & Arrow, Text & 4-point Resizable Callout (with local frosted blur), Ellipse, Rectangle, vector **Step** numbers, **Gaussian Blur & Pixelate**, plus native **Select Text (OCR)** over captured regions, windows, and Screen Draw.
+- **11 Annotation Tools + OCR Text Selection (`[-]`):** Move/Resize, Pen (`Cmd/Ctrl` dashed, `Shift` angle snap), Highlighter Marker (uniform alpha + dashed), Line & Arrow, Text & 4-point Resizable Callout (with local frosted blur), Ellipse, Rectangle, vector **Step** numbers, **Gaussian Blur & Pixelate**, **Ruler (`=`)** with physical `px/mm/cm/in` & `Cmd/Ctrl` scale calibration, plus native **Select Text (OCR)** over captured regions, windows, and Screen Draw.
 - **Built-in Streaming Auto-Updater:** `ureq` (`native-tls` on Windows/macOS, `rustls` on Linux) checks with ETag caching, live progress bar, `ed25519-compact` + `SHA256SUMS.txt` verification, and silent self-relaunch.
 - **Export Formats (`PNG | JPEG | WebP`) & Command Undo:** 50-step zero-clone Undo/Redo, parallel multi-format Windows clipboard (`RGB8` PNG + zero-copy `CF_DIB`), atomic file saving, and non-blocking async export (`Cmd/Ctrl + C` / `Cmd/Ctrl + S`).
 - **Flexible Hotkeys, Autostart & System Fonts:** Custom shortcuts including bare `PrintScreen` / `F1–F12`, **Launch at startup** toggle, `fc-match` system font discovery on Linux, JSON settings with automatic `.conf` migration, single-instance guard, and panic crash logging.
@@ -76,7 +77,7 @@ Pick your platform for a direct 1-click installer (or view [all releases](https:
 | Capture Area | `Opt + Shift + 2` | `Alt + Shift + 2` |
 | Capture Window | `Opt + Shift + 3` | `Alt + Shift + 3` |
 | Screen Draw | `Opt + Shift + 4` | `Alt + Shift + 4` |
-| Tool Selection (`1`–`0`, `-`) | `1..0`, `-` (OCR text select; `Cmd` fills shapes / pixelates blur) | `1..0`, `-` (OCR text select; `Ctrl` fills shapes / pixelates blur) |
+| Tool Selection (`1`–`0`, `-`, `=`) | `1..0`, `-` (OCR), `=` (Ruler; `Cmd` calibrates / fills shapes / pixelates blur) | `1..0`, `-` (OCR), `=` (Ruler; `Ctrl` calibrates / fills shapes / pixelates blur) |
 | Undo / Redo | `Cmd + Z` / `Cmd + Shift + Z` | `Ctrl + Z` / `Ctrl + Shift + Z` |
 | Copy / Save / Cancel | `Cmd + C` (`Enter`) / `Cmd + S` / `Esc` | `Ctrl + C` (`Enter`) / `Ctrl + S` / `Esc` |
 
