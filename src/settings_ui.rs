@@ -185,10 +185,19 @@ fn compute_window_h(slot_h: f32, is_wayland: bool, extra_h: f32) -> f32 {
     TOP_FRAME_PAD + compute_surface_h(slot_h, is_wayland) + extra_h + FRAME_PAD
 }
 
+fn is_test_build_version(ver: &str) -> bool {
+    ver.to_ascii_lowercase().contains("test")
+}
+
 fn format_settings_title(t: &Strings) -> String {
     let clean = t.settings_title.replace("ShotCraft", "");
     let clean = clean.trim();
-    format!("ShotCraft v{} — {clean}", env!("CARGO_PKG_VERSION"))
+    let ver = env!("CARGO_PKG_VERSION");
+    if is_test_build_version(ver) {
+        format!("ShotCraft v{ver} [TEST] — {clean}")
+    } else {
+        format!("ShotCraft v{ver} — {clean}")
+    }
 }
 
 impl SettingsWindow {
@@ -1382,6 +1391,22 @@ impl SettingsUiState {
                             .size(12.0)
                             .color(muted),
                     );
+                    if is_test_build_version(env!("CARGO_PKG_VERSION")) {
+                        ui.add_space(6.0);
+                        egui::Frame::NONE
+                            .fill(with_alpha(theme.accent, 42))
+                            .stroke(Stroke::new(1.0_f32, with_alpha(theme.accent, 180)))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("TEST")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(theme.accent),
+                                );
+                            });
+                    }
                     ui.add_space(10.0);
                     if m3_sized_pill_btn(ui, 64.0, t.settings_open_log, false, true, theme) {
                         diagnostics::open_log_dir();
@@ -2424,5 +2449,12 @@ mod tests {
             SUBTAB_H,
             "window height grows by SUBTAB_H",
         );
+    }
+
+    #[test]
+    fn test_build_badge_detection_matches_version_tag() {
+        assert!(is_test_build_version("0.7.9-test"));
+        assert!(is_test_build_version("0.8.0-TEST"));
+        assert!(!is_test_build_version("0.7.9"));
     }
 }

@@ -7,7 +7,7 @@ use glutin::display::{GlDisplay, GetGlDisplay};
 use glutin::surface::{Surface, WindowSurface};
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{HANDLE, HWND, POINT, SIZE};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
@@ -20,8 +20,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIAdapter1,
+    IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
@@ -30,21 +31,244 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{BOOL, Interface};
 
-use crate::platform;
+use crate::{diagnostics, platform};
+
+const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
+const PCI_VENDOR_AMD: u32 = 0x1002;
+
+#[derive(Debug, Clone)]
+pub(super) struct HwAdapterMeta {
+    pub(super) vendor_id: u32,
+    pub(super) luid: (u32, i32),
+    pub(super) name: String,
+}
+
+fn enumerate_hw_adapters() -> Result<Vec<(HwAdapterMeta, IDXGIAdapter1)>, String> {
+    // SAFETY: Standard DXGI 1.1 factory enumeration filtering out software adapters (`DXGI_ADAPTER_FLAG_SOFTWARE`).
+    unsafe {
+        let enum_factory: IDXGIFactory1 =
+            CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+        let mut hw_adapters = Vec::new();
+        let mut idx = 0u32;
+        while let Ok(adapter) = enum_factory.EnumAdapters1(idx) {
+            idx += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let end = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            hw_adapters.push((
+                HwAdapterMeta {
+                    vendor_id: desc.VendorId,
+                    luid: (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+                    name,
+                },
+                adapter,
+            ));
+        }
+        Ok(hw_adapters)
+    }
+}
+
+/// Fast preflight check run before creating an overlay window so hybrid/Intel/Qualcomm systems
+/// go straight to `WindowsLayeredPresenter` without creating and discarding a DComp HWND,
+/// while re-evaluating dynamically whenever Advanced Optimus / MUX or monitors change.
+pub(super) fn should_try_dcomp_for_monitor(
+    physical_bounds: Option<(i32, i32, u32, u32)>,
+) -> bool {
+    let Ok(hw_adapters) = enumerate_hw_adapters() else {
+        return false;
+    };
+    if hw_adapters.len() != 1 {
+        return false;
+    }
+    let meta = &hw_adapters[0].0;
+    if meta.vendor_id != PCI_VENDOR_NVIDIA && meta.vendor_id != PCI_VENDOR_AMD {
+        return false;
+    }
+    if let Some((x, y, w, h)) = physical_bounds
+        && let Some(active_luid) = platform::monitor_active_gpu_luid(x, y, w, h)
+        && active_luid != meta.luid
+    {
+        return false;
+    }
+    true
+}
+
+/// Decide whether `WGL_NV_DX_interop2` DirectComposition is safe for this live GPU topology.
+///
+/// Hybrid/multi-GPU systems (e.g. Intel iGPU + NVIDIA RTX Advanced Optimus, AMD iGPU + dGPU),
+/// Intel integrated GPUs, Qualcomm Adreno (OpenGLOn12), cross-adapter monitors, and software
+/// renderers can silently produce black frames through `WGL_NV_DX_interop2`, so they use
+/// `WindowsLayeredPresenter` (`glReadPixels` + `UpdateLayeredWindow`) instead.
+pub(super) fn select_safe_dcomp_adapter(
+    gl_vendor: &str,
+    gl_renderer: &str,
+    hw_adapters: &[HwAdapterMeta],
+    preferred_luid: Option<(u32, i32)>,
+) -> Result<usize, String> {
+    let vendor_lc = gl_vendor.to_ascii_lowercase();
+    let renderer_lc = gl_renderer.to_ascii_lowercase();
+
+    if vendor_lc.contains("microsoft")
+        || renderer_lc.contains("gdi")
+        || renderer_lc.contains("d3d12")
+        || renderer_lc.contains("llvmpipe")
+        || renderer_lc.contains("swiftshader")
+        || renderer_lc.contains("qualcomm")
+        || renderer_lc.contains("adreno")
+        || vendor_lc.contains("qualcomm")
+    {
+        return Err(format!(
+            "WGL renderer '{gl_vendor} / {gl_renderer}' uses universal layered presenter"
+        ));
+    }
+
+    if hw_adapters.len() != 1 {
+        let names: Vec<String> = hw_adapters
+            .iter()
+            .map(|a| format!("0x{:04X}:{}", a.vendor_id, a.name))
+            .collect();
+        return Err(format!(
+            "Hybrid/multi-GPU topology detected ({} hardware adapters: [{}]); avoiding WGL_NV_DX_interop2",
+            hw_adapters.len(),
+            names.join(", ")
+        ));
+    }
+
+    let adapter = &hw_adapters[0];
+    if let Some(active_luid) = preferred_luid
+        && adapter.luid != active_luid
+    {
+        return Err(format!(
+            "Monitor driving GPU LUID {active_luid:?} differs from adapter LUID {:?}; using universal layered presenter",
+            adapter.luid
+        ));
+    }
+
+    let matched = match adapter.vendor_id {
+        PCI_VENDOR_NVIDIA => vendor_lc.contains("nvidia") || renderer_lc.contains("nvidia"),
+        PCI_VENDOR_AMD => {
+            vendor_lc.contains("amd")
+                || vendor_lc.contains("ati")
+                || renderer_lc.contains("radeon")
+                || renderer_lc.contains("amd")
+        }
+        _ => false,
+    };
+
+    if matched {
+        Ok(0)
+    } else {
+        Err(format!(
+            "Single adapter 0x{:04X} ({}) / GL '{gl_vendor} / {gl_renderer}' uses universal layered presenter",
+            adapter.vendor_id, adapter.name
+        ))
+    }
+}
+
+/// Force alpha = 255 on every BGRA pixel for opaque `UpdateLayeredWindow(ULW_ALPHA)` overlays.
+pub(super) fn force_opaque_bgra(pixels: &mut [u8]) {
+    let mut offset = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_storeu_si128};
+        let chunks = pixels.len() / 16;
+        if chunks > 0 {
+            // SAFETY: Baseline SSE2 is mandatory on x86_64; `offset + 16 <= pixels.len()` for each chunk.
+            unsafe {
+                let alpha_mask = _mm_set1_epi32(0xFF00_0000u32 as i32);
+                let ptr = pixels.as_mut_ptr();
+                for i in 0..chunks {
+                    let p = ptr.add(i * 16).cast::<__m128i>();
+                    let v = _mm_loadu_si128(p);
+                    _mm_storeu_si128(p, _mm_or_si128(v, alpha_mask));
+                }
+            }
+            offset = chunks * 16;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vdupq_n_u32, vld1q_u8, vorrq_u8, vreinterpretq_u8_u32, vst1q_u8};
+        let chunks = pixels.len() / 16;
+        if chunks > 0 {
+            // SAFETY: Baseline NEON is mandatory on aarch64; `offset + 16 <= pixels.len()` for each chunk.
+            unsafe {
+                let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(0xFF00_0000u32));
+                let ptr = pixels.as_mut_ptr();
+                for i in 0..chunks {
+                    let p = ptr.add(i * 16);
+                    let v = vld1q_u8(p);
+                    vst1q_u8(p, vorrq_u8(v, alpha_mask));
+                }
+            }
+            offset = chunks * 16;
+        }
+    }
+    for px in pixels[offset..].as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+}
 
 /// Clamp RGB channels to `<= alpha` so `[B, G, R, A]` strictly satisfies Win32 `AC_SRC_ALPHA` premultiplied alpha.
 pub(super) fn clamp_premultiplied_bgra(pixels: &mut [u8]) {
-    for px in pixels.as_chunks_mut::<4>().0 {
+    let mut offset = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_loadu_si128, _mm_min_epu8, _mm_or_si128, _mm_slli_epi32, _mm_srli_epi32,
+            _mm_storeu_si128,
+        };
+        let chunks = pixels.len() / 16;
+        if chunks > 0 {
+            // SAFETY: Baseline SSE2 is mandatory on x86_64; `offset + 16 <= pixels.len()` for each chunk.
+            unsafe {
+                let ptr = pixels.as_mut_ptr();
+                for i in 0..chunks {
+                    let p = ptr.add(i * 16).cast::<__m128i>();
+                    let v = _mm_loadu_si128(p);
+                    let a = _mm_srli_epi32(v, 24);
+                    let aa = _mm_or_si128(a, _mm_slli_epi32(a, 8));
+                    let aaaa = _mm_or_si128(aa, _mm_slli_epi32(aa, 16));
+                    _mm_storeu_si128(p, _mm_min_epu8(v, aaaa));
+                }
+            }
+            offset = chunks * 16;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld4q_u8, vminq_u8, vst4q_u8};
+        let chunks = pixels.len() / 64;
+        if chunks > 0 {
+            // SAFETY: Baseline NEON is mandatory on aarch64; `offset + 64 <= pixels.len()` for each chunk.
+            unsafe {
+                let ptr = pixels.as_mut_ptr();
+                for i in 0..chunks {
+                    let p = ptr.add(i * 64);
+                    let mut bgra = vld4q_u8(p);
+                    bgra.0 = vminq_u8(bgra.0, bgra.3);
+                    bgra.1 = vminq_u8(bgra.1, bgra.3);
+                    bgra.2 = vminq_u8(bgra.2, bgra.3);
+                    vst4q_u8(p, bgra);
+                }
+            }
+            offset = chunks * 64;
+        }
+    }
+    for px in pixels[offset..].as_chunks_mut::<4>().0 {
         let a = px[3];
-        if px[0] > a {
-            px[0] = a;
-        }
-        if px[1] > a {
-            px[1] = a;
-        }
-        if px[2] > a {
-            px[2] = a;
-        }
+        px[0] = px[0].min(a);
+        px[1] = px[1].min(a);
+        px[2] = px[2].min(a);
     }
 }
 
@@ -164,6 +388,7 @@ impl WindowsDCompPresenter {
         width: u32,
         height: u32,
         disable_vsync: bool,
+        physical_bounds: Option<(i32, i32, u32, u32)>,
     ) -> Result<Self, String> {
         let hwnd = match raw_handle {
             RawWindowHandle::Win32(w32) => HWND(w32.hwnd.get() as *mut c_void),
@@ -174,13 +399,28 @@ impl WindowsDCompPresenter {
         let w = width.max(1);
         let h = height.max(1);
 
-        // SAFETY: Initializes hardware D3D11 device + DXGI composition swapchain + DirectComposition tree bound to `hwnd` and links shared BGRA texture via WGL_NV_DX_interop2.
+        // SAFETY: Queries GL vendor/renderer strings on the current OpenGL context and enumerates
+        // hardware DXGI adapters to verify single-GPU vendor & live monitor LUID parity before enabling WGL_NV_DX_interop2.
         unsafe {
+            let gl_vendor = gl.get_parameter_string(glow::VENDOR);
+            let gl_renderer = gl.get_parameter_string(glow::RENDERER);
+            let hw_adapters = enumerate_hw_adapters()?;
+            let preferred_luid =
+                physical_bounds.and_then(|(x, y, bw, bh)| platform::monitor_active_gpu_luid(x, y, bw, bh));
+            let adapter_meta: Vec<HwAdapterMeta> =
+                hw_adapters.iter().map(|(meta, _)| meta.clone()).collect();
+            let chosen_idx =
+                select_safe_dcomp_adapter(&gl_vendor, &gl_renderer, &adapter_meta, preferred_luid)?;
+            let matched_adapter: IDXGIAdapter = hw_adapters[chosen_idx]
+                .1
+                .cast()
+                .map_err(|e| format!("IDXGIAdapter cast failed: {e}"))?;
+
             let mut d3d_dev = None;
             let mut d3d_ctx = None;
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                Some(&matched_adapter),
+                D3D_DRIVER_TYPE_UNKNOWN,
                 Default::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -192,6 +432,13 @@ impl WindowsDCompPresenter {
             .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
             let d3d_device = d3d_dev.ok_or("D3D11 device missing")?;
             let d3d_ctx = d3d_ctx.ok_or("D3D11 context missing")?;
+            diagnostics::log_info(
+                "render.dcomp",
+                &format!(
+                    "Enabled DComp interop on GPU 0x{:04X} ({}) matching GL '{gl_vendor} / {gl_renderer}'",
+                    hw_adapters[chosen_idx].0.vendor_id, hw_adapters[chosen_idx].0.name
+                ),
+            );
 
             let dxgi_device: IDXGIDevice = d3d_device
                 .cast()
@@ -412,6 +659,7 @@ impl WindowsDCompPresenter {
             );
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.flush();
 
             let _ = (self.procs.unlock_objects)(self.dx_interop_dev, 1, &mut h_obj);
 
@@ -456,6 +704,8 @@ pub(super) struct WindowsLayeredPresenter {
     dib_bmp: HGDIOBJ,
     old_bmp: HGDIOBJ,
     dib_bits: *mut u8,
+    opaque: bool,
+    layered_verified: bool,
     width: u32,
     height: u32,
 }
@@ -488,7 +738,12 @@ fn create_dib_section(mem_dc: HDC, width: u32, height: u32) -> Result<(HGDIOBJ, 
 }
 
 impl WindowsLayeredPresenter {
-    pub(super) fn new(gl: &glow::Context, width: u32, height: u32) -> Result<Self, String> {
+    pub(super) fn new(
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        opaque: bool,
+    ) -> Result<Self, String> {
         let w = width.max(1);
         let h = height.max(1);
         // SAFETY: `CreateCompatibleDC(None)` creates a memory DC compatible with the screen.
@@ -563,6 +818,8 @@ impl WindowsLayeredPresenter {
             dib_bmp,
             old_bmp,
             dib_bits,
+            opaque,
+            layered_verified: false,
             width: w,
             height: h,
         })
@@ -607,7 +864,10 @@ impl WindowsLayeredPresenter {
         dst_x: i32,
         dst_y: i32,
     ) -> Result<(), String> {
-        platform::ensure_layered_style(raw_handle);
+        if !self.layered_verified {
+            platform::ensure_layered_style(raw_handle);
+            self.layered_verified = true;
+        }
         let hwnd = match raw_handle {
             RawWindowHandle::Win32(w32) => HWND(w32.hwnd.get() as *mut c_void),
             _ => return Err("Expected Win32 handle".to_string()),
@@ -623,6 +883,7 @@ impl WindowsLayeredPresenter {
         // SAFETY: `self.fbo` is bound and complete at `[self.width, self.height]`.
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            gl.read_buffer(glow::COLOR_ATTACHMENT0);
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
             gl.read_pixels(
                 0,
@@ -636,7 +897,11 @@ impl WindowsLayeredPresenter {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
 
-        clamp_premultiplied_bgra(dib_slice);
+        if self.opaque {
+            force_opaque_bgra(dib_slice);
+        } else {
+            clamp_premultiplied_bgra(dib_slice);
+        }
 
         let pt_dst = POINT { x: dst_x, y: dst_y };
         let sz = SIZE {
@@ -663,7 +928,10 @@ impl WindowsLayeredPresenter {
                 Some(&blend),
                 ULW_ALPHA,
             )
-            .map_err(|e| format!("UpdateLayeredWindow failed: {e}"))?;
+            .map_err(|e| {
+                self.layered_verified = false;
+                format!("UpdateLayeredWindow failed: {e}")
+            })?;
         }
         Ok(())
     }
@@ -743,7 +1011,10 @@ impl WindowsTransparentPresenter {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_premultiplied_bgra;
+    use super::{
+        HwAdapterMeta, PCI_VENDOR_AMD, PCI_VENDOR_NVIDIA, clamp_premultiplied_bgra,
+        force_opaque_bgra, select_safe_dcomp_adapter,
+    };
 
     #[test]
     fn clamp_premultiplied_bgra_enforces_rgb_le_alpha() {
@@ -762,6 +1033,93 @@ mod tests {
                 0, 0, 0, 1,
                 0, 0, 0, 0,
             ]
+        );
+    }
+
+    #[test]
+    fn force_opaque_bgra_sets_alpha_255() {
+        let mut buf = [10, 20, 30, 0, 40, 50, 60, 128];
+        force_opaque_bgra(&mut buf);
+        assert_eq!(buf, [10, 20, 30, 255, 40, 50, 60, 255]);
+
+        let mut large: Vec<u8> = (0..19 * 4).map(|i| (i % 251) as u8).collect();
+        force_opaque_bgra(&mut large);
+        for px in large.as_chunks::<4>().0 {
+            assert_eq!(px[3], 255);
+        }
+    }
+
+    #[test]
+    fn clamp_premultiplied_bgra_handles_simd_chunks_and_tail() {
+        let mut large: Vec<u8> = (0..19)
+            .flat_map(|i| [250u8.wrapping_sub(i as u8 * 7), 180, 90, (i as u8 * 13) % 255])
+            .collect();
+        let mut expected = large.clone();
+        for px in expected.as_chunks_mut::<4>().0 {
+            let a = px[3];
+            px[0] = px[0].min(a);
+            px[1] = px[1].min(a);
+            px[2] = px[2].min(a);
+        }
+        clamp_premultiplied_bgra(&mut large);
+        assert_eq!(large, expected);
+    }
+
+    #[test]
+    fn dcomp_adapter_selection_handles_hybrid_and_all_gpu_vendors() {
+        let mk = |vendor_id: u32, luid: (u32, i32), name: &str| HwAdapterMeta {
+            vendor_id,
+            luid,
+            name: name.to_string(),
+        };
+
+        // Hybrid Lenovo LOQ (Intel UHD + NVIDIA RTX 4060 Advanced Optimus) -> universal layered
+        let loq = vec![
+            mk(0x8086, (1, 0), "Intel(R) UHD Graphics"),
+            mk(PCI_VENDOR_NVIDIA, (2, 0), "NVIDIA GeForce RTX 4060 Laptop GPU"),
+        ];
+        assert!(select_safe_dcomp_adapter("NVIDIA Corporation", "RTX 4060", &loq, Some((2, 0))).is_err());
+        assert!(select_safe_dcomp_adapter("Intel", "Intel(R) UHD Graphics", &loq, Some((1, 0))).is_err());
+
+        // Single Intel iGPU -> universal layered
+        let intel_only = vec![mk(0x8086, (1, 0), "Intel(R) Iris(R) Xe Graphics")];
+        assert!(select_safe_dcomp_adapter("Intel", "Intel(R) Iris(R) Xe", &intel_only, Some((1, 0))).is_err());
+
+        // Single Qualcomm Adreno (ARM64 OpenGLOn12) -> universal layered
+        let qualcomm = vec![mk(0x5143, (3, 0), "Qualcomm(R) Adreno(TM) X1-85 GPU")];
+        assert!(
+            select_safe_dcomp_adapter(
+                "Microsoft Corporation",
+                "D3D12 (Qualcomm Adreno)",
+                &qualcomm,
+                Some((3, 0))
+            )
+            .is_err()
+        );
+
+        // Single discrete NVIDIA matching NVIDIA GL and live monitor LUID -> DComp allowed
+        let nv_only = vec![mk(PCI_VENDOR_NVIDIA, (10, 0), "NVIDIA GeForce RTX 4070")];
+        assert_eq!(
+            select_safe_dcomp_adapter("NVIDIA Corporation", "NVIDIA GeForce RTX 4070", &nv_only, Some((10, 0))),
+            Ok(0)
+        );
+        // Same adapter, but monitor driven by a different LUID -> universal layered
+        assert!(
+            select_safe_dcomp_adapter("NVIDIA Corporation", "NVIDIA GeForce RTX 4070", &nv_only, Some((99, 0)))
+                .is_err()
+        );
+
+        // Single discrete AMD matching AMD GL -> DComp allowed
+        let amd_only = vec![mk(PCI_VENDOR_AMD, (20, 0), "AMD Radeon RX 7800 XT")];
+        assert_eq!(
+            select_safe_dcomp_adapter("ATI Technologies Inc.", "AMD Radeon RX 7800 XT", &amd_only, Some((20, 0))),
+            Ok(0)
+        );
+
+        // Single NVIDIA adapter with Microsoft GDI software fallback -> universal layered
+        assert!(
+            select_safe_dcomp_adapter("Microsoft Corporation", "GDI Generic", &nv_only, Some((10, 0)))
+                .is_err()
         );
     }
 }

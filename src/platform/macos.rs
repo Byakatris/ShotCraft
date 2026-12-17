@@ -312,6 +312,10 @@ pub(super) fn capture_monitor_fast(_x: i32, _y: i32, _w: u32, _h: u32) -> Option
     None
 }
 
+pub(super) fn capture_monitor_fallback(_x: i32, _y: i32, _w: u32, _h: u32) -> Option<RgbaImage> {
+    None
+}
+
 pub(super) fn monitor_physical_size_mm(x: i32, y: i32, w: u32, h: u32) -> Option<(f32, f32)> {
     #[repr(C)]
     #[derive(Clone, Copy)]

@@ -116,12 +116,12 @@ pub struct GlEguiWindow {
     #[cfg(target_os = "windows")]
     overlay_physical_bounds: Option<(i32, i32, u32, u32)>,
     #[cfg(target_os = "windows")]
-    overlay_opaque_layered: bool,
-    #[cfg(target_os = "windows")]
     win_presenter: Option<win_present::WindowsTransparentPresenter>,
     last_surface_size: (u32, u32),
     gl_error_logged: bool,
     pub window: Window,
+    #[cfg(target_os = "windows")]
+    _gl_host_window: Option<Window>,
 }
 
 impl GlEguiWindow {
@@ -134,8 +134,16 @@ impl GlEguiWindow {
     ) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         {
-            let is_overlay = matches!(chrome, WindowChrome::Overlay { .. });
-            if is_overlay && DCOMP_SUPPORTED.load(Ordering::Relaxed) {
+            let overlay_bounds = match chrome {
+                WindowChrome::Overlay {
+                    physical_bounds, ..
+                } => Some(physical_bounds),
+                WindowChrome::Standard => None,
+            };
+            if let Some(physical_bounds) = overlay_bounds
+                && DCOMP_SUPPORTED.load(Ordering::Relaxed)
+                && win_present::should_try_dcomp_for_monitor(physical_bounds)
+            {
                 match Self::open_inner(
                     event_loop,
                     win_attrs.clone(),
@@ -150,9 +158,8 @@ impl GlEguiWindow {
                     Err(e) => {
                         diagnostics::log_info(
                             "render.dcomp",
-                            &format!("DirectComposition unavailable ({e}); using WS_EX_LAYERED fallback"),
+                            &format!("DirectComposition unavailable ({e}); using universal layered presenter"),
                         );
-                        DCOMP_SUPPORTED.store(false, Ordering::Relaxed);
                     }
                 }
             }
@@ -210,6 +217,7 @@ impl GlEguiWindow {
         }
 
         let gl_transparent = transparent && !cfg!(target_os = "windows");
+        let use_offscreen_gl_host = cfg!(target_os = "windows") && is_overlay && !try_dcomp;
         let mut template = ConfigTemplateBuilder::new()
             .with_depth_size(0)
             .with_stencil_size(0)
@@ -219,54 +227,111 @@ impl GlEguiWindow {
             template = template.with_alpha_size(8).with_transparency(true);
         }
 
-        let built = panic::catch_unwind(AssertUnwindSafe(|| {
-            DisplayBuilder::new()
-                .with_window_attributes(Some(win_attrs))
-                .build(event_loop, template, |configs| {
-                    configs
-                        .reduce(|accum, config| {
-                            let score_cfg = |c: &glutin::config::Config| {
-                                let is_rgb8 = matches!(
-                                    c.color_buffer_type(),
-                                    Some(ColorBufferType::Rgb {
-                                        r_size: 8,
-                                        g_size: 8,
-                                        b_size: 8
-                                    })
-                                );
-                                gl_config_score(
-                                    c.hardware_accelerated(),
-                                    c.supports_transparency(),
-                                    c.alpha_size(),
-                                    is_rgb8,
-                                    c.float_pixels(),
-                                    c.num_samples(),
-                                    c.depth_size(),
-                                    c.stencil_size(),
-                                    gl_transparent,
-                                )
-                            };
-                            if score_cfg(&config) > score_cfg(&accum) {
-                                config
-                            } else {
-                                accum
-                            }
-                        })
-                        .expect("No GL config found")
+        let pick_gl_config = |configs: Box<dyn Iterator<Item = glutin::config::Config> + '_>| {
+            configs
+                .reduce(|accum, config| {
+                    let score_cfg = |c: &glutin::config::Config| {
+                        let is_rgb8 = matches!(
+                            c.color_buffer_type(),
+                            Some(ColorBufferType::Rgb {
+                                r_size: 8,
+                                g_size: 8,
+                                b_size: 8
+                            })
+                        );
+                        gl_config_score(
+                            c.hardware_accelerated(),
+                            c.supports_transparency(),
+                            c.alpha_size(),
+                            is_rgb8,
+                            c.float_pixels(),
+                            c.num_samples(),
+                            c.depth_size(),
+                            c.stencil_size(),
+                            gl_transparent,
+                        )
+                    };
+                    if score_cfg(&config) > score_cfg(&accum) {
+                        config
+                    } else {
+                        accum
+                    }
                 })
-        }));
-
-        let (window, gl_config) = match built {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => return Err(format!("Failed to create window: {e}")),
-            Err(_) => return Err("No compatible OpenGL configuration found".to_string()),
+                .expect("No GL config found")
         };
 
-        let window = window.ok_or_else(|| "Window was not created".to_string())?;
+        #[cfg(target_os = "windows")]
+        let (window, gl_host_window, gl_config) = if use_offscreen_gl_host {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            let overlay_win = event_loop
+                .create_window(win_attrs)
+                .map_err(|e| format!("Failed to create overlay window: {e}"))?;
+            let host_attrs = WindowAttributes::default()
+                .with_title("ShotCraft GL Host")
+                .with_visible(false)
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_inner_size(PhysicalSize::new(1, 1))
+                .with_skip_taskbar(true)
+                .with_undecorated_shadow(false);
+            let built_host = panic::catch_unwind(AssertUnwindSafe(|| {
+                DisplayBuilder::new()
+                    .with_window_attributes(Some(host_attrs))
+                    .build(event_loop, template, pick_gl_config)
+            }));
+            let (host_win, gl_config) = match built_host {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => return Err(format!("Failed to create GL host window: {e}")),
+                Err(_) => return Err("No compatible OpenGL configuration found".to_string()),
+            };
+            let host_win = host_win.ok_or_else(|| "GL host window was not created".to_string())?;
+            (overlay_win, Some(host_win), gl_config)
+        } else {
+            let built = panic::catch_unwind(AssertUnwindSafe(|| {
+                DisplayBuilder::new()
+                    .with_window_attributes(Some(win_attrs))
+                    .build(event_loop, template, pick_gl_config)
+            }));
+            let (window, gl_config) = match built {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => return Err(format!("Failed to create window: {e}")),
+                Err(_) => return Err("No compatible OpenGL configuration found".to_string()),
+            };
+            let window = window.ok_or_else(|| "Window was not created".to_string())?;
+            (window, None, gl_config)
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let (window, gl_config) = {
+            let _ = use_offscreen_gl_host;
+            let built = panic::catch_unwind(AssertUnwindSafe(|| {
+                DisplayBuilder::new()
+                    .with_window_attributes(Some(win_attrs))
+                    .build(event_loop, template, pick_gl_config)
+            }));
+            let (window, gl_config) = match built {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => return Err(format!("Failed to create window: {e}")),
+                Err(_) => return Err("No compatible OpenGL configuration found".to_string()),
+            };
+            let window = window.ok_or_else(|| "Window was not created".to_string())?;
+            (window, gl_config)
+        };
+
         let raw_handle = window
             .window_handle()
             .map_err(|e| format!("Window handle error: {e}"))?
             .as_raw();
+        #[cfg(target_os = "windows")]
+        let gl_handle = match gl_host_window.as_ref() {
+            Some(host) => host
+                .window_handle()
+                .map_err(|e| format!("GL host handle error: {e}"))?
+                .as_raw(),
+            None => raw_handle,
+        };
+        #[cfg(not(target_os = "windows"))]
+        let gl_handle = raw_handle;
 
         if let WindowChrome::Overlay {
             transparent,
@@ -275,10 +340,8 @@ impl GlEguiWindow {
         {
             let win_mode = if try_dcomp {
                 platform::OverlayWinMode::DComp
-            } else if transparent {
-                platform::OverlayWinMode::LayeredPerPixel
             } else {
-                platform::OverlayWinMode::LayeredOpaque
+                platform::OverlayWinMode::LayeredPerPixel
             };
             platform::configure_overlay_window(raw_handle, physical_bounds, transparent, win_mode);
         }
@@ -286,9 +349,9 @@ impl GlEguiWindow {
         let gl_display = gl_config.display();
         let context_attrs = ContextAttributesBuilder::new()
             .with_context_api(ContextApi::OpenGl(None))
-            .build(Some(raw_handle));
+            .build(Some(gl_handle));
 
-        // SAFETY: `gl_display`, `gl_config`, and `context_attrs` are valid glutin objects tied to live `raw_handle`.
+        // SAFETY: `gl_display`, `gl_config`, and `context_attrs` are valid glutin objects tied to live `gl_handle`.
         let not_current = unsafe {
             gl_display
                 .create_context(&gl_config, &context_attrs)
@@ -296,10 +359,18 @@ impl GlEguiWindow {
         };
 
         let size = window.inner_size();
-        let w_nz = NonZeroU32::new(size.width.max(1)).ok_or("Invalid window width")?;
-        let h_nz = NonZeroU32::new(size.height.max(1)).ok_or("Invalid window height")?;
-        let attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(raw_handle, w_nz, h_nz);
-        // SAFETY: `raw_handle` stays alive while `GlEguiWindow` owns `window` and tears down GL objects before dropping `window`.
+        #[cfg(target_os = "windows")]
+        let surface_size = if gl_host_window.is_some() {
+            PhysicalSize::new(1, 1)
+        } else {
+            size
+        };
+        #[cfg(not(target_os = "windows"))]
+        let surface_size = size;
+        let w_nz = NonZeroU32::new(surface_size.width.max(1)).ok_or("Invalid window width")?;
+        let h_nz = NonZeroU32::new(surface_size.height.max(1)).ok_or("Invalid window height")?;
+        let attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(gl_handle, w_nz, h_nz);
+        // SAFETY: `gl_handle` stays alive while `GlEguiWindow` owns `window`/`_gl_host_window` and tears down GL objects before dropping them.
         let gl_surface = unsafe {
             gl_display
                 .create_window_surface(&gl_config, &attrs)
@@ -340,20 +411,20 @@ impl GlEguiWindow {
                 size.width.max(1),
                 size.height.max(1),
                 disable_vsync,
+                overlay_physical_bounds,
             )?;
             Some(win_present::WindowsTransparentPresenter::DComp(dcomp))
-        } else if transparent {
+        } else if is_overlay {
             let layered = win_present::WindowsLayeredPresenter::new(
                 &gl,
                 size.width.max(1),
                 size.height.max(1),
+                !transparent,
             )?;
             Some(win_present::WindowsTransparentPresenter::Layered(layered))
         } else {
             None
         };
-        #[cfg(target_os = "windows")]
-        let overlay_opaque_layered = is_overlay && !try_dcomp && !transparent;
 
         #[cfg(target_os = "windows")]
         let should_swap_initial = win_presenter.is_none();
@@ -405,12 +476,12 @@ impl GlEguiWindow {
             #[cfg(target_os = "windows")]
             overlay_physical_bounds,
             #[cfg(target_os = "windows")]
-            overlay_opaque_layered,
-            #[cfg(target_os = "windows")]
             win_presenter,
             last_surface_size: (w_nz.get(), h_nz.get()),
             gl_error_logged: false,
             window,
+            #[cfg(target_os = "windows")]
+            _gl_host_window: gl_host_window,
         })
     }
 
@@ -436,6 +507,17 @@ impl GlEguiWindow {
 
     pub fn window_id(&self) -> WindowId {
         self.window.id()
+    }
+
+    pub fn monitor_frame_interval(&self) -> std::time::Duration {
+        self.window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .filter(|&hz| hz > 0)
+            .map_or(std::time::Duration::from_millis(16), |mhz| {
+                std::time::Duration::from_micros(1_000_000_000 / u64::from(mhz))
+                    .clamp(std::time::Duration::from_millis(1), std::time::Duration::from_millis(16))
+            })
     }
 
     pub fn make_current(&self) {
@@ -532,6 +614,10 @@ impl GlEguiWindow {
     }
 
     fn resize_surface_inner(&mut self, width: u32, height: u32, ensure_current: bool) {
+        #[cfg(target_os = "windows")]
+        if self._gl_host_window.is_some() {
+            return;
+        }
         if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
             let next = (w.get(), h.get());
             if next == self.last_surface_size {
@@ -565,16 +651,13 @@ impl GlEguiWindow {
     pub fn show_overlay(&mut self) {
         self.window.set_visible(true);
         #[cfg(target_os = "windows")]
-        if let Ok(handle) = self.window.window_handle() {
-            if self
+        if let Ok(handle) = self.window.window_handle()
+            && self
                 .win_presenter
                 .as_ref()
                 .is_some_and(|p| !p.is_dcomp())
-            {
-                platform::ensure_layered_style(handle.as_raw());
-            } else if self.overlay_opaque_layered {
-                platform::ensure_opaque_layered_style(handle.as_raw());
-            }
+        {
+            platform::ensure_layered_style(handle.as_raw());
         }
         self.enforce_overlay_bounds();
     }
@@ -668,10 +751,14 @@ impl GlEguiWindow {
 
                 if let Ok(handle) = self.window.window_handle()
                     && let Err(e) = presenter.present(&self.gl, handle.as_raw(), dst_x, dst_y)
-                    && !self.gl_error_logged
                 {
-                    self.gl_error_logged = true;
-                    diagnostics::log_error("render.win_present", &e);
+                    if presenter.is_dcomp() {
+                        DCOMP_SUPPORTED.store(false, Ordering::Relaxed);
+                    }
+                    if !self.gl_error_logged {
+                        self.gl_error_logged = true;
+                        diagnostics::log_error("render.win_present", &e);
+                    }
                 }
             }
 

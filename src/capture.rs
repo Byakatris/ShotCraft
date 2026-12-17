@@ -2,7 +2,70 @@ use egui::{Pos2, Rect, Vec2};
 use image::RgbaImage;
 use xcap::{Monitor, Window};
 
-use crate::platform;
+use crate::{diagnostics, platform};
+
+/// Return `true` when `img` is empty or every pixel has zero RGB channels.
+/// Exits on the very first non-black pixel (< 1 us on normal desktop frames).
+pub fn is_image_all_black(img: &RgbaImage) -> bool {
+    let raw = img.as_raw();
+    if raw.len() < 4 {
+        return true;
+    }
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
+}
+
+fn capture_monitor_with_fallback(
+    x: i32,
+    y: i32,
+    raw_w: u32,
+    raw_h: u32,
+    xcap_capture: impl FnOnce() -> Result<RgbaImage, String>,
+) -> Result<RgbaImage, String> {
+    let mut black_candidate: Option<RgbaImage> = None;
+
+    if let Some(fast) = platform::capture_monitor_fast(x, y, raw_w, raw_h) {
+        if !is_image_all_black(&fast) {
+            return Ok(fast);
+        }
+        black_candidate = Some(fast);
+    }
+
+    let xcap_err = match xcap_capture() {
+        Ok(img) => {
+            if !is_image_all_black(&img) {
+                return Ok(img);
+            }
+            diagnostics::log_info(
+                "capture.wgc",
+                &format!(
+                    "Primary/WGC capture returned all-black frame for ({x},{y} {raw_w}x{raw_h}); trying GDI fallback"
+                ),
+            );
+            black_candidate = Some(img);
+            None
+        }
+        Err(e) => Some(e),
+    };
+
+    if let Some(gdi) = platform::capture_monitor_fallback(x, y, raw_w, raw_h)
+        && (!is_image_all_black(&gdi) || black_candidate.is_none())
+    {
+        diagnostics::log_info(
+            "capture.gdi",
+            &format!("Used Win32 GDI BitBlt fallback for ({x},{y} {raw_w}x{raw_h})"),
+        );
+        return Ok(gdi);
+    }
+
+    if let Some(black) = black_candidate {
+        return Ok(black);
+    }
+
+    Err(xcap_err.unwrap_or_else(|| "Screen capture failed".to_string()))
+}
 
 pub struct CapturedScreen {
     pub image: RgbaImage,
@@ -125,12 +188,11 @@ fn capture_single_monitor(monitor: &Monitor) -> Result<CapturedScreen, String> {
     let reported_scale = monitor.scale_factor().unwrap_or(1.0).max(1.0);
     let physical_size_mm = platform::monitor_physical_size_mm(x, y, raw_w, raw_h);
 
-    let img = match platform::capture_monitor_fast(x, y, raw_w, raw_h) {
-        Some(fast) => fast,
-        None => monitor
+    let img = capture_monitor_with_fallback(x, y, raw_w, raw_h, || {
+        monitor
             .capture_image()
-            .map_err(|e| format!("Screen capture failed (check Screen Recording permission): {e}"))?,
-    };
+            .map_err(|e| format!("Screen capture failed (check Screen Recording permission): {e}"))
+    })?;
 
     Ok(finalize_captured_screen(
         img,
@@ -213,13 +275,15 @@ pub fn capture_all_monitors() -> Result<Vec<CapturedScreen>, String> {
                     m.physical_size_mm,
                 );
                 scope.spawn(move || {
-                    let img = platform::capture_monitor_fast(x, y, raw_w, raw_h).or_else(|| {
+                    let img = capture_monitor_with_fallback(x, y, raw_w, raw_h, || {
                         let cx = x.saturating_add((raw_w / 2) as i32);
                         let cy = y.saturating_add((raw_h / 2) as i32);
                         Monitor::from_point(cx, cy)
-                            .ok()
-                            .and_then(|m| m.capture_image().ok())
-                    })?;
+                            .map_err(|e| e.to_string())?
+                            .capture_image()
+                            .map_err(|e| e.to_string())
+                    })
+                    .ok()?;
                     Some(finalize_captured_screen(
                         img,
                         x,
@@ -553,9 +617,9 @@ pub fn crop_monitors_region(
             let ry1 = ((u64::from(src_y + crop_h) * u64::from(img_h))
                 .div_ceil(u64::from(target_h.max(1))) as u32)
                 .clamp(ry0 + 1, img_h);
-            let sub_src = image::imageops::crop_imm(&s.image, rx0, ry0, rx1 - rx0, ry1 - ry0).to_image();
+            let sub_src = image::imageops::crop_imm(&s.image, rx0, ry0, rx1 - rx0, ry1 - ry0);
             let resized = image::imageops::resize(
-                &sub_src,
+                &*sub_src,
                 crop_w,
                 crop_h,
                 image::imageops::FilterType::Triangle,
@@ -1004,5 +1068,50 @@ mod tests {
         assert_eq!(comp.logical_height, 1080.0);
         assert_eq!(comp.image.width(), 6720);
         assert_eq!(comp.image.height(), 2160);
+    }
+
+    #[test]
+    fn is_image_all_black_detects_black_and_non_black_frames() {
+        let empty = RgbaImage::new(0, 0);
+        assert!(is_image_all_black(&empty));
+
+        let black = RgbaImage::from_pixel(32, 32, image::Rgba([0, 0, 0, 255]));
+        assert!(is_image_all_black(&black));
+
+        let mut single_px = black;
+        single_px.put_pixel(31, 31, image::Rgba([0, 1, 0, 255]));
+        assert!(!is_image_all_black(&single_px));
+    }
+
+    #[test]
+    fn windows_2560x1600_150_dpi_metrics_and_crop_accuracy() {
+        let m = compute_screen_metrics(2560, 1600, 2560, 1600, 1.5, true);
+        assert!((m.logical_width - (2560.0 / 1.5)).abs() < 0.01);
+        assert!((m.logical_height - (1600.0 / 1.5)).abs() < 0.01);
+        assert_eq!(m.physical_width, 2560);
+        assert_eq!(m.physical_height, 1600);
+        assert!(m.physical_coords);
+
+        let mut img = RgbaImage::from_pixel(2560, 1600, image::Rgba([15, 25, 35, 255]));
+        img.put_pixel(150, 300, image::Rgba([220, 110, 40, 255]));
+        let screen = CapturedScreen {
+            image: img,
+            x: 0,
+            y: 0,
+            logical_width: m.logical_width,
+            logical_height: m.logical_height,
+            scale_factor: 1.5,
+            physical_width: 2560,
+            physical_height: 1600,
+            physical_coords: true,
+            physical_size_mm: None,
+        };
+        let virt = composite_monitors_metadata(std::slice::from_ref(&screen));
+        // Logical rect [100..300, 200..400] at 150% DPI -> physical [150..450, 300..600] (300x300 px)
+        let sel = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(300.0, 400.0));
+        let cropped = crop_monitors_region(&[screen], &virt, sel);
+        assert_eq!(cropped.width(), 300);
+        assert_eq!(cropped.height(), 300);
+        assert_eq!(*cropped.get_pixel(0, 0), image::Rgba([220, 110, 40, 255]));
     }
 }

@@ -6,7 +6,7 @@
 
 **Ultra-fast, ~1.9 MB cross-platform screenshot & live screen-annotation app in Rust.**
 
-[![Release v0.7.8](https://img.shields.io/badge/release-v0.7.8-5EEAD4?style=flat-square&logo=github&logoColor=white)](https://github.com/Byakatris/ShotCraft/releases/latest)
+[![Release v0.7.9](https://img.shields.io/badge/release-v0.7.9-5EEAD4?style=flat-square&logo=github&logoColor=white)](https://github.com/Byakatris/ShotCraft/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Byakatris/ShotCraft/ci.yml?branch=main&style=flat-square&label=CI%20(macOS%20%7C%20Win%20%7C%20Linux))](https://github.com/Byakatris/ShotCraft/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -14,26 +14,25 @@
 
 ---
 
-## Download `v0.7.8`
+## Download `v0.7.9`
 
 Pick your platform for a direct 1-click installer (or view [all releases](https://github.com/Byakatris/ShotCraft/releases/latest)):
 
 | Platform | Direct Installer | Architecture |
 | :--- | :--- | :--- |
-| **macOS** | [**Download `ShotCraft-v0.7.8.dmg`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.8/ShotCraft-v0.7.8.dmg) | Apple Silicon (`arm64`) |
-| **Windows (x64)** | [**Download `ShotCraft-v0.7.8-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.8/ShotCraft-v0.7.8-Setup.exe) | Windows 10/11 (`x64`) |
-| **Windows (ARM64)** | [**Download `ShotCraft-v0.7.8-arm64-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.8/ShotCraft-v0.7.8-arm64-Setup.exe) | Windows 11 (`arm64`) |
-| **Linux (Debian / Ubuntu)** | [**Download `ShotCraft-v0.7.8-linux-amd64.deb`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.8/ShotCraft-v0.7.8-linux-amd64.deb) | Ubuntu / Debian (`amd64`) |
-| **Linux (Universal)** | [**Download `ShotCraft-v0.7.8-linux-x86_64.tar.gz`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.8/ShotCraft-v0.7.8-linux-x86_64.tar.gz) | Any x86_64 distro |
+| **macOS** | [**Download `ShotCraft-v0.7.9.dmg`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.9/ShotCraft-v0.7.9.dmg) | Apple Silicon (`arm64`) |
+| **Windows (x64)** | [**Download `ShotCraft-v0.7.9-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.9/ShotCraft-v0.7.9-Setup.exe) | Windows 10/11 (`x64`) |
+| **Windows (ARM64)** | [**Download `ShotCraft-v0.7.9-arm64-Setup.exe`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.9/ShotCraft-v0.7.9-arm64-Setup.exe) | Windows 11 (`arm64`) |
+| **Linux (Debian / Ubuntu)** | [**Download `ShotCraft-v0.7.9-linux-amd64.deb`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.9/ShotCraft-v0.7.9-linux-amd64.deb) | Ubuntu / Debian (`amd64`) |
+| **Linux (Universal)** | [**Download `ShotCraft-v0.7.9-linux-x86_64.tar.gz`**](https://github.com/Byakatris/ShotCraft/releases/download/v0.7.9/ShotCraft-v0.7.9-linux-x86_64.tar.gz) | Any x86_64 distro |
 
 ---
 
-## What's New in `v0.7.8`
+## What's New in `v0.7.9`
 
-- **Ruler Tool (`=`):** Measure distances on any screenshot or live screen with `+` crosshairs at both ends, a thin precision line, adjustable label size, smart auto-placement (Top/Bottom/Left/Right inside selection/screen bounds), and a clean frosted-glass blur behind the digits (matching Text annotations on GPU & CPU export).
-- **Physical Units (`px | mm | cm | in`) & Decimal Precision:** Automatically reads monitor physical dimensions across Windows (EDID + `GetDeviceCaps`), macOS (`CGDisplayScreenSize`), and Linux (`gdk::Monitor`), with unit switching and `0–4` decimal places in Settings (`Shift` snaps angle cleanly).
-- **`Ctrl`/`Cmd` Scale Calibration:** Hold `Ctrl` (Windows/Linux) or `Cmd` (macOS) and drag a reference segment, enter its real-world length (e.g. `3` or `3 m`), and measure everything else in the current overlay session relative to that scale.
-- **Settings Layout Polish & Multi-Agent Performance Optimizations:** Balanced **Behavior** / **Export** card layout, faster blur/rasterization and zero-alloc hot paths, reduced Windows overlay redraws and cursor flicker, cached HDR LUT & EDID lookups, and smaller release binaries.
+- **Windows 11 Intel iGPU & Hybrid/Optimus Overlay Fix:** Isolated the WGL OpenGL context onto a hidden `1×1` host window when using `WS_EX_LAYERED` + `UpdateLayeredWindow` and routed Intel iGPUs, hybrid iGPU+dGPU laptops (Advanced Optimus), and ARM64 Adreno away from `WGL_NV_DX_interop2`, eliminating full-screen blackouts on region selection and fullscreen capture.
+- **Reliable DXGI + GDI Capture Fallback:** Added live monitor GPU LUID adapter prioritization and fast GDI `BitBlt` fallback when DXGI Desktop Duplication yields an all-black frame (skipping 85 ms dead timeout retries), plus bounds-checked `SelectObject` safety and zero-copy `crop_imm` scaling.
+- **Multi-Agent Performance Optimizations:** Vectorized `force_opaque_bgra` and `clamp_premultiplied_bgra` with baseline SSE2/NEON SIMD, capped `CaptureFlashWindow` and `TrayMenuWindow` frame pacing on `WS_EX_LAYERED` Windows hosts, eliminated per-frame allocations/copies in `paint_annotations`, and added interior `inner2` fast-paths in `raster.rs`.
 
 > [!NOTE]
 > **macOS first launch:** Unsigned GitHub builds trigger macOS Gatekeeper. After moving **ShotCraft.app** to Applications, run once in Terminal:

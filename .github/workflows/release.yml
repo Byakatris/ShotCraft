@@ -243,11 +243,12 @@ jobs:
             "- **Checksums:** \`SHA256SUMS.txt\` (with optional \`SHA256SUMS.txt.sig\` Ed25519 signature)" \
             "" \
             "### Highlights" \
-            "- **Window-Isolated, Block-Based OCR (\`[-]\`):** Native Apple \`Vision.framework\` (macOS), WinRT \`OcrEngine\` (Windows), and Tesseract (Linux) across 10 languages (excluding Russian), with OS-window isolation, logical paragraph/phrase blocks, proximity selection groups, monotonic row-by-row ordering for CAD/ArchiCAD layouts, triple-click block selection, and instant \`Cmd/Ctrl+A\` / \`Cmd/Ctrl+C\` text copy" \
-            "- Native platform & DXGI Desktop Duplication capture pipeline with zero-delay \`WDA_EXCLUDEFROMCAPTURE\` on Windows, multi-monitor lazy region cropping, and multi-format PNG + \`CF_DIB\` clipboard" \
-            "- DirectComposition + \`WGL_NV_DX_interop2\` GPU presentation for all Windows overlays (preventing VRR/FreeSync/G-Sync monitor blackouts) with automatic \`WS_EX_LAYERED\` fallback" \
-            "- Native OS TLS (\`native-tls\` / Schannel & Security.framework) on Windows/macOS, \`ed25519-compact\` updater verification, \`fc-match\` system font discovery on Linux, and a re-check updates button next to **Update** in Settings" \
-            "- Zero-copy OpenGL screenshot textures, \`R8\` marker scratch FBO, depth/stencil-free surfaces, and VSync-paced DirectComposition presentation" \
+            "- **Ruler Tool (\`=\`) & Calibration:** Measure distances in \`px | mm | cm | in\` using real monitor EDID/physical dimensions, with \`Cmd/Ctrl\` drag-to-calibrate real-world scale and frosted-glass blur behind labels" \
+            "- **Windows 11 Intel iGPU & Hybrid/Optimus Overlay Fix:** Isolated WGL surface onto a hidden \`1×1\` host window for \`WS_EX_LAYERED\` overlays and routed Intel iGPUs, hybrid laptops, and ARM64 Adreno through SSE2/NEON-accelerated \`WindowsLayeredPresenter\`" \
+            "- **Capture & HDR/ACM Pipeline:** DXGI Desktop Duplication (BGRA8 + FP16 scRGB HDR) with live monitor GPU LUID priority, fast GDI \`BitBlt\` fallback, \`WDA_EXCLUDEFROMCAPTURE\`, and zero-copy \`crop_imm\` scaling" \
+            "- **Window-Isolated, Block-Based OCR (\`[-]\`):** Native Apple \`Vision.framework\` (macOS), WinRT \`OcrEngine\` (Windows), and Tesseract (Linux) across 10 languages with logical paragraph blocks and \`Cmd/Ctrl+A/C\` copy" \
+            "- Native OS TLS (\`native-tls\` / Schannel & Security.framework) on Windows/macOS, \`ed25519-compact\` updater verification, and \`fc-match\` system font discovery on Linux" \
+            "- Zero-copy OpenGL screenshot textures, \`R8\` marker scratch FBO, depth/stencil-free surfaces, and VSync/monitor-Hz-paced presentation" \
             "- Non-blocking async Copy/Save with \`RGB8\` PNG/WebP encoding, parallel \`CF_DIB\`+PNG Windows clipboard, and zero-polling Linux idle tray" \
             "- \`pyftsubset\` Roboto font (~68 KB), row-major integer blur, RDP freehand simplification, zero-clone Undo/Redo, and \`ULMO\`/\`xz -z9\`/SVG packaging" \
             > RELEASE_NOTES.md

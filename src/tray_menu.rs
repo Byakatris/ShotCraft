@@ -94,6 +94,7 @@ pub struct TrayMenuWindow {
     opened_at: Instant,
     has_received_focus: bool,
     selected_idx: Option<usize>,
+    frame_interval: Duration,
     next_repaint_at: Option<Instant>,
 }
 
@@ -142,6 +143,7 @@ impl TrayMenuWindow {
         let excluded_from_capture = gl_win.exclude_from_capture();
         let t = Strings::for_lang(settings.language);
         let theme = ThemeColors::from_positions(settings.bg_color_pos, settings.accent_color_pos);
+        let frame_interval = gl_win.monitor_frame_interval();
         let mut menu = Self {
             gl_win,
             excluded_from_capture,
@@ -158,6 +160,7 @@ impl TrayMenuWindow {
             opened_at: Instant::now(),
             has_received_focus: false,
             selected_idx: None,
+            frame_interval,
             next_repaint_at: None,
         };
 
@@ -470,8 +473,12 @@ impl TrayMenuWindow {
 
         let repaint_delay = self.gl_win.paint_frame([0.0, 0.0, 0.0, 0.0], full_output);
         if repaint_delay == Some(Duration::ZERO) {
-            self.next_repaint_at = None;
-            self.gl_win.window.request_redraw();
+            if cfg!(target_os = "windows") && !self.gl_win.is_dcomp() {
+                self.next_repaint_at = Some(Instant::now() + self.frame_interval);
+            } else {
+                self.next_repaint_at = None;
+                self.gl_win.window.request_redraw();
+            }
         } else {
             self.next_repaint_at = repaint_delay.map(|d| Instant::now() + d);
         }

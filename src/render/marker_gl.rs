@@ -381,8 +381,6 @@ impl MarkerGlState {
             gl.draw_elements(glow::TRIANGLES, indices.len() as i32, glow::UNSIGNED_INT, 0);
 
             gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-            gl.viewport(0, 0, sw, sh);
-            gl.scissor(bx, by, bw, bh);
             gl.blend_equation(glow::FUNC_ADD);
             gl.blend_func_separate(
                 glow::ONE,

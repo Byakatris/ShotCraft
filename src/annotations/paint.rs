@@ -246,10 +246,12 @@ pub(crate) fn tessellate_polylines_aa<S: AsRef<[Pos2]>>(
     (verts, indices, bbox)
 }
 
-fn mesh_from_cov_verts(verts: &[[f32; 3]], indices: &[u32], color: Color32) -> egui::Mesh {
-    let mut mesh = egui::Mesh::default();
+fn mesh_from_cov_verts(verts: &[[f32; 3]], indices: Vec<u32>, color: Color32) -> egui::Mesh {
+    let mut mesh = egui::Mesh {
+        indices,
+        ..Default::default()
+    };
     mesh.vertices.reserve(verts.len());
-    mesh.indices.extend_from_slice(indices);
     let base_a = color.a() as f32 / 255.0;
     let r = color.r() as f32;
     let g = color.g() as f32;
@@ -273,20 +275,21 @@ fn mesh_from_cov_verts(verts: &[[f32; 3]], indices: &[u32], color: Color32) -> e
 
 fn paint_polyline_group(
     painter: &egui::Painter,
-    polylines: Vec<Vec<Pos2>>,
+    mut polylines: Vec<Vec<Pos2>>,
     map_pt: &impl Fn(Pos2) -> Pos2,
     width: f32,
     color: Color32,
     round_caps: bool,
 ) {
-    let mapped: Vec<Vec<Pos2>> = polylines
-        .into_iter()
-        .map(|sub| sub.into_iter().map(map_pt).collect())
-        .collect();
+    for sub in &mut polylines {
+        for p in sub {
+            *p = map_pt(*p);
+        }
+    }
     let feather_px = 1.0 / painter.ctx().pixels_per_point().max(1.0);
-    let (verts, indices, _) = tessellate_polylines_aa(&mapped, width, round_caps, feather_px);
+    let (verts, indices, _) = tessellate_polylines_aa(&polylines, width, round_caps, feather_px);
     if !verts.is_empty() && !indices.is_empty() {
-        painter.add(egui::Shape::mesh(mesh_from_cov_verts(&verts, &indices, color)));
+        painter.add(egui::Shape::mesh(mesh_from_cov_verts(&verts, indices, color)));
     }
 }
 
@@ -359,29 +362,24 @@ pub fn paint_annotations(
                 }
                 let marker_col = crate::material::with_alpha(*color, MARKER_ALPHA);
                 let smoothed = smooth_chaikin(points);
-                let polylines = if *dashed {
+                let mut polylines = if *dashed {
                     let (dash_len, gap_len) = dash_params(*thickness * MARKER_WIDTH_MULT, true);
                     sample_dashed_polyline(&smoothed, dash_len, gap_len)
                 } else {
                     vec![smoothed]
                 };
-                let mapped: Vec<Vec<Pos2>> = polylines
-                    .into_iter()
-                    .map(|sub| sub.into_iter().map(map_pt).collect())
-                    .collect();
+                for sub in &mut polylines {
+                    for p in sub {
+                        *p = map_pt(*p);
+                    }
+                }
                 let feather_px = 1.0 / painter.ctx().pixels_per_point().max(1.0);
                 let (verts, indices, bbox) =
-                    tessellate_polylines_aa(&mapped, width, !*dashed, feather_px);
+                    tessellate_polylines_aa(&polylines, width, !*dashed, feather_px);
                 if !verts.is_empty() && !indices.is_empty() {
                     if let Some(gl_state) = marker_gl {
                         let clipped = bbox.intersect(painter.clip_rect());
                         if clipped.is_positive() {
-                            let mut flat_verts = Vec::with_capacity(verts.len() * 3);
-                            for &[x, y, cov] in &verts {
-                                flat_verts.push(x);
-                                flat_verts.push(y);
-                                flat_verts.push(cov);
-                            }
                             let rgb = [
                                 color.r() as f32 / 255.0,
                                 color.g() as f32 / 255.0,
@@ -398,7 +396,7 @@ pub fn paint_annotations(
                                                 glow_painter.gl(),
                                                 &info,
                                                 glow_painter.intermediate_fbo(),
-                                                &flat_verts,
+                                                verts.as_flattened(),
                                                 &indices,
                                                 rgb,
                                                 alpha,
@@ -412,7 +410,7 @@ pub fn paint_annotations(
                     } else {
                         painter.add(egui::Shape::mesh(mesh_from_cov_verts(
                             &verts,
-                            &indices,
+                            indices,
                             marker_col,
                         )));
                     }
@@ -459,7 +457,7 @@ pub fn paint_annotations(
                     let feather_px = 1.0 / painter.ctx().pixels_per_point().max(1.0);
                     let (verts, indices, _) = tessellate_polylines_aa(&segs, lw, true, feather_px);
                     if !verts.is_empty() && !indices.is_empty() {
-                        painter.add(egui::Shape::mesh(mesh_from_cov_verts(&verts, &indices, *color)));
+                        painter.add(egui::Shape::mesh(mesh_from_cov_verts(&verts, indices, *color)));
                     }
                 }
             }
@@ -507,6 +505,11 @@ pub fn paint_annotations(
                 font,
                 box_size,
             } => {
+                if !map_rect(ann.bounding_rect()).expand(16.0).intersects(clip_rect)
+                    && selected_idx != Some(idx)
+                {
+                    continue;
+                }
                 let font_id = egui::FontId::new(
                     *size * view_scale,
                     egui::FontFamily::Name(font.egui_family().into()),
@@ -571,7 +574,13 @@ pub fn paint_annotations(
                 thickness,
                 filled,
             } => {
-                let pts = ellipse_points(map_rect(*rect), 48);
+                let lrect = map_rect(*rect);
+                if !lrect.expand(*thickness * view_scale + 8.0).intersects(clip_rect)
+                    && selected_idx != Some(idx)
+                {
+                    continue;
+                }
+                let pts = ellipse_points(lrect, 48);
                 if *filled {
                     painter.add(egui::Shape::convex_polygon(pts, *color, Stroke::NONE));
                 } else {
@@ -589,6 +598,11 @@ pub fn paint_annotations(
             } => {
                 let cr = rect_corner_radius(*thickness, rect.width(), rect.height()) * view_scale;
                 let lrect = map_rect(*rect);
+                if !lrect.expand(*thickness * view_scale + 8.0).intersects(clip_rect)
+                    && selected_idx != Some(idx)
+                {
+                    continue;
+                }
                 if *filled {
                     painter.rect_filled(lrect, cr, *color);
                 } else {
@@ -608,6 +622,11 @@ pub fn paint_annotations(
             } => {
                 let lpos = map_pt(*pos);
                 let rad = *radius * view_scale;
+                if !Rect::from_center_size(lpos, Vec2::splat((rad + 8.0) * 2.0)).intersects(clip_rect)
+                    && selected_idx != Some(idx)
+                {
+                    continue;
+                }
                 painter.circle_filled(lpos, rad, *color);
                 painter.circle_stroke(lpos, rad, Stroke::new(1.5 * view_scale, Color32::BLACK));
                 let text_color = contrasting_fg(*color);
@@ -662,7 +681,7 @@ pub fn paint_annotations(
                 let feather_px = 1.0 / painter.ctx().pixels_per_point().max(1.0);
                 let (verts, indices, _) = tessellate_polylines_aa(&segs, lw, true, feather_px);
                 if !verts.is_empty() && !indices.is_empty() {
-                    painter.add(egui::Shape::mesh(mesh_from_cov_verts(&verts, &indices, *color)));
+                    painter.add(egui::Shape::mesh(mesh_from_cov_verts(&verts, indices, *color)));
                 }
                 if let Some(pill_global) = pill_global {
                     let pill_local = map_rect(pill_global);
@@ -770,15 +789,15 @@ pub fn draw_egui_arrow(
     };
     let feather_px = 1.0 / painter.ctx().pixels_per_point().max(1.0);
     let polys = [
-        vec![start, end],
-        vec![end, geom.wing_l],
-        vec![end, geom.wing_r],
+        [start, end],
+        [end, geom.wing_l],
+        [end, geom.wing_r],
     ];
     let (verts, indices, _) = tessellate_polylines_aa(&polys, stroke.width, true, feather_px);
     if !verts.is_empty() && !indices.is_empty() {
         painter.add(egui::Shape::mesh(mesh_from_cov_verts(
             &verts,
-            &indices,
+            indices,
             stroke.color,
         )));
     }
@@ -810,7 +829,7 @@ fn draw_egui_arrow_dashed(
     if !verts.is_empty() && !indices.is_empty() {
         painter.add(egui::Shape::mesh(mesh_from_cov_verts(
             &verts,
-            &indices,
+            indices,
             stroke.color,
         )));
     }

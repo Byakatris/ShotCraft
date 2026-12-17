@@ -124,7 +124,6 @@ pub fn exclude_window_from_capture(raw_handle: RawWindowHandle) -> bool {
 pub enum OverlayWinMode {
     DComp,
     LayeredPerPixel,
-    LayeredOpaque,
 }
 
 pub fn configure_overlay_window(
@@ -173,8 +172,8 @@ pub fn ensure_layered_style(raw_handle: RawWindowHandle) {
 }
 
 #[cfg(target_os = "windows")]
-pub fn ensure_opaque_layered_style(raw_handle: RawWindowHandle) {
-    imp::ensure_opaque_layered_style(raw_handle);
+pub fn monitor_active_gpu_luid(x: i32, y: i32, w: u32, h: u32) -> Option<(u32, i32)> {
+    imp::query_monitor_active_gpu_luid(x, y, w, h)
 }
 
 #[cfg(target_os = "macos")]
@@ -231,6 +230,10 @@ pub fn list_platform_windows(screen: &CapturedScreen) -> Option<Vec<WindowCandid
 
 pub fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<RgbaImage> {
     imp::capture_monitor_fast(x, y, w, h)
+}
+
+pub fn capture_monitor_fallback(x: i32, y: i32, w: u32, h: u32) -> Option<RgbaImage> {
+    imp::capture_monitor_fallback(x, y, w, h)
 }
 
 pub fn monitor_physical_size_mm(x: i32, y: i32, w: u32, h: u32) -> Option<(f32, f32)> {
@@ -417,6 +420,7 @@ pub(super) fn convert_scrgb_f16_rows_to_rgba(
             built
         }
     };
+    let lut_ref: &[u8; 65_536] = lut.as_slice().try_into().ok()?;
     let dst_row_bytes = (w as usize) * 4;
     let mut out = vec![0u8; dst_row_bytes * (h as usize)];
 
@@ -432,9 +436,9 @@ pub(super) fn convert_scrgb_f16_rows_to_rgba(
             let r = u16::from_le_bytes([s[0], s[1]]) as usize;
             let g = u16::from_le_bytes([s[2], s[3]]) as usize;
             let b = u16::from_le_bytes([s[4], s[5]]) as usize;
-            d[0] = lut[r];
-            d[1] = lut[g];
-            d[2] = lut[b];
+            d[0] = lut_ref[r];
+            d[1] = lut_ref[g];
+            d[2] = lut_ref[b];
             d[3] = 255;
         }
     }

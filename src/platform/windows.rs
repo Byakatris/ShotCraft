@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Cursor;
 use std::mem::{size_of, zeroed};
-use std::ptr::copy_nonoverlapping;
+use std::ptr::{copy_nonoverlapping, null_mut};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use windows::Win32::Devices::Display::{
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
     ERROR_MORE_DATA, ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT,
     RECT,
 };
@@ -35,12 +35,15 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
-    IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutput5,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFOHEADER, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MONITORINFOEXW, MonitorFromPoint,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HGDIOBJ,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -56,10 +59,10 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, MDT_RAW_DPI
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, LWA_ALPHA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
 
@@ -259,14 +262,6 @@ fn ensure_layered_hwnd(hwnd: HWND) {
     }
 }
 
-fn ensure_opaque_layered_hwnd(hwnd: HWND) {
-    ensure_layered_hwnd(hwnd);
-    // SAFETY: `hwnd` has `WS_EX_LAYERED`; setting `LWA_ALPHA` = 255 keeps it fully opaque while forcing DWM composition and preventing WGL Exclusive Fullscreen promotion.
-    unsafe {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-    }
-}
-
 fn apply_overlay_pos_hwnd(hwnd: HWND, x: i32, y: i32, w: u32, h: u32) {
     let cx = w.clamp(1, i32::MAX as u32) as i32;
     let cy = h.clamp(1, i32::MAX as u32) as i32;
@@ -306,7 +301,6 @@ pub(super) fn configure_overlay_window(
     match mode {
         super::OverlayWinMode::DComp => {}
         super::OverlayWinMode::LayeredPerPixel => ensure_layered_hwnd(hwnd),
-        super::OverlayWinMode::LayeredOpaque => ensure_opaque_layered_hwnd(hwnd),
     }
     if let Some((x, y, w, h)) = physical_bounds {
         apply_overlay_pos_hwnd(hwnd, x, y, w, h);
@@ -331,12 +325,6 @@ pub(super) fn set_window_foreground(raw_handle: RawWindowHandle) {
 pub(super) fn ensure_layered_style(raw_handle: RawWindowHandle) {
     if let Some(hwnd) = hwnd_from_raw(raw_handle) {
         ensure_layered_hwnd(hwnd);
-    }
-}
-
-pub(super) fn ensure_opaque_layered_style(raw_handle: RawWindowHandle) {
-    if let Some(hwnd) = hwnd_from_raw(raw_handle) {
-        ensure_opaque_layered_hwnd(hwnd);
     }
 }
 
@@ -754,22 +742,110 @@ pub(super) fn monitor_physical_size_mm(x: i32, y: i32, w: u32, h: u32) -> Option
     None
 }
 
+/// Query the live DXGI adapter LUID `(LowPart, HighPart)` currently driving the monitor at `(x, y, w, h)`
+/// via `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`. Dynamically tracks Advanced Optimus / MUX switches
+/// and multi-GPU external monitors in real time.
+pub(crate) fn query_monitor_active_gpu_luid(x: i32, y: i32, w: u32, h: u32) -> Option<(u32, i32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let pt = POINT {
+        x: x.saturating_add((w / 2) as i32),
+        y: y.saturating_add((h / 2) as i32),
+    };
+    // SAFETY: Queries `HMONITOR` at monitor center, retrieves its GDI device name, and matches
+    // it against active DisplayConfig paths to read the live `adapterId` LUID.
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut mi = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: size_of::<MONITORINFOEXW>() as u32,
+                ..zeroed()
+            },
+            ..zeroed()
+        };
+        if !GetMonitorInfoW(hmon, (&mut mi as *mut MONITORINFOEXW).cast()).as_bool() {
+            return None;
+        }
+        let target_gdi = wide_cstr_slice(&mi.szDevice);
+        let paths = query_active_display_paths()?;
+        for path in &paths {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut src_name.header) != ERROR_SUCCESS.0 as i32 {
+                continue;
+            }
+            if wide_cstr_slice(&src_name.viewGdiDeviceName) == target_gdi {
+                return Some((
+                    path.sourceInfo.adapterId.LowPart,
+                    path.sourceInfo.adapterId.HighPart,
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Rank DXGI adapters for capturing a monitor: exact live driving GPU LUID first, then hardware GPUs, then software.
+fn adapter_capture_priority(
+    luid: (u32, i32),
+    is_software: bool,
+    preferred_luid: Option<(u32, i32)>,
+) -> u8 {
+    if preferred_luid == Some(luid) {
+        0
+    } else if !is_software {
+        1
+    } else {
+        2
+    }
+}
+
 pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<RgbaImage> {
     if w == 0 || h == 0 {
         return None;
     }
-    // SAFETY: Creates standard DXGI factory/device/output duplication to grab a single presented BGRA8 or scRGB FP16 frame and maps a staging texture cleanly.
+    let preferred_luid = query_monitor_active_gpu_luid(x, y, w, h);
+    // SAFETY: Enumerates all DXGI adapters prioritized by live driving GPU LUID and desktop-attached outputs
+    // to grab a single presented BGRA8 or scRGB FP16 frame via Desktop Duplication.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut adapters: Vec<(u8, IDXGIAdapter1)> = Vec::new();
         let mut adapter_idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
             adapter_idx += 1;
+            let priority = match adapter.GetDesc1() {
+                Ok(desc) => {
+                    let luid = (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart);
+                    let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+                    adapter_capture_priority(luid, is_sw, preferred_luid)
+                }
+                Err(_) => 2,
+            };
+            adapters.push((priority, adapter));
+        }
+        adapters.sort_by_key(|(prio, _)| *prio);
+
+        for (_, adapter) in adapters {
             let mut output_idx = 0u32;
             while let Ok(output) = adapter.EnumOutputs(output_idx) {
                 output_idx += 1;
                 let Ok(desc) = output.GetDesc() else {
                     continue;
                 };
+                if !desc.AttachedToDesktop.as_bool() {
+                    continue;
+                }
                 let coords = desc.DesktopCoordinates;
                 if coords.left != x
                     || coords.top != y
@@ -783,7 +859,9 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                     return None;
                 }
 
-                let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
+                let Ok(adapter_base) = adapter.cast::<IDXGIAdapter>() else {
+                    continue;
+                };
                 let mut device = None;
                 let mut context = None;
                 if D3D11CreateDevice(
@@ -799,26 +877,35 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                 )
                 .is_err()
                 {
-                    return None;
+                    continue;
                 }
-                let device = device?;
-                let context = context?;
+                let (Some(device), Some(context)) = (device, context) else {
+                    continue;
+                };
                 let supported_formats = [
                     DXGI_FORMAT_R16G16B16A16_FLOAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                 ];
                 let dupl = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-                    output5
+                    match output5
                         .DuplicateOutput1(&device, 0, &supported_formats)
                         .or_else(|_| output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device))
-                        .ok()?
+                    {
+                        Ok(d) => d,
+                        Err(_) => continue,
+                    }
                 } else {
-                    let output1: IDXGIOutput1 = output.cast().ok()?;
-                    output1.DuplicateOutput(&device).ok()?
+                    let Ok(output1) = output.cast::<IDXGIOutput1>() else {
+                        continue;
+                    };
+                    match output1.DuplicateOutput(&device) {
+                        Ok(d) => d,
+                        Err(_) => continue,
+                    }
                 };
 
-                let mut captured: Option<RgbaImage> = None;
-                for timeout_ms in [20u32, 25, 25] {
+                let mut saw_all_black = false;
+                for timeout_ms in [25u32, 35, 50] {
                     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut res = None;
                     if let Err(err) = dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut res) {
@@ -827,6 +914,7 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                         }
                         break;
                     }
+                    let mut captured: Option<RgbaImage> = None;
                     let ready = frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
                     if ready
                         && let Some(res) = res
@@ -910,15 +998,105 @@ pub(super) fn capture_monitor_fast(x: i32, y: i32, w: u32, h: u32) -> Option<Rgb
                         }
                     }
                     let _ = dupl.ReleaseFrame();
-                    if captured.is_some() {
-                        return captured;
+                    if let Some(img) = captured {
+                        if !crate::capture::is_image_all_black(&img) {
+                            return Some(img);
+                        }
+                        saw_all_black = true;
+                        break;
                     }
                 }
-                return None;
+                if saw_all_black {
+                    crate::diagnostics::log_info(
+                        "capture.dxgi",
+                        &format!(
+                            "DXGI Desktop Duplication returned all-black frame for ({x},{y} {w}x{h}); falling back"
+                        ),
+                    );
+                }
             }
         }
     }
     None
+}
+
+/// Universal Win32 GDI `BitBlt(SRCCOPY | CAPTUREBLT)` fallback that works across hybrid iGPU+dGPU,
+/// Intel/NVIDIA/AMD/Qualcomm, Advanced Optimus MUX, DisplayLink, and RDP sessions.
+pub(super) fn capture_monitor_fallback(x: i32, y: i32, w: u32, h: u32) -> Option<RgbaImage> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let wi = i32::try_from(w).ok()?;
+    let hi = i32::try_from(h).ok()?;
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+
+    // SAFETY: Acquires desktop DC, creates compatible memory DC + top-down 32-bit DIBSection,
+    // blits physical desktop coordinates `(x, y, w, h)`, copies BGRA->RGBA, and releases all handles.
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: wi,
+            biHeight: -hi, // negative = top-down DIB matching RgbaImage row order
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = null_mut();
+        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let Ok(dib) = dib else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
+        let blt_ok = !old_bmp.is_invalid()
+            && BitBlt(mem_dc, 0, 0, wi, hi, Some(screen_dc), x, y, SRCCOPY | CAPTUREBLT).is_ok();
+        let img = if blt_ok {
+            let src = std::slice::from_raw_parts(bits.cast::<u8>(), byte_len);
+            let mut out = vec![0u8; byte_len];
+            for (s, d) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+            RgbaImage::from_raw(w, h, out)
+        } else {
+            None
+        };
+
+        if !old_bmp.is_invalid() {
+            SelectObject(mem_dc, old_bmp);
+        }
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        img
+    }
 }
 
 unsafe fn alloc_global_bytes(data: &[u8]) -> Result<HGLOBAL, String> {

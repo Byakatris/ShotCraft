@@ -970,6 +970,19 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                 wake_until = Some(wake_until.map_or(t, |w| w.min(t)));
             }
         }
+        if let Some(flash) = &mut self.flash
+            && let Some(flash_wake) = flash.next_wakeup_at()
+        {
+            let next_tick = if now >= flash_wake {
+                flash.on_wakeup_tick(now);
+                flash.next_wakeup_at()
+            } else {
+                Some(flash_wake)
+            };
+            if let Some(t) = next_tick {
+                wake_until = Some(wake_until.map_or(t, |w| w.min(t)));
+            }
+        }
         if let Some(deadline) = wake_until {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {

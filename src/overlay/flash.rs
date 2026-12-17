@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use image::RgbaImage;
@@ -68,6 +68,8 @@ pub struct CaptureFlashWindow {
     accent: Color32,
     badge: Option<String>,
     started_at: Option<Instant>,
+    frame_interval: Duration,
+    next_repaint_at: Option<Instant>,
 }
 
 impl CaptureFlashWindow {
@@ -135,6 +137,7 @@ impl CaptureFlashWindow {
             None => None,
         };
 
+        let frame_interval = gl_win.monitor_frame_interval();
         let mut flash = Self {
             gl_win,
             tex_id,
@@ -143,6 +146,8 @@ impl CaptureFlashWindow {
             accent,
             badge,
             started_at: None,
+            frame_interval,
+            next_repaint_at: None,
         };
         if let Some(initial) = compute_flash_frame(0.0, flash.logical_size) {
             flash.paint_flash_frame(initial);
@@ -156,6 +161,19 @@ impl CaptureFlashWindow {
 
     pub fn window_id(&self) -> WindowId {
         self.gl_win.window_id()
+    }
+
+    pub fn next_wakeup_at(&self) -> Option<Instant> {
+        self.next_repaint_at
+    }
+
+    pub fn on_wakeup_tick(&mut self, now: Instant) {
+        if let Some(at) = self.next_repaint_at
+            && now >= at
+        {
+            self.next_repaint_at = None;
+            self.gl_win.window.request_redraw();
+        }
     }
 
     fn sync_logical_size(&mut self) {
@@ -236,11 +254,12 @@ impl CaptureFlashWindow {
                     4.0,
                     border_col,
                 );
-                painter.text(
-                    Pos2::new(pill_rect.left() + 24.0, pill_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    badge_text,
-                    font,
+                painter.galley(
+                    Pos2::new(
+                        pill_rect.left() + 24.0,
+                        pill_rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
                     text_col,
                 );
             }
@@ -273,9 +292,14 @@ impl CaptureFlashWindow {
         };
 
         self.paint_flash_frame(frame);
-        // VSync (`SwapInterval::Wait(1)`) paces every animation frame at native display Hz (60..520+ Hz)
-        // using pure wall-clock elapsed time without OS timer quantization.
-        self.gl_win.window.request_redraw();
+        if cfg!(target_os = "windows") && !self.gl_win.is_dcomp() {
+            // Layered windows do not wait on DWM/WGL VSync, so pace frames to monitor Hz.
+            self.next_repaint_at = Some(Instant::now() + self.frame_interval);
+        } else {
+            // VSync (`SwapInterval::Wait(1)`) paces every animation frame at native display Hz (60..520+ Hz).
+            self.next_repaint_at = None;
+            self.gl_win.window.request_redraw();
+        }
         false
     }
 }

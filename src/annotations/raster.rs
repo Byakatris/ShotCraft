@@ -480,6 +480,8 @@ fn raster_px_polylines_masked(
     let mut row_spans = vec![(mask_w, 0usize); mask_h];
     let outer = radius + 0.5;
     let outer2 = outer * outer;
+    let inner = (outer - 1.0).max(0.0);
+    let inner2 = inner * inner;
     let pad = (radius + 1.5).ceil() as i32;
 
     let stamp_seg = |mask: &mut [u8],
@@ -533,7 +535,11 @@ fn raster_px_polylines_masked(
                 let dy = fy - (ay + aby * t);
                 let d2 = dx * dx + dy * dy;
                 if d2 <= outer2 {
-                    let cov = ((outer - d2.sqrt()).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let cov = if d2 <= inner2 {
+                        255
+                    } else {
+                        ((outer - d2.sqrt()).clamp(0.0, 1.0) * 255.0).round() as u8
+                    };
                     let mx = (x - min_x) as usize;
                     let idx = row_off + mx;
                     if cov > mask[idx] {
@@ -1049,6 +1055,8 @@ fn raster_disc(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, color: Rgba<u
     }
     let outer = radius + 0.5;
     let outer2 = outer * outer;
+    let inner = (outer - 1.0).max(0.0);
+    let inner2 = inner * inner;
     let min_x = ((cx - radius - 1.5).floor() as i32).clamp(0, w - 1);
     let max_x = ((cx + radius + 1.5).ceil() as i32).clamp(0, w - 1);
     let min_y = ((cy - radius - 1.5).floor() as i32).clamp(0, h - 1);
@@ -1060,7 +1068,11 @@ fn raster_disc(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, color: Rgba<u
             let dx = x as f32 + 0.5 - cx;
             let d2 = dx * dx + dy * dy;
             if d2 <= outer2 {
-                let cov = (outer - d2.sqrt()).clamp(0.0, 1.0);
+                let cov = if d2 <= inner2 {
+                    1.0
+                } else {
+                    (outer - d2.sqrt()).clamp(0.0, 1.0)
+                };
                 if cov > 0.0 {
                     blend_pixel(img, x as u32, y as u32, color, cov);
                 }
