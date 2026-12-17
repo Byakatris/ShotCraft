@@ -435,11 +435,11 @@ pub fn parse_github_release_json(
     })
 }
 
-fn build_agent(connect_secs: u64, global_secs: u64) -> ureq::Agent {
+fn build_agent_with_redirects(connect_secs: u64, global_secs: u64, max_redirects: u32) -> ureq::Agent {
     let builder = ureq::Agent::config_builder()
         .https_only(true)
         .http_status_as_error(false)
-        .max_redirects(5)
+        .max_redirects(max_redirects)
         .timeout_connect(Some(Duration::from_secs(connect_secs)))
         .timeout_global(Some(Duration::from_secs(global_secs)))
         .user_agent(format!("ShotCraft/{CURRENT_VERSION}"));
@@ -453,6 +453,10 @@ fn build_agent(connect_secs: u64, global_secs: u64) -> ureq::Agent {
     );
 
     builder.build().into()
+}
+
+fn build_agent(connect_secs: u64, global_secs: u64) -> ureq::Agent {
+    build_agent_with_redirects(connect_secs, global_secs, 5)
 }
 
 fn http_get_text_with_etag(
@@ -644,16 +648,119 @@ pub fn cleanup_old_updates() {
     }
 }
 
-/// Check GitHub Releases (`latest`) using optional `If-None-Match` ETag caching.
+fn canonical_asset_name(version: &str, target: PlatformTarget) -> Option<String> {
+    match target {
+        PlatformTarget::MacOsArm64 | PlatformTarget::MacOsX64 => {
+            Some(format!("ShotCraft-v{version}.dmg"))
+        }
+        PlatformTarget::WindowsX64 => Some(format!("ShotCraft-v{version}-Setup.exe")),
+        PlatformTarget::WindowsArm64 => Some(format!("ShotCraft-v{version}-arm64-Setup.exe")),
+        PlatformTarget::LinuxDeb => Some(format!("ShotCraft-v{version}-linux-amd64.deb")),
+        PlatformTarget::LinuxTarGz => Some(format!("ShotCraft-v{version}-linux-x86_64.tar.gz")),
+        PlatformTarget::Unsupported => None,
+    }
+}
+
+fn release_info_from_redirect_location(
+    location: &str,
+    target: PlatformTarget,
+) -> Result<ReleaseInfo, UpdaterError> {
+    const TAG_PREFIX: &str = "https://github.com/Byakatris/ShotCraft/releases/tag/";
+    let trimmed = location.trim();
+    if !is_trusted_release_page_url(trimmed) {
+        return Err(UpdaterError::UntrustedUrl(format!(
+            "Untrusted redirect location: {trimmed}"
+        )));
+    }
+    let raw_tag = trimmed
+        .strip_prefix(TAG_PREFIX)
+        .ok_or_else(|| UpdaterError::Parse(format!("Unexpected redirect URL: {trimmed}")))?;
+    let tag_name = raw_tag
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    if tag_name.is_empty() || tag_name.contains('/') || parse_semver(tag_name).is_none() {
+        return Err(UpdaterError::Parse(format!(
+            "Invalid release tag in redirect: {trimmed}"
+        )));
+    }
+    let version = tag_name
+        .strip_prefix('v')
+        .or_else(|| tag_name.strip_prefix('V'))
+        .unwrap_or(tag_name)
+        .to_string();
+    let raw_asset = canonical_asset_name(&version, target).ok_or_else(|| {
+        UpdaterError::UnsupportedPlatform(format!("Unsupported platform for update: {target:?}"))
+    })?;
+    let asset_name = sanitize_asset_filename(&raw_asset)?;
+    let base_dl = format!("https://github.com/Byakatris/ShotCraft/releases/download/{tag_name}");
+    let download_url = format!("{base_dl}/{asset_name}");
+    if !is_trusted_download_url(&download_url) {
+        return Err(UpdaterError::UntrustedUrl(format!(
+            "Untrusted download URL rejected: {download_url}"
+        )));
+    }
+    Ok(ReleaseInfo {
+        version,
+        tag_name: tag_name.to_string(),
+        html_url: format!("{TAG_PREFIX}{tag_name}"),
+        asset_name,
+        download_url,
+        asset_size: None,
+        checksums_url: Some(format!("{base_dl}/SHA256SUMS.txt")),
+        checksums_sig_url: Some(format!("{base_dl}/SHA256SUMS.txt.sig")),
+    })
+}
+
+fn fetch_latest_via_redirect(target: PlatformTarget) -> Result<ReleaseInfo, UpdaterError> {
+    let agent = build_agent_with_redirects(10, 20, 0);
+    let res = agent
+        .head(RELEASES_PAGE_URL)
+        .call()
+        .map_err(|e| UpdaterError::Network(format!("Redirect probe failed: {e}")))?;
+    let status = res.status().as_u16();
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Err(UpdaterError::Network(format!(
+            "Redirect probe returned status {status}"
+        )));
+    }
+    let location = res
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| UpdaterError::Parse("Redirect response missing Location header".into()))?;
+    release_info_from_redirect_location(location, target)
+}
+
+/// Check GitHub Releases (`latest`) using optional `If-None-Match` ETag caching,
+/// falling back to `HEAD /releases/latest` redirect if the API rate-limits (`403`/`429`).
 pub fn check_for_updates(cached_etag: Option<&str>) -> Result<UpdateCheckResult, UpdaterError> {
-    let Some((json, etag)) = http_get_text_with_etag(RELEASES_API_URL, cached_etag)? else {
-        return Ok(UpdateCheckResult::NotModified);
-    };
-    let info = parse_github_release_json(&json, current_platform_target())?;
-    if is_newer_version(CURRENT_VERSION, &info.version) {
-        Ok(UpdateCheckResult::Available { info, etag })
-    } else {
-        Ok(UpdateCheckResult::UpToDate { etag })
+    match http_get_text_with_etag(RELEASES_API_URL, cached_etag) {
+        Ok(None) => Ok(UpdateCheckResult::NotModified),
+        Ok(Some((json, etag))) => {
+            let info = parse_github_release_json(&json, current_platform_target())?;
+            if is_newer_version(CURRENT_VERSION, &info.version) {
+                Ok(UpdateCheckResult::Available { info, etag })
+            } else {
+                Ok(UpdateCheckResult::UpToDate { etag })
+            }
+        }
+        Err(UpdaterError::Network(msg))
+            if msg.contains("status 403") || msg.contains("status 429") =>
+        {
+            crate::diagnostics::log_info(
+                "updater.check",
+                &format!("GitHub API rate-limited ({msg}); falling back to releases/latest redirect"),
+            );
+            let info = fetch_latest_via_redirect(current_platform_target())?;
+            if is_newer_version(CURRENT_VERSION, &info.version) {
+                Ok(UpdateCheckResult::Available { info, etag: None })
+            } else {
+                Ok(UpdateCheckResult::UpToDate { etag: None })
+            }
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -1284,5 +1391,54 @@ mod tests {
 }"#;
         let err = parse_github_release_json(tampered, PlatformTarget::MacOsArm64).unwrap_err();
         assert!(matches!(err, UpdaterError::UntrustedUrl(_)));
+    }
+
+    #[test]
+    fn redirect_location_parses_all_platforms_and_rejects_untrusted() {
+        let loc = "https://github.com/Byakatris/ShotCraft/releases/tag/v0.7.9?utm_source=test";
+        let mac = release_info_from_redirect_location(loc, PlatformTarget::MacOsArm64).unwrap();
+        assert_eq!(mac.version, "0.7.9");
+        assert_eq!(mac.tag_name, "v0.7.9");
+        assert_eq!(mac.asset_name, "ShotCraft-v0.7.9.dmg");
+        assert_eq!(
+            mac.download_url,
+            "https://github.com/Byakatris/ShotCraft/releases/download/v0.7.9/ShotCraft-v0.7.9.dmg"
+        );
+        assert_eq!(
+            mac.checksums_url.as_deref(),
+            Some("https://github.com/Byakatris/ShotCraft/releases/download/v0.7.9/SHA256SUMS.txt")
+        );
+
+        let win64 = release_info_from_redirect_location(loc, PlatformTarget::WindowsX64).unwrap();
+        assert_eq!(win64.asset_name, "ShotCraft-v0.7.9-Setup.exe");
+
+        let win_arm =
+            release_info_from_redirect_location(loc, PlatformTarget::WindowsArm64).unwrap();
+        assert_eq!(win_arm.asset_name, "ShotCraft-v0.7.9-arm64-Setup.exe");
+
+        let deb = release_info_from_redirect_location(loc, PlatformTarget::LinuxDeb).unwrap();
+        assert_eq!(deb.asset_name, "ShotCraft-v0.7.9-linux-amd64.deb");
+
+        let tar = release_info_from_redirect_location(loc, PlatformTarget::LinuxTarGz).unwrap();
+        assert_eq!(tar.asset_name, "ShotCraft-v0.7.9-linux-x86_64.tar.gz");
+
+        assert!(matches!(
+            release_info_from_redirect_location(loc, PlatformTarget::Unsupported),
+            Err(UpdaterError::UnsupportedPlatform(_))
+        ));
+        assert!(matches!(
+            release_info_from_redirect_location(
+                "https://evil.invalid/Byakatris/ShotCraft/releases/tag/v0.7.9",
+                PlatformTarget::MacOsArm64
+            ),
+            Err(UpdaterError::UntrustedUrl(_))
+        ));
+        assert!(matches!(
+            release_info_from_redirect_location(
+                "https://github.com/Byakatris/ShotCraft/releases/tag/not-a-semver",
+                PlatformTarget::MacOsArm64
+            ),
+            Err(UpdaterError::Parse(_))
+        ));
     }
 }
