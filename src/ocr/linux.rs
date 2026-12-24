@@ -55,8 +55,8 @@ fn build_tesseract_lang_arg(ui_lang: Language) -> Option<String> {
         return None;
     }
     let set: HashSet<&str> = installed.iter().map(String::as_str).collect();
-    let mut picked: Vec<&str> = Vec::new();
-    let mut push_if = |code: &str| {
+    let mut picked: Vec<&'static str> = Vec::new();
+    let mut push_if = |code: &'static str| {
         if set.contains(code) && !picked.contains(&code) && picked.len() < 4 {
             picked.push(code);
         }
