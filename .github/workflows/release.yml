@@ -34,8 +34,8 @@ jobs:
           if ! command -v pngquant >/dev/null 2>&1; then
             brew install pngquant || true
           fi
-          chmod +x package_dmg.sh
-          ./package_dmg.sh
+          chmod +x scripts/package_dmg.sh
+          ./scripts/package_dmg.sh
           dist/ShotCraft.app/Contents/MacOS/ShotCraft --version
           dist/ShotCraft.app/Contents/MacOS/ShotCraft --smoke-test
 
@@ -71,8 +71,8 @@ jobs:
           SHOTCRAFT_RELEASE_PUBKEY: ${{ secrets.SHOTCRAFT_RELEASE_PUBKEY }}
         run: |
           export PATH="/c/Program Files (x86)/NSIS:/c/ProgramData/chocolatey/bin:${PATH}"
-          chmod +x package_windows.sh
-          ./package_windows.sh
+          chmod +x scripts/package_windows.sh
+          ./scripts/package_windows.sh
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -116,8 +116,8 @@ jobs:
           SHOTCRAFT_RELEASE_PUBKEY: ${{ secrets.SHOTCRAFT_RELEASE_PUBKEY }}
         run: |
           export PATH="/c/Program Files (x86)/NSIS:/c/Program Files/NSIS:/c/ProgramData/chocolatey/bin:${PATH}"
-          chmod +x package_windows.sh
-          WIN_ARCH=arm64 ./package_windows.sh
+          chmod +x scripts/package_windows.sh
+          WIN_ARCH=arm64 ./scripts/package_windows.sh
           powershell -NoProfile -Command '$b=[IO.File]::ReadAllBytes("target/aarch64-pc-windows-msvc/release/shotcraft.exe"); $pe=[BitConverter]::ToInt32($b,0x3c); $m=[BitConverter]::ToUInt16($b,$pe+4); Write-Host ("PE Machine: 0x{0:X4}" -f $m); if($m -ne 0xAA64){ exit 1 }'
 
       - name: Upload Windows ARM64 artifact
@@ -171,8 +171,8 @@ jobs:
         env:
           SHOTCRAFT_RELEASE_PUBKEY: ${{ secrets.SHOTCRAFT_RELEASE_PUBKEY }}
         run: |
-          chmod +x package_linux.sh
-          ./package_linux.sh
+          chmod +x scripts/package_linux.sh
+          ./scripts/package_linux.sh
           dpkg-deb --info dist/ShotCraft-v*-linux-amd64.deb
           xvfb-run -a target/release/shotcraft --version
           xvfb-run -a target/release/shotcraft --smoke-test
