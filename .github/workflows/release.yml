@@ -243,20 +243,21 @@ jobs:
             "- **Checksums:** \`SHA256SUMS.txt\` (with optional \`SHA256SUMS.txt.sig\` Ed25519 signature)" \
             "" \
             "### Highlights" \
-            "- **Ruler Tool (\`=\`) & Calibration:** Measure distances in \`px | mm | cm | in\` using real monitor EDID/physical dimensions, with \`Cmd/Ctrl\` drag-to-calibrate real-world scale and frosted-glass blur behind labels" \
-            "- **Windows 11 Intel iGPU & Hybrid/Optimus Overlay Fix:** Isolated WGL surface onto a hidden \`1×1\` host window for \`WS_EX_LAYERED\` overlays and routed Intel iGPUs, hybrid laptops, and ARM64 Adreno through SSE2/NEON-accelerated \`WindowsLayeredPresenter\`" \
-            "- **Capture & HDR/ACM Pipeline:** DXGI Desktop Duplication (BGRA8 + FP16 scRGB HDR) with live monitor GPU LUID priority, fast GDI \`BitBlt\` fallback, \`WDA_EXCLUDEFROMCAPTURE\`, and zero-copy \`crop_imm\` scaling" \
-            "- **Window-Isolated, Block-Based OCR (\`[-]\`):** Native Apple \`Vision.framework\` (macOS), WinRT \`OcrEngine\` (Windows), and Tesseract (Linux) across 10 languages with logical paragraph blocks and \`Cmd/Ctrl+A/C\` copy" \
-            "- Native OS TLS (\`native-tls\` / Schannel & Security.framework) on Windows/macOS, \`ed25519-compact\` updater verification, and \`fc-match\` system font discovery on Linux" \
-            "- Zero-copy OpenGL screenshot textures, \`R8\` marker scratch FBO, depth/stencil-free surfaces, and VSync/monitor-Hz-paced presentation" \
-            "- Non-blocking async Copy/Save with \`RGB8\` PNG/WebP encoding, parallel \`CF_DIB\`+PNG Windows clipboard, and zero-polling Linux idle tray" \
-            "- \`pyftsubset\` Roboto font (~68 KB), row-major integer blur, RDP freehand simplification, zero-clone Undo/Redo, and \`ULMO\`/\`xz -z9\`/SVG packaging" \
+            "- **Material 3 Expressive Redesign:** Dynamic tonal palettes from your accent color (Dark, soft Light, and pure Neutral gray), borderless tonal cards & popups, pill-to-squircle 0.3s press-hold button morphs, and redesigned Windows tray menu" \
+            "- **Instant OCR Translation & In-Place Text Replacement:** Translate selected screen text in any mode (\`Ctrl\`/\`Cmd\` quick-trigger or floating button) across 14 target languages via zero-dependency HTTPS with Keep-Alive caching, and press \`Enter\` to replace text in place with auto-matched background, contrast color, and ink-calibrated sizing" \
+            "- **Multilingual & Multi-Orientation (\`0°/90°/180°/270°\`) OCR:** Simultaneous multi-language recognition with pure-Rust linguistic merging and orientation-aware left-to-right selection across rotated and upside-down text" \
+            "- **New ShotCraft Eagle-Aperture Logo:** Embedded natively across Windows \`.exe\` PE resources, taskbar/titlebar, system tray, NSIS installer, macOS \`.app\`/\`.dmg\` + monochrome menu bar template, and Linux SVG" \
+            "- **Hardened Auto-Updater & Multi-Agent Optimizations:** Rate-limit/5xx-proof GitHub redirect fallback, safer Windows NSIS \`/S\` overwrite retries, \`O(N)\` text layout caching, cooperative translation cancellation, and quantized icons/assets" \
             > RELEASE_NOTES.md
 
+          PRERELEASE_FLAG=()
+          if [[ "${APP_VERSION}" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --title "ShotCraft ${TAG}" --notes-file RELEASE_NOTES.md
+            gh release edit "${TAG}" --title "ShotCraft ${TAG}" --notes-file RELEASE_NOTES.md "${PRERELEASE_FLAG[@]}"
           else
-            gh release create "${TAG}" --title "ShotCraft ${TAG}" --notes-file RELEASE_NOTES.md
+            gh release create "${TAG}" --title "ShotCraft ${TAG}" --notes-file RELEASE_NOTES.md "${PRERELEASE_FLAG[@]}"
           fi
           gh release upload "${TAG}" release_assets/* --clobber
           rm -f RELEASE_NOTES.md

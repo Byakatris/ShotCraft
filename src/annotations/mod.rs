@@ -250,6 +250,16 @@ pub enum Annotation {
         font: TextFont,
         box_size: Option<Vec2>,
     },
+    TextReplace {
+        cover_rects: Vec<Rect>,
+        pos: Pos2,
+        box_size: Vec2,
+        text: String,
+        color: Color32,
+        bg_color: Color32,
+        size: f32,
+        font: TextFont,
+    },
     Ellipse {
         rect: Rect,
         color: Color32,
@@ -333,6 +343,31 @@ impl Annotation {
                     r.extend_with(*target);
                 }
                 r.expand(6.0)
+            }
+            Self::TextReplace {
+                cover_rects,
+                pos,
+                box_size,
+                text,
+                size,
+                font,
+                ..
+            } => {
+                let layout = text_box_and_content_rects(
+                    *pos,
+                    text,
+                    *size,
+                    TextPlacement::LeftTop,
+                    *font,
+                    Some(*box_size),
+                );
+                let mut r = layout
+                    .box_rect
+                    .union(layout.content_rect.expand2(Vec2::new(3.0, 2.0)));
+                for cr in cover_rects {
+                    r = r.union(cr.expand2(Vec2::new(2.5, 1.5)));
+                }
+                r
             }
             Self::Ellipse {
                 rect, thickness, ..
@@ -424,6 +459,7 @@ impl Annotation {
                 }
                 false
             }
+            Self::TextReplace { .. } => self.bounding_rect().expand(4.0).contains(p),
             Self::Step { pos, radius, .. } => pos.distance(p) <= *radius + 4.0,
             _ => self.bounding_rect().expand(4.0).contains(p),
         }
@@ -446,6 +482,14 @@ impl Annotation {
                 *pos += delta;
                 if let Some(t) = arrow_to {
                     *t += delta;
+                }
+            }
+            Self::TextReplace {
+                cover_rects, pos, ..
+            } => {
+                *pos += delta;
+                for r in cover_rects {
+                    *r = r.translate(delta);
                 }
             }
             Self::Step { pos, .. } => {
@@ -508,6 +552,21 @@ impl Annotation {
                 }
                 if let Some(bs) = box_size {
                     *bs *= factor;
+                }
+            }
+            Self::TextReplace {
+                cover_rects,
+                pos,
+                box_size,
+                size,
+                ..
+            } => {
+                sc(pos);
+                *box_size *= factor;
+                *size *= factor;
+                for r in cover_rects {
+                    sc(&mut r.min);
+                    sc(&mut r.max);
                 }
             }
             Self::Ellipse {
@@ -580,6 +639,30 @@ impl Annotation {
                     pts.push(*target);
                 }
                 pts
+            }
+            Self::TextReplace {
+                pos,
+                box_size,
+                text,
+                size,
+                font,
+                ..
+            } => {
+                let layout = text_box_and_content_rects(
+                    *pos,
+                    text,
+                    *size,
+                    TextPlacement::LeftTop,
+                    *font,
+                    Some(*box_size),
+                );
+                let r = layout.box_rect.expand(4.0);
+                vec![
+                    r.left_top(),
+                    r.right_top(),
+                    r.right_bottom(),
+                    r.left_bottom(),
+                ]
             }
             _ => Vec::new(),
         }
@@ -662,6 +745,79 @@ impl Annotation {
                 };
                 *pos += anchor - new_anchor;
             }
+            Self::TextReplace {
+                pos,
+                box_size,
+                text,
+                size,
+                font,
+                ..
+            } => {
+                let old_box = text_box_and_content_rects(
+                    *pos,
+                    text,
+                    *size,
+                    TextPlacement::LeftTop,
+                    *font,
+                    Some(*box_size),
+                )
+                .box_rect
+                .expand(4.0);
+                let (anchor, min_x, max_x, min_y, max_y) = match handle_idx {
+                    0 => (
+                        old_box.right_bottom(),
+                        f32::NEG_INFINITY,
+                        old_box.right() - 44.0,
+                        f32::NEG_INFINITY,
+                        old_box.bottom() - (*size * 1.25 + 8.0),
+                    ),
+                    1 => (
+                        old_box.left_bottom(),
+                        old_box.left() + 44.0,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        old_box.bottom() - (*size * 1.25 + 8.0),
+                    ),
+                    2 => (
+                        old_box.left_top(),
+                        old_box.left() + 44.0,
+                        f32::INFINITY,
+                        old_box.top() + (*size * 1.25 + 8.0),
+                        f32::INFINITY,
+                    ),
+                    3 => (
+                        old_box.right_top(),
+                        f32::NEG_INFINITY,
+                        old_box.right() - 44.0,
+                        old_box.top() + (*size * 1.25 + 8.0),
+                        f32::INFINITY,
+                    ),
+                    _ => return,
+                };
+                let clamped_x = new_pos.x.clamp(min_x, max_x);
+                let clamped_y = new_pos.y.clamp(min_y, max_y);
+                let new_w = ((clamped_x - anchor.x).abs() - 8.0).max(36.0);
+                let new_h = ((clamped_y - anchor.y).abs() - 8.0).max(*size * 1.25);
+                *box_size = Vec2::new(new_w, new_h);
+                let new_box = text_box_and_content_rects(
+                    *pos,
+                    text,
+                    *size,
+                    TextPlacement::LeftTop,
+                    *font,
+                    Some(*box_size),
+                )
+                .box_rect
+                .expand(4.0);
+                let new_anchor = match handle_idx {
+                    0 => new_box.right_bottom(),
+                    1 => new_box.left_bottom(),
+                    2 => new_box.left_top(),
+                    3 => new_box.right_top(),
+                    _ => return,
+                };
+                *pos += anchor - new_anchor;
+            }
             _ => {}
         }
     }
@@ -673,6 +829,7 @@ impl Annotation {
             | Self::Line { color, .. }
             | Self::Arrow { color, .. }
             | Self::Text { color, .. }
+            | Self::TextReplace { color, .. }
             | Self::Ellipse { color, .. }
             | Self::Rect { color, .. }
             | Self::Step { color, .. }
@@ -694,6 +851,9 @@ impl Annotation {
             } => {
                 *thickness = new_t;
                 *size = text_font_size_for_thickness(new_t);
+            }
+            Self::TextReplace { size, .. } => {
+                *size = (8.0 + new_t * 2.0).clamp(10.0, 56.0);
             }
             Self::Step { radius, .. } => {
                 *radius = step_radius_for_thickness(new_t);
@@ -1157,8 +1317,6 @@ fn push_wrapped_chunk(
     let mut prev_gid = None;
     for ch in s.chars() {
         let prev_len = chunk.len();
-        let prev_w = cur_w;
-        let prev_id = prev_gid;
         let next_w = measurer.push_char_width(&mut cur_w, &mut prev_gid, ch);
         if prev_len > 0 && next_w > limit {
             out_lines.push(std::mem::take(&mut chunk));
@@ -1168,10 +1326,6 @@ fn push_wrapped_chunk(
             measurer.push_char_width(&mut cur_w, &mut prev_gid, ch);
         } else {
             chunk.push(ch);
-            if prev_len == 0 && next_w > limit {
-                // Single char already exceeds limit; keep it as its own char until next char arrives.
-                let _ = (prev_w, prev_id);
-            }
         }
     }
     chunk
@@ -1234,22 +1388,9 @@ pub fn wrap_text_lines(
                 };
                 if cur_w + join_kern + word_trimmed_w <= limit {
                     cur.push_str(word);
-                    if word.len() == trimmed_word.len() {
-                        cur_w += join_kern + word_trimmed_w;
-                        cur_last_gid = match &measurer {
-                            FontMeasurer::Scaled { font, .. } => {
-                                cur.chars().last().map(|c| font.glyph_id(c))
-                            }
-                            FontMeasurer::Fallback { .. } => None,
-                        };
-                    } else {
-                        cur_w = measurer.measure_str(&cur);
-                        cur_last_gid = match &measurer {
-                            FontMeasurer::Scaled { font, .. } => {
-                                cur.chars().last().map(|c| font.glyph_id(c))
-                            }
-                            FontMeasurer::Fallback { .. } => None,
-                        };
+                    cur_w += join_kern;
+                    for ch in word.chars() {
+                        measurer.push_char_width(&mut cur_w, &mut cur_last_gid, ch);
                     }
                 } else {
                     out_lines.push(cur.trim_end().to_string());
@@ -1312,7 +1453,7 @@ pub fn text_box_and_content_rects(
     use std::cell::RefCell;
 
     thread_local! {
-        static LAYOUT_CACHE: RefCell<Vec<(TextLayoutCacheKey, TextLayout)>> = const { RefCell::new(Vec::new()) };
+        static LAYOUT_CACHE: RefCell<Vec<(TextLayoutCacheKey, std::sync::Arc<TextLayout>)>> = const { RefCell::new(Vec::new()) };
     }
 
     let size_bits = size.to_bits();
@@ -1321,7 +1462,7 @@ pub fn text_box_and_content_rects(
     let box_w_bits = box_size.map(|v| v.x.to_bits());
     let box_h_bits = box_size.map(|v| v.y.to_bits());
 
-    if let Some(mut cached) = LAYOUT_CACHE.with(|cell| {
+    if let Some(cached) = LAYOUT_CACHE.with(|cell| {
         cell.borrow()
             .iter()
             .find(|(k, _)| {
@@ -1332,15 +1473,16 @@ pub fn text_box_and_content_rects(
                     && k.box_h_bits == box_h_bits
                     && k.text == text
             })
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| std::sync::Arc::clone(v))
     }) {
         let delta = pos.to_vec2();
-        cached.box_rect = cached.box_rect.translate(delta);
-        cached.content_rect = cached.content_rect.translate(delta);
-        for pl in &mut cached.lines {
+        let mut out = (*cached).clone();
+        out.box_rect = out.box_rect.translate(delta);
+        out.content_rect = out.content_rect.translate(delta);
+        for pl in &mut out.lines {
             pl.origin += delta;
         }
-        return cached;
+        return out;
     }
 
     let key = TextLayoutCacheKey {
@@ -1352,17 +1494,18 @@ pub fn text_box_and_content_rects(
         box_h_bits,
     };
 
-    let layout_zero = text_box_and_content_rects_uncached(Pos2::ZERO, text, size, placement, tf, box_size);
+    let layout_zero =
+        std::sync::Arc::new(text_box_and_content_rects_uncached(Pos2::ZERO, text, size, placement, tf, box_size));
     LAYOUT_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if cache.len() >= 32 {
             cache.remove(0);
         }
-        cache.push((key, layout_zero.clone()));
+        cache.push((key, std::sync::Arc::clone(&layout_zero)));
     });
 
     let delta = pos.to_vec2();
-    let mut out = layout_zero;
+    let mut out = (*layout_zero).clone();
     out.box_rect = out.box_rect.translate(delta);
     out.content_rect = out.content_rect.translate(delta);
     for pl in &mut out.lines {
@@ -1393,13 +1536,13 @@ fn text_box_and_content_rects_uncached(
 
     let mut positioned = Vec::with_capacity(lines.len());
     let mut max_line_w = 0.0_f32;
-    for (li, line) in lines.iter().enumerate() {
-        let lw = measure_line_width(line, size, tf);
+    for (li, line) in lines.into_iter().enumerate() {
+        let lw = measure_line_width(&line, size, tf);
         max_line_w = max_line_w.max(lw);
         let lx = box_r.left() + (box_r.width() - lw) * h_frac;
         let ly = text_top + li as f32 * line_height;
         positioned.push(PositionedLine {
-            text: line.clone(),
+            text: line,
             origin: Pos2::new(lx, ly),
             width: lw,
         });
@@ -1563,7 +1706,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 pub(super) fn contrasting_fg(c: Color32) -> Color32 {
-    if crate::material::luminance(c) > 55.0 {
+    if crate::material::theme::luminance(c) > 55.0 {
         Color32::BLACK
     } else {
         Color32::WHITE
@@ -1584,4 +1727,284 @@ pub(super) fn ellipse_points(rect: Rect, segments: usize) -> Vec<Pos2> {
 
 pub(super) fn to_rgba(c: Color32, alpha: u8) -> Rgba<u8> {
     Rgba([c.r(), c.g(), c.b(), alpha])
+}
+
+fn median_rgb(samples: &[[u8; 3]]) -> Option<Color32> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut rs: Vec<u8> = samples.iter().map(|p| p[0]).collect();
+    let mut gs: Vec<u8> = samples.iter().map(|p| p[1]).collect();
+    let mut bs: Vec<u8> = samples.iter().map(|p| p[2]).collect();
+    let mid = samples.len() / 2;
+    rs.select_nth_unstable(mid);
+    gs.select_nth_unstable(mid);
+    bs.select_nth_unstable(mid);
+    Some(Color32::from_rgb(rs[mid], gs[mid], bs[mid]))
+}
+
+fn rgb_dist_sq(a: [u8; 3], b: [u8; 3]) -> i32 {
+    let dr = a[0] as i32 - b[0] as i32;
+    let dg = a[1] as i32 - b[1] as i32;
+    let db = a[2] as i32 - b[2] as i32;
+    dr * dr + dg * dg + db * db
+}
+
+/// Sample dominant background and glyph foreground colors for replacing OCR text in place.
+pub fn sample_text_replacement_colors(
+    img: &image::RgbaImage,
+    region_origin: Pos2,
+    scale_factor: f32,
+    cover_rects: &[Rect],
+    fallback_bg: Color32,
+    fallback_fg: Color32,
+) -> (Color32, Color32) {
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    if iw == 0 || ih == 0 || cover_rects.is_empty() {
+        return (fallback_bg, fallback_fg);
+    }
+
+    let sf = scale_factor.max(0.1);
+    let px_rects: Vec<[i32; 4]> = cover_rects
+        .iter()
+        .map(|r| {
+            let x0 = (((r.min.x - region_origin.x) * sf).floor() as i32).clamp(0, iw - 1);
+            let y0 = (((r.min.y - region_origin.y) * sf).floor() as i32).clamp(0, ih - 1);
+            let x1 = (((r.max.x - region_origin.x) * sf).ceil() as i32).clamp(x0 + 1, iw);
+            let y1 = (((r.max.y - region_origin.y) * sf).ceil() as i32).clamp(y0 + 1, ih);
+            [x0, y0, x1, y1]
+        })
+        .collect();
+
+    let inside_any = |x: i32, y: i32| -> bool {
+        px_rects
+            .iter()
+            .any(|pr| x >= pr[0] && x < pr[2] && y >= pr[1] && y < pr[3])
+    };
+
+    let ring_pad = ((3.0 * sf).round() as i32).max(2);
+    let mut ring_coords: Vec<(i32, i32)> = Vec::new();
+    for &[x0, y0, x1, y1] in &px_rects {
+        let rx0 = (x0 - ring_pad).max(0);
+        let ry0 = (y0 - ring_pad).max(0);
+        let rx1 = (x1 + ring_pad).min(iw);
+        let ry1 = (y1 + ring_pad).min(ih);
+        for y in ry0..ry1 {
+            let in_top_bot = y < y0 || y >= y1;
+            if in_top_bot {
+                for x in rx0..rx1 {
+                    if !inside_any(x, y) {
+                        ring_coords.push((x, y));
+                    }
+                }
+            } else {
+                for x in rx0..x0 {
+                    if !inside_any(x, y) {
+                        ring_coords.push((x, y));
+                    }
+                }
+                for x in x1..rx1 {
+                    if !inside_any(x, y) {
+                        ring_coords.push((x, y));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut bg_samples: Vec<[u8; 3]> = Vec::new();
+    if ring_coords.len() >= 8 {
+        let stride = (ring_coords.len() / 2000).max(1);
+        for &(x, y) in ring_coords.iter().step_by(stride) {
+            let p = img.get_pixel(x as u32, y as u32);
+            bg_samples.push([p[0], p[1], p[2]]);
+        }
+    } else {
+        for &[x0, y0, x1, y1] in &px_rects {
+            for x in x0..x1 {
+                let pt = img.get_pixel(x as u32, y0 as u32);
+                bg_samples.push([pt[0], pt[1], pt[2]]);
+                let pb = img.get_pixel(x as u32, (y1 - 1).max(y0) as u32);
+                bg_samples.push([pb[0], pb[1], pb[2]]);
+            }
+            for y in (y0 + 1)..(y1 - 1).max(y0 + 1) {
+                let pl = img.get_pixel(x0 as u32, y as u32);
+                bg_samples.push([pl[0], pl[1], pl[2]]);
+                let pr = img.get_pixel((x1 - 1).max(x0) as u32, y as u32);
+                bg_samples.push([pr[0], pr[1], pr[2]]);
+            }
+        }
+    }
+    let bg_color = median_rgb(&bg_samples).unwrap_or(fallback_bg);
+    let bg_rgb = [bg_color.r(), bg_color.g(), bg_color.b()];
+
+    let total_area: usize = px_rects
+        .iter()
+        .map(|pr| ((pr[2] - pr[0]) as usize).saturating_mul((pr[3] - pr[1]) as usize))
+        .sum();
+    let stride = (total_area as f64 / 2500.0).sqrt().ceil().max(1.0) as i32;
+    let mut fg_candidates: Vec<(i32, [u8; 3])> = Vec::new();
+    for &[x0, y0, x1, y1] in &px_rects {
+        let mut y = y0;
+        while y < y1 {
+            let mut x = x0;
+            while x < x1 {
+                let p = img.get_pixel(x as u32, y as u32);
+                let rgb = [p[0], p[1], p[2]];
+                let d2 = rgb_dist_sq(rgb, bg_rgb);
+                if d2 >= 36 * 36 {
+                    fg_candidates.push((d2, rgb));
+                }
+                x += stride;
+            }
+            y += stride;
+        }
+    }
+
+    let fg_color = if fg_candidates.is_empty() {
+        if contrasting_fg(bg_color) == Color32::BLACK {
+            Color32::from_rgb(22, 22, 26)
+        } else {
+            Color32::from_rgb(248, 248, 250)
+        }
+    } else {
+        let keep = (fg_candidates.len() * 3).div_ceil(10).clamp(1, 250);
+        if keep < fg_candidates.len() {
+            fg_candidates.select_nth_unstable_by_key(keep - 1, |a| std::cmp::Reverse(a.0));
+        }
+        let top_rgb: Vec<[u8; 3]> = fg_candidates
+            .into_iter()
+            .take(keep)
+            .map(|(_, rgb)| rgb)
+            .collect();
+        let med = median_rgb(&top_rgb).unwrap_or(fallback_fg);
+        if rgb_dist_sq([med.r(), med.g(), med.b()], bg_rgb) < 55 * 55 {
+            if contrasting_fg(bg_color) == Color32::BLACK {
+                Color32::from_rgb(22, 22, 26)
+            } else {
+                Color32::from_rgb(248, 248, 250)
+            }
+        } else {
+            med
+        }
+    };
+
+    (bg_color, fg_color)
+}
+
+/// Fit replacement text geometry (`pos`, `box_size`, `font_size`) into the original OCR rectangles.
+pub fn fit_replacement_text(
+    text: &str,
+    cover_rects: &[Rect],
+    vertical_text: bool,
+    font: TextFont,
+) -> (Pos2, Vec2, f32) {
+    if cover_rects.is_empty() {
+        return (Pos2::ZERO, Vec2::new(64.0, 20.0), 14.0);
+    }
+    let mut union_rect = cover_rects[0];
+    for &r in &cover_rects[1..] {
+        union_rect = union_rect.union(r);
+    }
+
+    let mut dims: Vec<f32> = cover_rects
+        .iter()
+        .map(|r| if vertical_text { r.width() } else { r.height() })
+        .collect();
+    dims.sort_by(|a, b| a.total_cmp(b));
+    let line_h = dims[dims.len() / 2].max(1.0);
+
+    if cover_rects.len() == 1 && !text.contains('\n') {
+        let ref_layout = text_box_and_content_rects_uncached(
+            Pos2::ZERO,
+            text,
+            100.0,
+            TextPlacement::LeftTop,
+            font,
+            None,
+        );
+        let ink_ratio = (ref_layout.content_rect.height() / 100.0).clamp(0.70, 0.92);
+        let base_size = (line_h / ink_ratio).clamp(10.0, 96.0);
+        let orig_w = if vertical_text {
+            union_rect.height().max(union_rect.width()).max(24.0)
+        } else {
+            union_rect.width().max(24.0)
+        };
+        let mut w = measure_line_width(text, base_size, font);
+        let size = if w > orig_w * 1.15 && w > 1e-3 {
+            let floor = (base_size * 0.75).max(10.0);
+            let s = (base_size * (orig_w * 1.08 / w)).clamp(floor, base_size);
+            w = measure_line_width(text, s, font);
+            s
+        } else {
+            base_size
+        };
+        let box_w = w.max(orig_w) + 4.0;
+        let min_h = if vertical_text {
+            size
+        } else {
+            union_rect.height().max(size)
+        };
+        let layout = text_box_and_content_rects_uncached(
+            Pos2::ZERO,
+            text,
+            size,
+            TextPlacement::LeftTop,
+            font,
+            Some(Vec2::new(box_w, min_h)),
+        );
+        let pos = Pos2::new(
+            union_rect.min.x,
+            union_rect.center().y - layout.content_rect.center().y,
+        );
+        let box_size = Vec2::new(
+            box_w,
+            if vertical_text {
+                layout.content_rect.height().max(size)
+            } else {
+                layout.content_rect.height().max(union_rect.height())
+            },
+        );
+        (pos, box_size, size)
+    } else {
+        let base_size = (line_h / 0.82).clamp(10.0, 96.0);
+        let floor = (base_size * 0.72).max(10.0);
+        let target_w = if vertical_text {
+            union_rect.width().max(180.0)
+        } else {
+            (union_rect.width() * 1.04).max(64.0)
+        };
+        let target_h = union_rect.height().max(line_h);
+        let mut size = base_size;
+        for _ in 0..6 {
+            let layout = text_box_and_content_rects_uncached(
+                Pos2::ZERO,
+                text,
+                size,
+                TextPlacement::LeftTop,
+                font,
+                Some(Vec2::new(target_w, target_h)),
+            );
+            let layout_h = layout.content_rect.height();
+            if layout_h <= target_h * 1.10 || size <= floor {
+                break;
+            }
+            let ratio = (target_h / layout_h).sqrt().clamp(0.75, 0.96);
+            size = (size * ratio).max(floor);
+        }
+        let layout_zero = text_box_and_content_rects_uncached(
+            Pos2::ZERO,
+            text,
+            size,
+            TextPlacement::LeftTop,
+            font,
+            Some(Vec2::new(target_w, target_h)),
+        );
+        let pos = Pos2::new(
+            union_rect.min.x,
+            union_rect.min.y - layout_zero.content_rect.min.y,
+        );
+        (pos, Vec2::new(target_w, target_h), size)
+    }
 }

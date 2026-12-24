@@ -8,7 +8,7 @@ use super::{
     callout_anchor, compute_arrow_geometry, compute_ruler_label_layout, contrasting_fg,
     dash_params, egui_px_scale, ellipse_points, font_for, rect_corner_radius, ruler_blur_radius,
     sample_dashed_polyline, smooth_chaikin, text_blur_rect, text_box_and_content_rects, to_rgba,
-    Annotation, MARKER_ALPHA, MARKER_WIDTH_MULT, RULER_CROSS_HALF, RULER_LINE_WIDTH,
+    Annotation, TextPlacement, MARKER_ALPHA, MARKER_WIDTH_MULT, RULER_CROSS_HALF, RULER_LINE_WIDTH,
     RULER_PILL_RADIUS, TEXT_BG_RADIUS,
 };
 
@@ -199,6 +199,64 @@ pub fn render_export(
                         scale_factor,
                     );
                 }
+                for pl in &layout.lines {
+                    let (tx, ty) = to_px(pl.origin);
+                    raster_text(
+                        &mut out,
+                        tx,
+                        ty,
+                        &pl.text,
+                        size * scale_factor,
+                        to_rgba(*color, 255),
+                        *font,
+                    );
+                }
+            }
+            Annotation::TextReplace {
+                cover_rects,
+                pos,
+                box_size,
+                text,
+                color,
+                bg_color,
+                size,
+                font,
+            } => {
+                let layout = text_box_and_content_rects(
+                    *pos,
+                    text,
+                    *size,
+                    TextPlacement::LeftTop,
+                    *font,
+                    Some(*box_size),
+                );
+                let bg_rgba = to_rgba(*bg_color, 255);
+                for cr in cover_rects {
+                    let exp = cr.expand2(egui::Vec2::new(2.5, 1.5));
+                    let (bx0, by0) = to_px(exp.min);
+                    let (bx1, by1) = to_px(exp.max);
+                    raster_filled_rounded_rect(
+                        &mut out,
+                        bx0,
+                        by0,
+                        bx1,
+                        by1,
+                        3.0 * scale_factor,
+                        bg_rgba,
+                    );
+                }
+                let bg = layout.content_rect.expand2(egui::Vec2::new(3.0, 2.0));
+                let (bx0, by0) = to_px(bg.min);
+                let (bx1, by1) = to_px(bg.max);
+                raster_filled_rounded_rect(
+                    &mut out,
+                    bx0,
+                    by0,
+                    bx1,
+                    by1,
+                    3.0 * scale_factor,
+                    bg_rgba,
+                );
                 for pl in &layout.lines {
                     let (tx, ty) = to_px(pl.origin);
                     raster_text(

@@ -10,9 +10,20 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+mod multilingual;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 mod preprocess;
 #[cfg(target_os = "windows")]
 mod windows;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextOrientation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
 
 #[derive(Debug, Clone)]
 pub struct OcrWord {
@@ -30,6 +41,8 @@ pub struct OcrLine {
     pub block_id: usize,
     /// Selection-group ID (connected cluster of nearby blocks within the same `window_id`).
     pub group_id: usize,
+    /// Detected reading orientation of this line (`Deg0`, `Deg90` CW, `Deg180`, `Deg270` CW).
+    pub orientation: TextOrientation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,6 +51,7 @@ pub struct TextCursor {
     pub char_idx: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct NormalizedWord {
     pub(super) text: String,
     /// `[x0, y0, x1, y1]` in top-left normalized `[0.0, 1.0]` coordinates.
@@ -53,6 +67,7 @@ pub(super) struct NormalizedLine {
     /// `[x0, y0, x1, y1]` in top-left normalized `[0.0, 1.0]` coordinates.
     pub(super) norm_rect: [f32; 4],
     pub(super) words: Vec<NormalizedWord>,
+    pub(super) orientation: TextOrientation,
 }
 
 fn map_norm_rect(norm: [f32; 4], region: Rect) -> Rect {
@@ -175,13 +190,14 @@ pub fn recognize_text_in_region(
                     rect: line_rect,
                 });
             }
-            words.sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
+            sort_words_for_orientation(&mut words, l.orientation);
             OcrLine {
                 rect: line_rect,
                 words,
                 window_id: None,
                 block_id: 0,
                 group_id: 0,
+                orientation: l.orientation,
             }
         })
         .collect();
@@ -242,6 +258,26 @@ impl UnionFind {
     }
 }
 
+fn sort_words_for_orientation(words: &mut [OcrWord], orientation: TextOrientation) {
+    match orientation {
+        TextOrientation::Deg0 => {
+            words.sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
+        }
+        TextOrientation::Deg180 => {
+            // Upside-down text reads right-to-left on screen (which is left-to-right when rotated 180°).
+            words.sort_by(|a, b| b.rect.max.x.total_cmp(&a.rect.max.x));
+        }
+        TextOrientation::Deg90 => {
+            // 90° CW rotated text reads top-to-bottom on screen.
+            words.sort_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y));
+        }
+        TextOrientation::Deg270 => {
+            // 270° CW (90° CCW) rotated text reads bottom-to-top on screen.
+            words.sort_by(|a, b| b.rect.max.y.total_cmp(&a.rect.max.y));
+        }
+    }
+}
+
 fn words_union_rect(words: &[OcrWord]) -> Rect {
     let mut r = words[0].rect;
     for w in words.iter().skip(1) {
@@ -257,8 +293,8 @@ fn split_lines_by_window_and_gap(lines: Vec<OcrLine>, window_rects: &[Rect]) -> 
         if line.words.is_empty() {
             continue;
         }
-        line.words
-            .sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
+        let orientation = line.orientation;
+        sort_words_for_orientation(&mut line.words, orientation);
 
         let mut cur_words: Vec<OcrWord> = Vec::new();
         let mut cur_wid: Option<usize> = None;
@@ -266,8 +302,20 @@ fn split_lines_by_window_and_gap(lines: Vec<OcrLine>, window_rects: &[Rect]) -> 
         for word in line.words {
             let wid = window_id_for_rect(word.rect, window_rects);
             let split_here = if let Some(prev) = cur_words.last() {
-                let min_h = prev.rect.height().min(word.rect.height()).max(6.0);
-                let gap = word.rect.min.x - prev.rect.max.x;
+                let (min_h, gap) = match orientation {
+                    TextOrientation::Deg0 => (
+                        prev.rect.height().min(word.rect.height()).max(6.0),
+                        word.rect.min.x - prev.rect.max.x,
+                    ),
+                    TextOrientation::Deg180 => (
+                        prev.rect.height().min(word.rect.height()).max(6.0),
+                        horiz_gap(prev.rect, word.rect),
+                    ),
+                    TextOrientation::Deg90 | TextOrientation::Deg270 => (
+                        prev.rect.width().min(word.rect.width()).max(6.0),
+                        vert_gap(prev.rect, word.rect),
+                    ),
+                };
                 wid != cur_wid || gap > min_h * MAX_WORD_GAP_MULT
             } else {
                 false
@@ -281,6 +329,7 @@ fn split_lines_by_window_and_gap(lines: Vec<OcrLine>, window_rects: &[Rect]) -> 
                     window_id: cur_wid,
                     block_id: 0,
                     group_id: 0,
+                    orientation,
                 });
             }
             if cur_words.is_empty() {
@@ -297,6 +346,7 @@ fn split_lines_by_window_and_gap(lines: Vec<OcrLine>, window_rects: &[Rect]) -> 
                 window_id: cur_wid,
                 block_id: 0,
                 group_id: 0,
+                orientation,
             });
         }
     }
@@ -411,7 +461,17 @@ fn bucket_lines_into_visual_rows(mut lines: Vec<OcrLine>) -> Vec<RowBucket> {
 }
 
 fn merge_window_rows(lines: Vec<OcrLine>) -> Vec<OcrLine> {
-    let rows = bucket_lines_into_visual_rows(lines);
+    let mut deg0_lines = Vec::new();
+    let mut rotated_lines = Vec::new();
+    for line in lines {
+        if line.orientation == TextOrientation::Deg0 {
+            deg0_lines.push(line);
+        } else {
+            rotated_lines.push(line);
+        }
+    }
+
+    let rows = bucket_lines_into_visual_rows(deg0_lines);
     let mut out = Vec::new();
     for mut bucket in rows {
         bucket
@@ -442,6 +502,7 @@ fn merge_window_rows(lines: Vec<OcrLine>) -> Vec<OcrLine> {
         }
         out.extend(merged_row);
     }
+    out.extend(rotated_lines);
     out
 }
 
@@ -476,16 +537,67 @@ struct OcrBlock {
 }
 
 fn order_lines_row_by_row(lines: Vec<OcrLine>) -> Vec<OcrLine> {
-    let rows = bucket_lines_into_visual_rows(lines);
-    let mut out = Vec::new();
-    for mut bucket in rows {
-        bucket
-            .lines
-            .sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
-        for mut line in bucket.lines {
-            line.words
-                .sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
-            out.push(line);
+    if lines.is_empty() {
+        return lines;
+    }
+    let orientation = lines[0].orientation;
+    let mut out = Vec::with_capacity(lines.len());
+    match orientation {
+        TextOrientation::Deg0 => {
+            let rows = bucket_lines_into_visual_rows(lines);
+            for mut bucket in rows {
+                bucket
+                    .lines
+                    .sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x));
+                for mut line in bucket.lines {
+                    sort_words_for_orientation(&mut line.words, line.orientation);
+                    out.push(line);
+                }
+            }
+        }
+        TextOrientation::Deg180 => {
+            // Upside-down paragraph: lines advance bottom-to-top on screen, right-to-left within a row.
+            let mut rows = bucket_lines_into_visual_rows(lines);
+            rows.sort_by(|a, b| b.median_cy().total_cmp(&a.median_cy()));
+            for mut bucket in rows {
+                bucket
+                    .lines
+                    .sort_by(|a, b| b.rect.max.x.total_cmp(&a.rect.max.x));
+                for mut line in bucket.lines {
+                    sort_words_for_orientation(&mut line.words, line.orientation);
+                    out.push(line);
+                }
+            }
+        }
+        TextOrientation::Deg90 => {
+            // 90° CW paragraph: lines advance right-to-left on screen, top-to-bottom within a column.
+            let mut cols = lines;
+            cols.sort_by(|a, b| {
+                b.rect
+                    .center()
+                    .x
+                    .total_cmp(&a.rect.center().x)
+                    .then_with(|| a.rect.min.y.total_cmp(&b.rect.min.y))
+            });
+            for mut line in cols {
+                sort_words_for_orientation(&mut line.words, line.orientation);
+                out.push(line);
+            }
+        }
+        TextOrientation::Deg270 => {
+            // 270° CW (90° CCW) paragraph: lines advance left-to-right on screen, bottom-to-top within a column.
+            let mut cols = lines;
+            cols.sort_by(|a, b| {
+                a.rect
+                    .center()
+                    .x
+                    .total_cmp(&b.rect.center().x)
+                    .then_with(|| b.rect.max.y.total_cmp(&a.rect.max.y))
+            });
+            for mut line in cols {
+                sort_words_for_orientation(&mut line.words, line.orientation);
+                out.push(line);
+            }
         }
     }
     out
@@ -518,41 +630,69 @@ fn build_blocks_and_groups(lines: Vec<OcrLine>) -> Vec<OcrLine> {
 
         for j in 1..n {
             let b = &win_lines[j];
-            let hb = b.rect.height().max(4.0);
+            let is_vert = matches!(b.orientation, TextOrientation::Deg90 | TextOrientation::Deg270);
+            let hb = if is_vert {
+                b.rect.width().max(4.0)
+            } else {
+                b.rect.height().max(4.0)
+            };
             let mut best_parent: Option<(usize, f32)> = None;
 
             for i in (0..j).rev() {
                 let a = &win_lines[i];
-                let ha = a.rect.height().max(4.0);
+                if a.orientation != b.orientation {
+                    continue;
+                }
+                let ha = if is_vert {
+                    a.rect.width().max(4.0)
+                } else {
+                    a.rect.height().max(4.0)
+                };
                 let min_h = ha.min(hb);
                 let max_h = ha.max(hb);
-                let dy = b.rect.min.y - a.rect.max.y;
-
-                if dy > min_h * 1.05 {
-                    continue;
-                }
-                if dy < -0.35 * min_h || max_h > min_h * 1.45 {
-                    continue;
-                }
-                let x_ov = horiz_overlap(a.rect, b.rect);
-                let min_w = a.rect.width().min(b.rect.width()).max(1.0);
-                let left_aligned = (a.rect.min.x - b.rect.min.x).abs() <= min_h * 2.5;
-                if x_ov < 0.20 * min_w && !left_aligned {
+                if max_h > min_h * 1.45 {
                     continue;
                 }
 
-                // Check no intervening line sits strictly between A and B in the same X span.
-                let blocked = win_lines[i + 1..j].iter().any(|c| {
-                    c.rect.min.y >= a.rect.max.y - 2.0
-                        && c.rect.max.y <= b.rect.min.y + 2.0
-                        && horiz_overlap(c.rect, a.rect) > 0.0
-                        && horiz_overlap(c.rect, b.rect) > 0.0
-                });
-                if blocked {
-                    continue;
-                }
+                let score = if is_vert {
+                    let dx = horiz_gap(a.rect, b.rect);
+                    if dx > min_h * 1.05 {
+                        continue;
+                    }
+                    let y_ov = vert_overlap(a.rect, b.rect);
+                    let min_len = a.rect.height().min(b.rect.height()).max(1.0);
+                    let edge_aligned = (a.rect.min.y - b.rect.min.y).abs() <= min_h * 2.5
+                        || (a.rect.max.y - b.rect.max.y).abs() <= min_h * 2.5;
+                    if y_ov < 0.20 * min_len && !edge_aligned {
+                        continue;
+                    }
+                    dx
+                } else {
+                    let dy = b.rect.min.y - a.rect.max.y;
+                    if dy > min_h * 1.05 || dy < -0.35 * min_h {
+                        continue;
+                    }
+                    let x_ov = horiz_overlap(a.rect, b.rect);
+                    let min_w = a.rect.width().min(b.rect.width()).max(1.0);
+                    let left_aligned = (a.rect.min.x - b.rect.min.x).abs() <= min_h * 2.5;
+                    if x_ov < 0.20 * min_w && !left_aligned {
+                        continue;
+                    }
 
-                let score = dy.max(0.0);
+                    // Check no intervening line sits strictly between A and B in the same X span.
+                    let blocked = win_lines[i + 1..j].iter().any(|c| {
+                        c.orientation == a.orientation
+                            && c.rect.min.y >= a.rect.max.y - 2.0
+                            && c.rect.max.y <= b.rect.min.y + 2.0
+                            && horiz_overlap(c.rect, a.rect) > 0.0
+                            && horiz_overlap(c.rect, b.rect) > 0.0
+                    });
+                    if blocked {
+                        continue;
+                    }
+                    dy.max(0.0)
+                };
+
                 if best_parent.is_none_or(|(_, best_s)| score < best_s) {
                     best_parent = Some((i, score));
                 }
@@ -642,6 +782,9 @@ fn build_blocks_and_groups(lines: Vec<OcrLine>) -> Vec<OcrLine> {
             for j in (i + 1)..nb {
                 let b1 = &blocks[i];
                 let b2 = &blocks[j];
+                if b1.lines[0].orientation != b2.lines[0].orientation {
+                    continue;
+                }
                 let h = b1.line_h.min(b2.line_h).max(8.0);
                 let dx = horiz_gap(b1.rect, b2.rect);
                 let dy = vert_gap(b1.rect, b2.rect);
@@ -792,27 +935,44 @@ fn char_rel_width(ch: char) -> f32 {
     }
 }
 
-fn char_x_offsets(text: &str, rect: Rect) -> Vec<f32> {
+fn char_axis_offsets(text: &str, start: f32, span: f32, forward: bool) -> Vec<f32> {
     let widths: Vec<f32> = text.chars().map(char_rel_width).collect();
     let total: f32 = widths.iter().sum::<f32>().max(1e-4);
-    let mut xs = Vec::with_capacity(widths.len() + 1);
+    let mut offsets = Vec::with_capacity(widths.len() + 1);
     let mut acc = 0.0_f32;
-    xs.push(rect.min.x);
+    let dir = if forward { 1.0 } else { -1.0 };
+    offsets.push(start);
     for w in widths {
         acc += w;
-        xs.push(rect.min.x + rect.width() * (acc / total));
+        offsets.push(start + dir * span * (acc / total));
     }
-    xs
+    offsets
 }
 
-fn cursor_in_word(word: &OcrWord, word_idx: usize, pos: Pos2) -> TextCursor {
-    let offsets = char_x_offsets(&word.text, word.rect);
+fn word_char_offsets(word: &OcrWord, orientation: TextOrientation) -> (Vec<f32>, bool) {
+    let r = word.rect;
+    match orientation {
+        TextOrientation::Deg0 => (char_axis_offsets(&word.text, r.min.x, r.width(), true), true),
+        TextOrientation::Deg180 => (char_axis_offsets(&word.text, r.max.x, r.width(), false), true),
+        TextOrientation::Deg90 => (char_axis_offsets(&word.text, r.min.y, r.height(), true), false),
+        TextOrientation::Deg270 => (char_axis_offsets(&word.text, r.max.y, r.height(), false), false),
+    }
+}
+
+fn cursor_in_word(
+    word: &OcrWord,
+    word_idx: usize,
+    pos: Pos2,
+    orientation: TextOrientation,
+) -> TextCursor {
+    let (offsets, horizontal) = word_char_offsets(word, orientation);
+    let coord = if horizontal { pos.x } else { pos.y };
     let mut char_idx = 0usize;
-    let mut best_cx = f32::MAX;
-    for (ci, &x) in offsets.iter().enumerate() {
-        let d = (pos.x - x).abs();
-        if d < best_cx {
-            best_cx = d;
+    let mut best_d = f32::MAX;
+    for (ci, &v) in offsets.iter().enumerate() {
+        let d = (coord - v).abs();
+        if d < best_d {
+            best_d = d;
             char_idx = ci;
         }
     }
@@ -853,7 +1013,7 @@ pub fn hit_test_anchor(lines: &[OcrLine], pos: Pos2, window_rects: &[Rect]) -> O
     };
     let line_allowed = |li: usize| !filter_win || lines[li].window_id == clicked_win;
 
-    // 1. Exact word containment first (closest center.x if overlapping)
+    // 1. Exact word containment first (closest center along reading axis if overlapping)
     let mut best_exact: Option<(usize, f32)> = None;
     for (idx, fw) in flat.iter().enumerate() {
         if !line_allowed(fw.line_idx) {
@@ -861,17 +1021,25 @@ pub fn hit_test_anchor(lines: &[OcrLine], pos: Pos2, window_rects: &[Rect]) -> O
         }
         let r = fw.word.rect;
         if r.contains(pos) {
-            let dx = (r.center().x - pos.x).abs();
-            if best_exact.is_none_or(|(_, bdx)| dx < bdx) {
-                best_exact = Some((idx, dx));
+            let d = match lines[fw.line_idx].orientation {
+                TextOrientation::Deg90 | TextOrientation::Deg270 => (r.center().y - pos.y).abs(),
+                TextOrientation::Deg0 | TextOrientation::Deg180 => (r.center().x - pos.x).abs(),
+            };
+            if best_exact.is_none_or(|(_, bd)| d < bd) {
+                best_exact = Some((idx, d));
             }
         }
     }
     if let Some((idx, _)) = best_exact {
-        return Some(cursor_in_word(flat[idx].word, idx, pos));
+        return Some(cursor_in_word(
+            flat[idx].word,
+            idx,
+            pos,
+            lines[flat[idx].line_idx].orientation,
+        ));
     }
 
-    // 2. Containing logical block (expanded 6px): pick closest line by dy, then nearest word by dx
+    // 2. Containing logical block (expanded 6px): pick closest line across line-stacking axis, then nearest word
     let mut block_rects: Vec<(usize, Rect)> = Vec::new();
     for (li, line) in lines.iter().enumerate() {
         if !line_allowed(li) || line.words.is_empty() {
@@ -889,32 +1057,49 @@ pub fn hit_test_anchor(lines: &[OcrLine], pos: Pos2, window_rects: &[Rect]) -> O
         .copied()
     {
         let mut target_line = None;
-        let mut best_dy = f32::MAX;
+        let mut best_perp = f32::MAX;
         for (li, line) in lines.iter().enumerate() {
             if !line_allowed(li) || line.block_id != target_bid || line.words.is_empty() {
                 continue;
             }
-            let dy = (pos.y - line.rect.center().y).abs();
-            if dy < best_dy {
-                best_dy = dy;
+            let perp = match line.orientation {
+                TextOrientation::Deg90 | TextOrientation::Deg270 => {
+                    (pos.x - line.rect.center().x).abs()
+                }
+                TextOrientation::Deg0 | TextOrientation::Deg180 => {
+                    (pos.y - line.rect.center().y).abs()
+                }
+            };
+            if perp < best_perp {
+                best_perp = perp;
                 target_line = Some(li);
             }
         }
         if let Some(tli) = target_line {
             let mut chosen = None;
-            let mut best_dx = f32::MAX;
+            let mut best_along = f32::MAX;
+            let t_orient = lines[tli].orientation;
             for (idx, fw) in flat.iter().enumerate() {
                 if fw.line_idx != tli {
                     continue;
                 }
-                let (dx, _) = dist_point_to_rect_xy(pos, fw.word.rect);
-                if dx < best_dx {
-                    best_dx = dx;
+                let (dx, dy) = dist_point_to_rect_xy(pos, fw.word.rect);
+                let along = match t_orient {
+                    TextOrientation::Deg90 | TextOrientation::Deg270 => dy,
+                    TextOrientation::Deg0 | TextOrientation::Deg180 => dx,
+                };
+                if along < best_along {
+                    best_along = along;
                     chosen = Some(idx);
                 }
             }
             if let Some(idx) = chosen {
-                return Some(cursor_in_word(flat[idx].word, idx, pos));
+                return Some(cursor_in_word(
+                    flat[idx].word,
+                    idx,
+                    pos,
+                    lines[flat[idx].line_idx].orientation,
+                ));
             }
         }
     }
@@ -928,12 +1113,23 @@ pub fn hit_test_anchor(lines: &[OcrLine], pos: Pos2, window_rects: &[Rect]) -> O
         let r = fw.word.rect;
         let (dx, dy) = dist_point_to_rect_xy(pos, r);
         let dist = dx.hypot(dy);
-        let max_grab = (r.height().max(8.0) * 3.5).max(48.0);
+        let font_h = match lines[fw.line_idx].orientation {
+            TextOrientation::Deg90 | TextOrientation::Deg270 => r.width(),
+            TextOrientation::Deg0 | TextOrientation::Deg180 => r.height(),
+        };
+        let max_grab = (font_h.max(8.0) * 3.5).max(48.0);
         if dist <= max_grab && best_near.is_none_or(|(_, bd)| dist < bd) {
             best_near = Some((idx, dist));
         }
     }
-    best_near.map(|(idx, _)| cursor_in_word(flat[idx].word, idx, pos))
+    best_near.map(|(idx, _)| {
+        cursor_in_word(
+            flat[idx].word,
+            idx,
+            pos,
+            lines[flat[idx].line_idx].orientation,
+        )
+    })
 }
 
 /// Finds the closest `TextCursor` to `pos` strictly within the same `(window_id, group_id)`
@@ -969,20 +1165,39 @@ pub fn hit_test_cursor_in_scope(
         }
     }
     if let Some((idx, _)) = best_exact {
-        return Some(cursor_in_word(flat[idx].word, idx, pos));
+        return Some(cursor_in_word(
+            flat[idx].word,
+            idx,
+            pos,
+            lines[flat[idx].line_idx].orientation,
+        ));
     }
 
-    // 2. Lines whose Y band contains `pos.y`: pick nearest horizontally, then vertically
+    // 2. Lines whose Y (or X for vertical text) band contains `pos`: pick nearest along reading axis
     let mut target_line: Option<usize> = None;
     let mut best_row_score = (f32::MAX, f32::MAX);
     for (li, line) in lines.iter().enumerate() {
         if !in_scope(li) {
             continue;
         }
-        if pos.y >= line.rect.min.y - 4.0 && pos.y <= line.rect.max.y + 4.0 {
-            let (dx, _) = dist_point_to_rect_xy(pos, line.rect);
-            let dy = (pos.y - line.rect.center().y).abs();
-            let score = (dx, dy);
+        let in_band = match line.orientation {
+            TextOrientation::Deg0 | TextOrientation::Deg180 => {
+                pos.y >= line.rect.min.y - 4.0 && pos.y <= line.rect.max.y + 4.0
+            }
+            TextOrientation::Deg90 | TextOrientation::Deg270 => {
+                pos.x >= line.rect.min.x - 4.0 && pos.x <= line.rect.max.x + 4.0
+            }
+        };
+        if in_band {
+            let (dx, dy) = dist_point_to_rect_xy(pos, line.rect);
+            let score = match line.orientation {
+                TextOrientation::Deg0 | TextOrientation::Deg180 => {
+                    (dx, (pos.y - line.rect.center().y).abs())
+                }
+                TextOrientation::Deg90 | TextOrientation::Deg270 => {
+                    (dy, (pos.x - line.rect.center().x).abs())
+                }
+            };
             if score < best_row_score {
                 best_row_score = score;
                 target_line = Some(li);
@@ -990,7 +1205,7 @@ pub fn hit_test_cursor_in_scope(
         }
     }
 
-    // 3. Fallback: closest line vertically inside scope (tie-broken by horizontal distance)
+    // 3. Fallback: closest line inside scope
     if target_line.is_none() {
         let mut best_vert_score = (f32::MAX, f32::MAX);
         for (li, line) in lines.iter().enumerate() {
@@ -998,7 +1213,10 @@ pub fn hit_test_cursor_in_scope(
                 continue;
             }
             let (dx, dy) = dist_point_to_rect_xy(pos, line.rect);
-            let score = (dy, dx);
+            let score = match line.orientation {
+                TextOrientation::Deg0 | TextOrientation::Deg180 => (dy, dx),
+                TextOrientation::Deg90 | TextOrientation::Deg270 => (dx, dy),
+            };
             if score < best_vert_score {
                 best_vert_score = score;
                 target_line = Some(li);
@@ -1008,18 +1226,23 @@ pub fn hit_test_cursor_in_scope(
 
     let tli = target_line?;
     let mut chosen = None;
-    let mut best_dx = f32::MAX;
+    let mut best_d = f32::MAX;
+    let t_orient = lines[tli].orientation;
     for (idx, fw) in flat.iter().enumerate() {
         if fw.line_idx != tli {
             continue;
         }
-        let (dx, _) = dist_point_to_rect_xy(pos, fw.word.rect);
-        if dx < best_dx {
-            best_dx = dx;
+        let (dx, dy) = dist_point_to_rect_xy(pos, fw.word.rect);
+        let d = match t_orient {
+            TextOrientation::Deg0 | TextOrientation::Deg180 => dx,
+            TextOrientation::Deg90 | TextOrientation::Deg270 => dy,
+        };
+        if d < best_d {
+            best_d = d;
             chosen = Some(idx);
         }
     }
-    chosen.map(|idx| cursor_in_word(flat[idx].word, idx, pos))
+    chosen.map(|idx| cursor_in_word(flat[idx].word, idx, pos, lines[flat[idx].line_idx].orientation))
 }
 
 /// Finds the closest `TextCursor` to `pos` among recognized words.
@@ -1067,6 +1290,7 @@ pub fn selection_highlight_rects(
             continue;
         }
         let r = fw.word.rect;
+        let orientation = lines[fw.line_idx].orientation;
         let n_chars = fw.word.text.chars().count().max(1);
         let c0 = if idx == start.word_idx {
             start.char_idx.min(n_chars)
@@ -1081,22 +1305,35 @@ pub fn selection_highlight_rects(
         if c1 <= c0 && idx == start.word_idx && idx == end.word_idx {
             continue;
         }
-        let (x0, x1) = if c0 == 0 && c1 == n_chars {
-            (r.min.x, r.max.x)
+        let slice_r = if c0 == 0 && c1 == n_chars {
+            r
         } else {
-            let offsets = char_x_offsets(&fw.word.text, r);
-            (
-                offsets[c0.min(offsets.len() - 1)],
-                offsets[c1.min(offsets.len() - 1)],
-            )
+            let (offsets, horizontal) = word_char_offsets(fw.word, orientation);
+            let v0 = offsets[c0.min(offsets.len() - 1)];
+            let v1 = offsets[c1.min(offsets.len() - 1)];
+            let lo = v0.min(v1);
+            let hi = v0.max(v1);
+            if horizontal {
+                Rect::from_min_max(Pos2::new(lo, r.min.y), Pos2::new(hi, r.max.y))
+            } else {
+                Rect::from_min_max(Pos2::new(r.min.x, lo), Pos2::new(r.max.x, hi))
+            }
         };
-        if x1 > x0 + 0.5 {
-            let slice_r = Rect::from_min_max(Pos2::new(x0, r.min.y), Pos2::new(x1, r.max.y));
+        if slice_r.width() > 0.5 && slice_r.height() > 0.5 {
             if let Some((prev_line, prev_r)) = rects.last_mut()
                 && *prev_line == fw.line_idx
             {
-                let h = prev_r.height().min(slice_r.height()).max(6.0);
-                if slice_r.min.x - prev_r.max.x <= h * 2.6 {
+                let (h, gap) = match orientation {
+                    TextOrientation::Deg0 | TextOrientation::Deg180 => (
+                        prev_r.height().min(slice_r.height()).max(6.0),
+                        horiz_gap(*prev_r, slice_r),
+                    ),
+                    TextOrientation::Deg90 | TextOrientation::Deg270 => (
+                        prev_r.width().min(slice_r.width()).max(6.0),
+                        vert_gap(*prev_r, slice_r),
+                    ),
+                };
+                if gap <= h * 2.6 {
                     *prev_r = prev_r.union(slice_r);
                     continue;
                 }
@@ -1108,9 +1345,21 @@ pub fn selection_highlight_rects(
     rects.into_iter().map(|(_, r)| r).collect()
 }
 
-fn separator_between(prev: &OcrWord, cur: &OcrWord) -> &'static str {
-    let h = prev.rect.height().min(cur.rect.height()).max(6.0);
-    let gap = cur.rect.min.x - prev.rect.max.x;
+fn separator_between(prev: &OcrWord, cur: &OcrWord, orientation: TextOrientation) -> &'static str {
+    let (h, gap) = match orientation {
+        TextOrientation::Deg0 => (
+            prev.rect.height().min(cur.rect.height()).max(6.0),
+            cur.rect.min.x - prev.rect.max.x,
+        ),
+        TextOrientation::Deg180 => (
+            prev.rect.height().min(cur.rect.height()).max(6.0),
+            horiz_gap(prev.rect, cur.rect),
+        ),
+        TextOrientation::Deg90 | TextOrientation::Deg270 => (
+            prev.rect.width().min(cur.rect.width()).max(6.0),
+            vert_gap(prev.rect, cur.rect),
+        ),
+    };
     let prev_last = prev.text.chars().last();
     let cur_first = cur.text.chars().next();
 
@@ -1189,7 +1438,7 @@ pub fn extract_selected_text(lines: &[OcrLine], a: TextCursor, b: TextCursor) ->
             if fw.line_idx != pl {
                 out.push('\n');
             } else {
-                out.push_str(separator_between(pw, fw.word));
+                out.push_str(separator_between(pw, fw.word, lines[fw.line_idx].orientation));
             }
         }
         out.push_str(&slice);
@@ -1227,6 +1476,7 @@ mod tests {
             window_id: None,
             block_id: 0,
             group_id: 0,
+            orientation: TextOrientation::Deg0,
         }
     }
 
@@ -1337,8 +1587,8 @@ mod tests {
     #[test]
     fn separator_between_attaches_punctuation_and_paths() {
         let w = |t: &str, x0: f32, x1: f32| mk_word(t, x0, 10.0, x1, 26.0);
-        assert_eq!(separator_between(&w("Hello", 10.0, 50.0), &w(",", 52.0, 56.0)), "");
-        assert_eq!(separator_between(&w("Hello", 10.0, 50.0), &w("world", 58.0, 100.0)), " ");
+        assert_eq!(separator_between(&w("Hello", 10.0, 50.0), &w(",", 52.0, 56.0), TextOrientation::Deg0), "");
+        assert_eq!(separator_between(&w("Hello", 10.0, 50.0), &w("world", 58.0, 100.0), TextOrientation::Deg0), " ");
     }
 
     #[test]
@@ -1543,5 +1793,123 @@ mod tests {
         );
         let (a, b) = select_all_range(&lines).unwrap();
         assert_eq!(extract_selected_text(&lines, a, b), "Alpha\nBeta");
+    }
+
+    fn mk_oriented_line(words: Vec<OcrWord>, orientation: TextOrientation) -> OcrLine {
+        let rect = words_union_rect(&words);
+        OcrLine {
+            rect,
+            words,
+            window_id: None,
+            block_id: 0,
+            group_id: 0,
+            orientation,
+        }
+    }
+
+    #[test]
+    fn deg180_single_and_multiline_selection_reads_left_to_right() {
+        // Upside-down 2-line paragraph:
+        // Reading line 1 (bottom on screen, y=140..160): "Hello" (right) then "world" (left)
+        // Reading line 2 (top on screen, y=100..120): "Next" (right) then "line" (left)
+        let lines = layout_and_merge_lines(vec![
+            mk_oriented_line(
+                vec![
+                    mk_word("line", 100.0, 100.0, 150.0, 120.0),
+                    mk_word("Next", 160.0, 100.0, 210.0, 120.0),
+                ],
+                TextOrientation::Deg180,
+            ),
+            mk_oriented_line(
+                vec![
+                    mk_word("world", 100.0, 140.0, 160.0, 160.0),
+                    mk_word("Hello", 170.0, 140.0, 230.0, 160.0),
+                ],
+                TextOrientation::Deg180,
+            ),
+        ]);
+        assert_eq!(lines.len(), 2);
+        // Line 0 in reading order is bottom on screen ("Hello world")
+        assert_eq!(
+            lines[0].words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
+            vec!["Hello", "world"]
+        );
+        // Line 1 in reading order is top on screen ("Next line")
+        assert_eq!(
+            lines[1].words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
+            vec!["Next", "line"]
+        );
+
+        // Anchor on right side of "Hello" (reading start) -> drag to left side of "line" (reading end)
+        let anchor = hit_test_anchor(&lines, Pos2::new(228.0, 150.0), &[]).unwrap();
+        let focus = hit_test_cursor_in_scope(&lines, Pos2::new(102.0, 110.0), anchor).unwrap();
+        assert_eq!(extract_selected_text(&lines, anchor, focus), "Hello world\nNext line");
+        // Reversed drag order gives identical text
+        assert_eq!(extract_selected_text(&lines, focus, anchor), "Hello world\nNext line");
+
+        // Partial-word highlight rect on Deg180 "Hello" (170..230) from char 0 (right) to char 2 (mid)
+        let rects = selection_highlight_rects(
+            &lines,
+            TextCursor { word_idx: 0, char_idx: 0 },
+            TextCursor { word_idx: 0, char_idx: 2 },
+        );
+        assert_eq!(rects.len(), 1);
+        assert!(rects[0].max.x <= 230.1 && rects[0].min.x >= 170.0);
+    }
+
+    #[test]
+    fn deg90_and_deg270_multiline_selection_and_orientation_isolation() {
+        // 90° CW: columns go right-to-left, words within column go top-to-bottom
+        let deg90_lines = layout_and_merge_lines(vec![
+            mk_oriented_line(
+                vec![
+                    mk_word("Top", 240.0, 20.0, 260.0, 60.0),
+                    mk_word("Down", 240.0, 68.0, 260.0, 120.0),
+                ],
+                TextOrientation::Deg90,
+            ),
+            mk_oriented_line(
+                vec![
+                    mk_word("Second", 210.0, 20.0, 230.0, 90.0),
+                    mk_word("Col", 210.0, 98.0, 230.0, 135.0),
+                ],
+                TextOrientation::Deg90,
+            ),
+        ]);
+        let (a90, b90) = select_all_range(&deg90_lines).unwrap();
+        assert_eq!(extract_selected_text(&deg90_lines, a90, b90), "Top Down\nSecond Col");
+        let c90 = hit_test_anchor(&deg90_lines, Pos2::new(250.0, 40.0), &[]).unwrap();
+        assert_eq!(c90.word_idx, 0);
+
+        // 270° CW (90° CCW): columns go left-to-right, words within column go bottom-to-top
+        let deg270_lines = layout_and_merge_lines(vec![
+            mk_oriented_line(
+                vec![
+                    mk_word("Up", 100.0, 20.0, 120.0, 60.0),
+                    mk_word("Bottom", 100.0, 68.0, 120.0, 130.0),
+                ],
+                TextOrientation::Deg270,
+            ),
+            mk_oriented_line(
+                vec![mk_word("Next", 130.0, 60.0, 150.0, 110.0)],
+                TextOrientation::Deg270,
+            ),
+        ]);
+        let (a270, b270) = select_all_range(&deg270_lines).unwrap();
+        assert_eq!(extract_selected_text(&deg270_lines, a270, b270), "Bottom Up\nNext");
+
+        // Deg0 and Deg90 lines right next to each other must stay in separate blocks and groups
+        let mixed = layout_and_merge_lines(vec![
+            mk_oriented_line(
+                vec![mk_word("Horizontal", 100.0, 100.0, 200.0, 120.0)],
+                TextOrientation::Deg0,
+            ),
+            mk_oriented_line(
+                vec![mk_word("Vertical", 100.0, 126.0, 120.0, 210.0)],
+                TextOrientation::Deg90,
+            ),
+        ]);
+        assert_ne!(mixed[0].block_id, mixed[1].block_id);
+        assert_ne!(mixed[0].group_id, mixed[1].group_id);
     }
 }

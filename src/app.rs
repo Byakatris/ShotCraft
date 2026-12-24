@@ -36,6 +36,7 @@ pub enum AppEvent {
         manual: bool,
     },
     OcrDone,
+    TranslationDone,
     UpdateDownloadProgress {
         version: String,
         progress: f32,
@@ -384,8 +385,8 @@ impl ShotCraftApp {
                     (false, true) => Some(t.flash_saved.to_string()),
                     (false, false) => None,
                 };
-                let theme = ThemeColors::from_positions(
-                    self.settings.bg_color_pos,
+                let theme = ThemeColors::from_seed(
+                    self.settings.dark_mode,
                     self.settings.accent_color_pos,
                 );
                 match CaptureFlashWindow::open(
@@ -393,7 +394,7 @@ impl ShotCraftApp {
                     &screen,
                     &screen_img,
                     clean_bg.as_ref(),
-                    theme.accent,
+                    theme,
                     badge,
                 ) {
                     Ok(win) => self.flash = Some(win),
@@ -415,8 +416,8 @@ impl ShotCraftApp {
         initial_annotations: Vec<Annotation>,
         initial_step_counter: u32,
     ) -> OverlayConfig {
-        let theme = ThemeColors::from_positions(
-            self.settings.bg_color_pos,
+        let theme = ThemeColors::from_seed(
+            self.settings.dark_mode,
             self.settings.accent_color_pos,
         );
         OverlayConfig {
@@ -425,6 +426,7 @@ impl ShotCraftApp {
             window_select_mode,
             live_draw,
             lang: self.settings.language,
+            translate_lang: self.settings.translate_lang,
             theme,
             initial_color_pos: self.settings.draw_color_pos,
             initial_thickness: self.settings.draw_thickness,
@@ -538,6 +540,8 @@ impl ShotCraftApp {
             event_loop,
             self.settings.language,
             self.settings.export_format,
+            self.settings.dark_mode,
+            self.settings.accent_color_pos,
             self.event_proxy.clone(),
             self.update_state.clone(),
         ) {
@@ -741,6 +745,11 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                     overlay.poll_ocr_and_redraw();
                 }
             }
+            AppEvent::TranslationDone => {
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.poll_translation_and_redraw();
+                }
+            }
             AppEvent::Menu(ev) => {
                 let action = match ev.id.0.as_str() {
                     tray::ID_CAPTURE_FULL => Some(TrayMenuAction::CaptureFull),
@@ -938,11 +947,13 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
         {
             let next_tick = if now >= ov_wake {
                 overlay.on_wakeup_tick(now);
-                overlay.next_wakeup_at().unwrap_or(now + Duration::from_millis(16))
+                overlay.next_wakeup_at()
             } else {
-                ov_wake
+                Some(ov_wake)
             };
-            wake_until = Some(next_tick);
+            if let Some(t) = next_tick {
+                wake_until = Some(t);
+            }
         }
         if let Some(settings_win) = &mut self.settings_win
             && let Some(warn_expiry) = settings_win.next_wakeup_at()

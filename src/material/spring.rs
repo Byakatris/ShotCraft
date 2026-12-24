@@ -1,4 +1,31 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+pub const BUTTON_PRESS_HOLD: Duration = Duration::from_millis(300);
+
+/// Keeps a button in its pressed (rounded-square + accent) state while held down
+/// and for 0.3s after press/click, scheduling an exact repaint when the hold expires.
+pub fn button_press_hold(
+    ctx: &egui::Context,
+    id: egui::Id,
+    raw_pressed: bool,
+    clicked: bool,
+) -> bool {
+    let hold_id = id.with("m3_press_hold_until");
+    let now = Instant::now();
+    let mut until = ctx.data(|d| d.get_temp::<Instant>(hold_id));
+    if raw_pressed || clicked {
+        let target = now + BUTTON_PRESS_HOLD;
+        until = Some(target);
+        ctx.data_mut(|d| d.insert_temp(hold_id, target));
+    }
+    if let Some(deadline) = until
+        && now < deadline
+    {
+        ctx.request_repaint_after(deadline.saturating_duration_since(now));
+        return true;
+    }
+    false
+}
 
 /// Exact closed-form analytical damped harmonic spring step (frame-rate invariant from 60 Hz to 520+ Hz).
 pub fn spring_step(
@@ -176,6 +203,24 @@ pub fn spring_scale(ctx: &egui::Context, id: egui::Id, hovered: bool, pressed: b
     spring_animate(ctx, id.with("apple_sp_s"), target, 0.34, 0.68).clamp(0.86, 1.12)
 }
 
+pub fn spring_stretch_scale(
+    ctx: &egui::Context,
+    id: egui::Id,
+    hovered: bool,
+    pressed: bool,
+) -> egui::Vec2 {
+    let (tx, ty) = if pressed {
+        (1.045, 0.935)
+    } else if hovered {
+        (1.03, 1.03)
+    } else {
+        (1.0, 1.0)
+    };
+    let sx = spring_animate(ctx, id.with("m3e_sx"), tx, 0.30, 0.66).clamp(0.86, 1.12);
+    let sy = spring_animate(ctx, id.with("m3e_sy"), ty, 0.30, 0.66).clamp(0.86, 1.12);
+    egui::Vec2::new(sx, sy)
+}
+
 pub fn morph_radius(ctx: &egui::Context, id: egui::Id, height: f32, squared: bool) -> f32 {
     let t = spring_animate(
         ctx,
@@ -186,7 +231,7 @@ pub fn morph_radius(ctx: &egui::Context, id: egui::Id, height: f32, squared: boo
     )
     .clamp(0.0, 1.0);
     let full_round = height * 0.5;
-    let rounded_sq = 7.0_f32.min(full_round);
+    let rounded_sq = (height * 0.28).clamp(6.0, 10.0).min(full_round);
     full_round + (rounded_sq - full_round) * t
 }
 
@@ -241,5 +286,16 @@ mod tests {
         let (x520_late, _) = sim(520, 0.60);
         assert!((x60_late - x520_late).abs() < 1e-3);
         assert!(x520_late > 0.95);
+    }
+
+    #[test]
+    fn button_press_hold_latches_for_300ms() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("test_hold_btn");
+        let fresh_id = egui::Id::new("test_fresh_btn");
+        assert!(!button_press_hold(&ctx, fresh_id, false, false));
+        assert!(button_press_hold(&ctx, id, false, true));
+        assert!(button_press_hold(&ctx, id, false, false));
+        assert!(!button_press_hold(&ctx, fresh_id, false, false));
     }
 }

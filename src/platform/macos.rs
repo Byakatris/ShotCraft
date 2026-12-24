@@ -154,7 +154,11 @@ pub(super) fn configure_overlay_window(
     }
 }
 
-pub(super) fn configure_settings_window(raw_handle: RawWindowHandle, titlebar_rgb: (u8, u8, u8)) {
+pub(super) fn configure_settings_window(
+    raw_handle: RawWindowHandle,
+    titlebar_rgb: (u8, u8, u8),
+    is_dark: bool,
+) {
     // SAFETY: Called on main AppKit thread right after window creation; pointers & macOS 11+ selectors are checked before ObjC messaging.
     unsafe {
         if let Some((ns_view, ns_win)) = ns_window_from_raw(raw_handle) {
@@ -194,6 +198,19 @@ pub(super) fn configure_settings_window(raw_handle: RawWindowHandle, titlebar_rg
                     }
                 }
             }
+            update_settings_window_theme(raw_handle, titlebar_rgb, is_dark);
+        }
+    }
+}
+
+pub(super) fn update_settings_window_theme(
+    raw_handle: RawWindowHandle,
+    titlebar_rgb: (u8, u8, u8),
+    is_dark: bool,
+) {
+    // SAFETY: Called on main AppKit thread; checks classes and selectors before ObjC messaging.
+    unsafe {
+        if let Some((_, ns_win)) = ns_window_from_raw(raw_handle) {
             if let Some(ns_color_cls) = objc2::runtime::AnyClass::get(c"NSColor") {
                 let (r, g, b) = titlebar_rgb;
                 let col: *mut AnyObject = msg_send![
@@ -205,6 +222,29 @@ pub(super) fn configure_settings_window(raw_handle: RawWindowHandle, titlebar_rg
                 ];
                 if !col.is_null() {
                     let _: () = msg_send![ns_win, setBackgroundColor: col];
+                }
+            }
+            if let (Some(ns_app_cls), Some(ns_str_cls)) = (
+                objc2::runtime::AnyClass::get(c"NSAppearance"),
+                objc2::runtime::AnyClass::get(c"NSString"),
+            ) {
+                let has_app_sel: bool =
+                    msg_send![ns_win, respondsToSelector: objc2::sel!(setAppearance:)];
+                if has_app_sel {
+                    let name_c = if is_dark {
+                        c"NSAppearanceNameDarkAqua".as_ptr()
+                    } else {
+                        c"NSAppearanceNameAqua".as_ptr()
+                    };
+                    let ns_name: *mut AnyObject =
+                        msg_send![ns_str_cls, stringWithUTF8String: name_c];
+                    if !ns_name.is_null() {
+                        let appearance: *mut AnyObject =
+                            msg_send![ns_app_cls, appearanceNamed: ns_name];
+                        if !appearance.is_null() {
+                            let _: () = msg_send![ns_win, setAppearance: appearance];
+                        }
+                    }
                 }
             }
         }

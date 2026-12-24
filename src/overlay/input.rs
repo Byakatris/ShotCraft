@@ -108,7 +108,7 @@ pub(super) fn handle_canvas_pointer(
     }
 
     // Mode::Annotating
-    if shared.input.pending_ruler_cal.is_some() {
+    if shared.input.pending_ruler_cal.is_some() || shared.ocr.translation_popup.is_some() {
         ctx.set_cursor_icon(CursorIcon::Default);
         return;
     }
@@ -131,6 +131,8 @@ pub(super) fn handle_canvas_pointer(
         if resp.triple_clicked()
             && let Some(pos) = resp.interact_pointer_pos().map(to_global)
         {
+            shared.ocr.mod_tap_started = None;
+            shared.close_translation_popup();
             let win_rects: Vec<Rect> = shared.windows.iter().map(|w| w.rect).collect();
             if let Some(c) = crate::ocr::hit_test_anchor(&shared.ocr.lines, pos, &win_rects)
                 && let Some((first, last)) =
@@ -138,10 +140,15 @@ pub(super) fn handle_canvas_pointer(
             {
                 shared.ocr.sel_anchor = Some(first);
                 shared.ocr.sel_focus = Some(last);
+                if cmd_held {
+                    shared.start_translation_for_current_selection();
+                }
             }
         } else if resp.double_clicked()
             && let Some(pos) = resp.interact_pointer_pos().map(to_global)
         {
+            shared.ocr.mod_tap_started = None;
+            shared.close_translation_popup();
             let win_rects: Vec<Rect> = shared.windows.iter().map(|w| w.rect).collect();
             if let Some(c) = crate::ocr::hit_test_anchor(&shared.ocr.lines, pos, &win_rects) {
                 let flat = crate::ocr::flatten_words(&shared.ocr.lines);
@@ -165,9 +172,14 @@ pub(super) fn handle_canvas_pointer(
                         word_idx: c.word_idx,
                         char_idx: c1,
                     });
+                    if cmd_held {
+                        shared.start_translation_for_current_selection();
+                    }
                 }
             }
         } else if resp.drag_started() {
+            shared.ocr.mod_tap_started = None;
+            shared.close_translation_popup();
             if let Some(start) = ctx
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| resp.interact_pointer_pos())
@@ -212,7 +224,12 @@ pub(super) fn handle_canvas_pointer(
                     }
                 }
             }
+        } else if resp.drag_stopped() {
+            if cmd_held && !shared.selected_ocr_text().is_empty() {
+                shared.start_translation_for_current_selection();
+            }
         } else if resp.clicked() {
+            shared.ocr.mod_tap_started = None;
             if shift_held
                 && let Some(anchor) = shared.ocr.sel_anchor
                 && let Some(pos) = resp.interact_pointer_pos().map(to_global)
@@ -221,6 +238,7 @@ pub(super) fn handle_canvas_pointer(
             {
                 shared.ocr.sel_focus = Some(c);
             } else {
+                shared.close_translation_popup();
                 shared.ocr.sel_anchor = None;
                 shared.ocr.sel_focus = None;
             }
@@ -542,7 +560,7 @@ pub(super) fn handle_canvas_pointer(
                         end,
                         color: shared.tools.active_color,
                         font_size: shared.ruler_font_size(),
-                        label: format!("{} px → ?", px_len.round() as u32),
+                        label: format!("{} px -> ?", px_len.round() as u32),
                         mode: RulerMode::Pixels,
                     });
                 }
@@ -756,6 +774,7 @@ pub(super) fn handle_canvas_pointer(
                     if let Some((orig_idx, old)) = shared.input.drag_orig_ann.take()
                         && orig_idx == idx
                         && idx < shared.annotations.len()
+                        && old != shared.annotations[idx]
                     {
                         shared.push_undo_cmd(AnnotationCommand::Replace { idx, swapped: old });
                     }

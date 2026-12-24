@@ -838,6 +838,20 @@ pub fn draw_settings_lang_icon(p: &egui::Painter, r: Rect, c: Color32) {
     stroke_round_closed(p, &meridian, g.sw(1.6), 0.0, c);
 }
 
+/// Clean Material-style translate icon (glyph badge + Latin A mark).
+pub fn draw_settings_translate_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let sw = g.sw(1.85);
+    // Stylized translation glyph (left/top)
+    stroke_round_segment(p, g.pt(4.0, 6.2), g.pt(12.2, 6.2), sw, c);
+    stroke_round_segment(p, g.pt(8.1, 3.8), g.pt(8.1, 6.2), sw, c);
+    stroke_round_polyline(p, &[g.pt(10.8, 6.2), g.pt(8.4, 11.2), g.pt(4.8, 14.0)], g.sw(1.75), 1.5 * g.u, c);
+    stroke_round_polyline(p, &[g.pt(5.8, 8.8), g.pt(8.3, 11.3), g.pt(11.0, 13.4)], g.sw(1.75), 1.2 * g.u, c);
+    // Stylized "A" (right/bottom)
+    stroke_round_polyline(p, &[g.pt(11.6, 20.0), g.pt(15.6, 10.6), g.pt(19.6, 20.0)], sw, 0.8 * g.u, c);
+    stroke_round_segment(p, g.pt(13.0, 17.0), g.pt(18.2, 17.0), g.sw(1.7), c);
+}
+
 pub fn draw_settings_layout_icon(p: &egui::Painter, r: Rect, c: Color32) {
     let g = IconGrid::new(r);
     let frame = Rect::from_min_max(g.pt(3.0, 4.0), g.pt(21.0, 20.0));
@@ -945,6 +959,124 @@ pub fn draw_settings_decimals_icon(p: &egui::Painter, r: Rect, c: Color32) {
     let z2 = Rect::from_min_max(g.pt(15.2, 7.2), g.pt(20.2, 17.2));
     p.rect_stroke(z1, 2.4 * g.u, Stroke::new(sw, c), egui::StrokeKind::Middle);
     p.rect_stroke(z2, 2.4 * g.u, Stroke::new(sw, c), egui::StrokeKind::Middle);
+}
+
+pub fn draw_sun_icon(p: &egui::Painter, r: Rect, c: Color32, filled: bool) {
+    let g = IconGrid::new(r);
+    let center = g.pt(12.0, 12.0);
+    if filled {
+        p.circle_filled(center, 4.2 * g.u, c);
+    } else {
+        p.circle_stroke(center, 3.8 * g.u, Stroke::new(g.sw(1.8), c));
+    }
+    let sw = g.sw(1.9);
+    let r_in = 6.3 * g.u;
+    let r_out = 8.8 * g.u;
+    for i in 0..8 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let dir = Vec2::new(a.cos(), a.sin());
+        stroke_round_segment(p, center + dir * r_in, center + dir * r_out, sw, c);
+    }
+}
+
+pub fn draw_moon_icon(p: &egui::Painter, r: Rect, c: Color32, filled: bool) {
+    let g = IconGrid::new(r);
+    let c1 = g.pt(12.0, 12.2);
+    let r1 = 7.4 * g.u;
+    let c2 = g.pt(15.8, 9.0);
+    let r2 = 6.2 * g.u;
+
+    let diff = c2 - c1;
+    let d = diff.length();
+    if d <= 1e-4 || d >= r1 + r2 || d <= (r1 - r2).abs() {
+        if filled {
+            p.circle_filled(c1, r1, c);
+        } else {
+            p.circle_stroke(c1, r1, Stroke::new(g.sw(1.8), c));
+        }
+        return;
+    }
+
+    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+    let h = (r1 * r1 - a * a).max(0.0).sqrt();
+    let dir = diff / d;
+    let perp = Vec2::new(-dir.y, dir.x);
+    let mid = c1 + dir * a;
+    let p1 = mid + perp * h;
+    let p2 = mid - perp * h;
+
+    fn sample_arc_vec(
+        center: Pos2,
+        rad: f32,
+        start: Pos2,
+        end: Pos2,
+        segs: usize,
+        keep_long: impl Fn(Pos2) -> bool,
+    ) -> Vec<Pos2> {
+        let a0 = (start.y - center.y).atan2(start.x - center.x);
+        let a1 = (end.y - center.y).atan2(end.x - center.x);
+        let mut da = (a1 - a0).rem_euclid(std::f32::consts::TAU);
+        let mid_ccw = Pos2::new(
+            center.x + rad * (a0 + da * 0.5).cos(),
+            center.y + rad * (a0 + da * 0.5).sin(),
+        );
+        if !keep_long(mid_ccw) {
+            da -= std::f32::consts::TAU;
+        }
+        let mut out = Vec::with_capacity(segs + 1);
+        for i in 0..=segs {
+            let t = i as f32 / segs as f32;
+            let ang = a0 + da * t;
+            out.push(Pos2::new(
+                center.x + rad * ang.cos(),
+                center.y + rad * ang.sin(),
+            ));
+        }
+        out
+    }
+
+    const SEGS: usize = 20;
+    let outer_pts = sample_arc_vec(c1, r1, p1, p2, SEGS, |m| (m - c2).length() > r2);
+    let inner_pts = sample_arc_vec(c2, r2, p1, p2, SEGS, |m| (m - c1).length() < r1);
+
+    let mut outline_pts = Vec::with_capacity(SEGS * 2 + 2);
+    outline_pts.extend_from_slice(&outer_pts);
+    for &pt in inner_pts.iter().rev().skip(1) {
+        outline_pts.push(pt);
+    }
+    outline_pts.pop();
+
+    if filled {
+        let mut mesh = egui::Mesh::default();
+        mesh.vertices.reserve((SEGS + 1) * 2);
+        mesh.indices.reserve(SEGS * 6);
+        for i in 0..=SEGS {
+            mesh.colored_vertex(outer_pts[i], c);
+            mesh.colored_vertex(inner_pts[i], c);
+            if i < SEGS {
+                let b = (i * 2) as u32;
+                mesh.indices.extend_from_slice(&[b, b + 1, b + 2, b + 1, b + 3, b + 2]);
+            }
+        }
+        p.add(egui::Shape::mesh(mesh));
+        stroke_round_closed(p, &outline_pts, g.sw(0.9), 0.25 * g.u, c);
+    } else {
+        stroke_round_closed(p, &outline_pts, g.sw(1.8), 0.3 * g.u, c);
+    }
+}
+
+/// Crisp small right arrow (`→`) vector icon for language direction labels.
+pub fn draw_arrow_right_small_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let g = IconGrid::new(r);
+    let sw = g.sw(2.1);
+    stroke_round_segment(p, g.pt(4.5, 12.0), g.pt(19.0, 12.0), sw, c);
+    stroke_round_polyline(
+        p,
+        &[g.pt(14.2, 7.2), g.pt(19.0, 12.0), g.pt(14.2, 16.8)],
+        sw,
+        1.0 * g.u,
+        c,
+    );
 }
 
 #[cfg(test)]

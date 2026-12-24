@@ -85,7 +85,17 @@ pub(super) fn configure_overlay_window(
 
 pub(super) fn hide_window_immediately(_raw_handle: RawWindowHandle) {}
 
-pub(super) fn configure_settings_window(_raw_handle: RawWindowHandle, _titlebar_rgb: (u8, u8, u8)) {}
+pub(super) fn configure_settings_window(
+    _raw_handle: RawWindowHandle,
+    _titlebar_rgb: (u8, u8, u8),
+    _is_dark: bool,
+) {}
+
+pub(super) fn update_settings_window_theme(
+    _raw_handle: RawWindowHandle,
+    _titlebar_rgb: (u8, u8, u8),
+    _is_dark: bool,
+) {}
 
 pub(super) fn resize_window_anchored_top(
     _raw_handle: RawWindowHandle,

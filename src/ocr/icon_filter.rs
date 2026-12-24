@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use egui::{Pos2, Rect};
 use image::RgbaImage;
 
-use super::{NormalizedLine, NormalizedWord, OcrLine};
+use super::{NormalizedLine, NormalizedWord, OcrLine, TextOrientation};
 
 pub(super) fn median_sorted(vals: &mut [u8]) -> u8 {
     if vals.is_empty() {
@@ -955,6 +955,7 @@ pub(super) fn filter_icon_hallucinations(
             neighbor_rects = global_neighbors.clone();
         }
 
+        let line_orientation = line.orientation;
         let words = line.words;
         let mut kept: Vec<NormalizedWord> = Vec::with_capacity(words.len());
         let mut pending_prefix: Option<(String, [f32; 4])> = None;
@@ -1118,6 +1119,7 @@ pub(super) fn filter_icon_hallucinations(
             text,
             norm_rect: [min_x, min_y, max_x.max(min_x), max_y.max(min_y)],
             words: kept,
+            orientation: line_orientation,
         });
     }
     (out, rejected_rects)
@@ -1242,7 +1244,20 @@ pub(super) fn filter_row_ui_chrome_ocr(
     if lines.is_empty() || region.width() <= 0.0 || region.height() <= 0.0 {
         return lines;
     }
-    let norm_lines: Vec<NormalizedLine> = lines
+    let mut deg0_lines = Vec::with_capacity(lines.len());
+    let mut rotated_lines = Vec::new();
+    for line in lines {
+        if line.orientation == TextOrientation::Deg0 {
+            deg0_lines.push(line);
+        } else {
+            rotated_lines.push(line);
+        }
+    }
+    if deg0_lines.is_empty() {
+        return rotated_lines;
+    }
+
+    let norm_lines: Vec<NormalizedLine> = deg0_lines
         .into_iter()
         .map(|l| {
             let words: Vec<NormalizedWord> = l
@@ -1272,12 +1287,13 @@ pub(super) fn filter_row_ui_chrome_ocr(
                     ((l.rect.max.y - region.min.y) / region.height()).clamp(0.0, 1.0),
                 ],
                 words,
+                orientation: TextOrientation::Deg0,
             }
         })
         .collect();
 
     let filtered = filter_row_ui_chrome(img, norm_lines);
-    filtered
+    let mut out: Vec<OcrLine> = filtered
         .into_iter()
         .map(|nl| {
             let words = nl
@@ -1312,9 +1328,12 @@ pub(super) fn filter_row_ui_chrome_ocr(
                 window_id: None,
                 block_id: 0,
                 group_id: 0,
+                orientation: nl.orientation,
             }
         })
-        .collect()
+        .collect();
+    out.extend(rotated_lines);
+    out
 }
 
 pub(super) fn filter_row_ui_chrome(
@@ -1650,6 +1669,7 @@ mod tests {
                     mk("T", [10.0 / 320.0, 10.0 / 120.0, 26.0 / 320.0, 26.0 / 120.0]),
                     mk("Шрифт", [36.0 / 320.0, 13.0 / 120.0, 120.0 / 320.0, 24.0 / 120.0]),
                 ],
+                orientation: TextOrientation::Deg0,
             },
             NormalizedLine {
                 text: "Українська v".into(),
@@ -1658,6 +1678,7 @@ mod tests {
                     mk("Українська", [10.0 / 320.0, 40.0 / 120.0, 100.0 / 320.0, 56.0 / 120.0]),
                     mk("v", [128.0 / 320.0, 43.0 / 120.0, 138.0 / 320.0, 53.0 / 120.0]),
                 ],
+                orientation: TextOrientation::Deg0,
             },
             NormalizedLine {
                 text: "< 90° >".into(),
@@ -1667,6 +1688,7 @@ mod tests {
                     mk("90°", [45.0 / 320.0, 70.0 / 120.0, 75.0 / 320.0, 86.0 / 120.0]),
                     mk(">", [98.0 / 320.0, 70.0 / 120.0, 110.0 / 320.0, 86.0 / 120.0]),
                 ],
+                orientation: TextOrientation::Deg0,
             },
             NormalizedLine {
                 text: "a < b".into(),
@@ -1676,6 +1698,7 @@ mod tests {
                     mk("<", [30.0 / 320.0, 95.0 / 120.0, 40.0 / 320.0, 110.0 / 120.0]),
                     mk("b", [50.0 / 320.0, 95.0 / 120.0, 60.0 / 320.0, 110.0 / 120.0]),
                 ],
+                orientation: TextOrientation::Deg0,
             },
         ];
         let out = filter_row_ui_chrome(&img, lines);

@@ -146,7 +146,18 @@ Section "\${APP_NAME} (required)" SecMain
   Sleep 250
 
   SetOutPath "\$INSTDIR"
-  File "\${APP_EXE}"
+  StrCpy \$R0 0
+  retry_overwrite:
+    ClearErrors
+    File "\${APP_EXE}"
+    IfErrors 0 overwrite_ok
+    IntOp \$R0 \$R0 + 1
+    IntCmp \$R0 10 overwrite_failed overwrite_failed 0
+    Sleep 250
+    Goto retry_overwrite
+  overwrite_failed:
+    Abort "Failed to overwrite \${APP_EXE} (file may still be locked)."
+  overwrite_ok:
   File "ShotCraft.ico"
 
   WriteUninstaller "\$INSTDIR\\Uninstall.exe"
@@ -187,6 +198,7 @@ Section "Uninstall"
   Delete "\$INSTDIR\\\${APP_EXE}"
   Delete "\$INSTDIR\\ShotCraft.ico"
   Delete "\$INSTDIR\\Uninstall.exe"
+  RMDir /r "\$INSTDIR\\update"
   RMDir "\$INSTDIR"
 
   Delete "\$DESKTOP\\\${APP_NAME}.lnk"

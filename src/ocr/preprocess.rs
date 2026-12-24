@@ -2,7 +2,7 @@
 
 use image::RgbaImage;
 
-use super::{NormalizedLine, NormalizedWord};
+use super::{NormalizedLine, NormalizedWord, TextOrientation};
 
 /// Computes strided mean luminance (`0..=255`) in < 0.2 ms.
 pub(super) fn sampled_mean_luma(img: &RgbaImage) -> u8 {
@@ -315,7 +315,7 @@ pub(super) fn rect_overlap_ratio(a: [f32; 4], b: [f32; 4]) -> f32 {
 
 /// Fuses Pass 2 (`extra`) into Pass 1 (`primary`) while recording cross-pass consensus
 /// on overlapping words and blocking any region overlapping `blocked_rects`.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn merge_with_consensus(
     primary: &mut Vec<NormalizedLine>,
     extra: Vec<NormalizedLine>,
@@ -379,6 +379,7 @@ pub(super) fn merge_with_consensus(
             text,
             norm_rect: [min_x, min_y, max_x.max(min_x), max_y.max(min_y)],
             words: kept_words,
+            orientation: TextOrientation::Deg0,
         });
     }
 }

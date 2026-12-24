@@ -3,13 +3,16 @@ use std::f32::consts::FRAC_PI_2;
 use egui::epaint::{Mesh, Vertex};
 use egui::{Color32, Pos2, Rect, Response, Sense, Stroke, TextureId, Ui, Vec2};
 
-use super::spring::{morph_radius, spring_animate, spring_reset, spring_scale};
-use super::theme::{
-    BG_STOPS, COLOR_STOPS, ThemeColors, lerp_color, lighten, safe_clamp01, sample_stops,
-    with_alpha,
+use super::spring::{
+    button_press_hold, morph_radius, spring_animate, spring_reset, spring_scale,
+    spring_stretch_scale,
 };
+use super::theme::{
+    COLOR_STOPS, ThemeColors, lerp_color, luminance, safe_clamp01, sample_stops, with_alpha,
+};
+use crate::icons::{draw_moon_icon, draw_sun_icon};
 
-const COLOR_PRESETS: [f32; 10] = [0.00, 0.11, 0.22, 0.34, 0.46, 0.56, 0.70, 0.81, 0.91, 1.00];
+const COLOR_PRESETS: [f32; 10] = [0.00, 0.12, 0.22, 0.34, 0.46, 0.56, 0.70, 0.80, 0.88, 1.00];
 const SIZE_PRESETS: [f32; 5] = [2.0, 5.0, 10.0, 15.0, 20.0];
 const SIZE_PRESET_LABELS: [&str; 5] = ["2 px", "5 px", "10 px", "15 px", "20 px"];
 
@@ -116,33 +119,22 @@ fn draw_rounded_texture(
 
 pub fn draw_m3_panel(painter: &egui::Painter, rect: Rect, radius: f32, theme: &ThemeColors) {
     let cr = egui::CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
+    let (amb_a, con_a) = if theme.is_dark { (95, 70) } else { (36, 22) };
     let ambient = egui::Shadow {
         offset: [0, 5],
         blur: 18,
         spread: 0,
-        color: Color32::from_black_alpha(105),
+        color: Color32::from_black_alpha(amb_a),
     };
     let contact = egui::Shadow {
         offset: [0, 1],
         blur: 6,
         spread: 0,
-        color: Color32::from_black_alpha(80),
+        color: Color32::from_black_alpha(con_a),
     };
     painter.add(ambient.as_shape(rect, cr));
     painter.add(contact.as_shape(rect, cr));
     painter.rect_filled(rect, radius, theme.surface);
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.1_f32, with_alpha(theme.accent, 145)),
-        egui::StrokeKind::Inside,
-    );
-    painter.rect_stroke(
-        rect.shrink(1.0),
-        (radius - 1.0).max(0.0),
-        Stroke::new(0.8_f32, Color32::from_white_alpha(18)),
-        egui::StrokeKind::Inside,
-    );
 }
 
 pub fn draw_m3_selection_frame(
@@ -192,15 +184,18 @@ pub fn m3_tool_button(
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
     let id = ui.make_persistent_id(id_salt);
-    let scale = spring_scale(ui.ctx(), id, hovered, pressed);
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let pressed = button_press_hold(ui.ctx(), id, resp.is_pointer_button_down_on(), resp.clicked());
+    let scale = spring_stretch_scale(ui.ctx(), id, hovered, pressed);
+    let draw_rect = Rect::from_center_size(
+        rect.center(),
+        Vec2::new(rect.width() * scale.x, rect.height() * scale.y),
+    );
 
     let t = spring_animate(
         ui.ctx(),
         id.with("active_t"),
-        if active { 1.0 } else { 0.0 },
+        if active || pressed { 1.0 } else { 0.0 },
         0.36,
         0.80,
     )
@@ -208,7 +203,7 @@ pub fn m3_tool_button(
     let radius = morph_radius(ui.ctx(), id, draw_rect.height(), active || pressed);
 
     let base_fill = if hovered && !active {
-        lighten(theme.surface_container_high, 14)
+        theme.hover_container()
     } else {
         theme.surface_container_high
     };
@@ -222,48 +217,45 @@ pub fn m3_tool_button(
 
     let painter = ui.painter();
     painter.rect_filled(draw_rect, radius, fill);
-    if t < 0.5 && hovered {
-        painter.rect_stroke(
-            draw_rect,
-            radius,
-            Stroke::new(1.0_f32, with_alpha(theme.accent, 140)),
-            egui::StrokeKind::Inside,
-        );
-    }
 
-    draw_icon(painter, draw_rect.shrink(6.0 * scale), icon_color);
-    resp.on_hover_text(tooltip)
+    let min_scale = scale.x.min(scale.y);
+    draw_icon(painter, draw_rect.shrink(6.0 * min_scale), icon_color);
+    if hovered {
+        resp.on_hover_text(crate::settings::Strings::with_mod(tooltip))
+    } else {
+        resp
+    }
 }
 
 pub fn m3_action_button(
     ui: &mut Ui,
     size: Vec2,
-    primary: bool,
     tooltip: &str,
     theme: &ThemeColors,
     draw_icon: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    let scale = spring_scale(ui.ctx(), resp.id, hovered, pressed);
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let pressed = button_press_hold(
+        ui.ctx(),
+        resp.id,
+        resp.is_pointer_button_down_on(),
+        resp.clicked(),
+    );
+    let scale = spring_stretch_scale(ui.ctx(), resp.id, hovered, pressed);
+    let draw_rect = Rect::from_center_size(
+        rect.center(),
+        Vec2::new(rect.width() * scale.x, rect.height() * scale.y),
+    );
     let radius = morph_radius(ui.ctx(), resp.id, draw_rect.height(), pressed);
     let painter = ui.painter();
 
-    let (fill, fg) = if primary {
-        (
-            if hovered {
-                theme.accent_hover
-            } else {
-                theme.accent
-            },
-            theme.on_accent,
-        )
+    let (fill, fg) = if pressed {
+        (theme.accent, theme.on_accent)
     } else {
         (
             if hovered {
-                lighten(theme.surface_container_high, 14)
+                theme.hover_container()
             } else {
                 theme.surface_container_high
             },
@@ -272,16 +264,9 @@ pub fn m3_action_button(
     };
 
     painter.rect_filled(draw_rect, radius, fill);
-    if !primary {
-        painter.rect_stroke(
-            draw_rect,
-            radius,
-            Stroke::new(1.0_f32, if hovered { theme.accent } else { theme.outline }),
-            egui::StrokeKind::Inside,
-        );
-    }
 
-    draw_icon(painter, draw_rect.shrink(6.0 * scale), fg);
+    let min_scale = scale.x.min(scale.y);
+    draw_icon(painter, draw_rect.shrink(6.0 * min_scale), fg);
     resp.on_hover_text(tooltip)
 }
 
@@ -291,14 +276,11 @@ fn draw_teardrop(
     r: f32,
     tip: Pos2,
     fill: Color32,
-    halo: Color32,
 ) {
     let to_tip = tip - center;
     let d = to_tip.length();
     if d <= r + 1.5 {
-        painter.circle_filled(center, r + 1.6, halo);
         painter.circle_filled(center, r, fill);
-        painter.circle_stroke(center, r + 0.8, Stroke::new(1.6_f32, Color32::WHITE));
         return;
     }
 
@@ -319,22 +301,41 @@ fn draw_teardrop(
     pts.push(tip + perp);
 
     painter.add(egui::epaint::PathShape::convex_polygon(
-        pts.clone(),
-        halo,
-        Stroke::new(2.8_f32, halo),
-    ));
-    painter.add(egui::epaint::PathShape::convex_polygon(
         pts,
         fill,
-        Stroke::new(1.6_f32, Color32::WHITE),
+        Stroke::NONE,
     ));
+}
+
+fn draw_m3_handle_bar(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    track_thick: f32,
+    pop_t: f32,
+    vertical: bool,
+    fill: Color32,
+    gap_bg: Option<Color32>,
+) {
+    let (gap_sz, bar_sz) = if vertical {
+        let h = 4.0 - 1.0 * pop_t.clamp(0.0, 1.0);
+        let w = 20.0 + 2.0 * pop_t.clamp(0.0, 1.0);
+        (Vec2::new(track_thick + 4.0, 11.0), Vec2::new(w, h))
+    } else {
+        let w = 4.0 - 1.0 * pop_t.clamp(0.0, 1.0);
+        let h = 20.0 + 2.0 * pop_t.clamp(0.0, 1.0);
+        (Vec2::new(11.0, track_thick + 4.0), Vec2::new(w, h))
+    };
+    if let Some(bg) = gap_bg {
+        painter.rect_filled(Rect::from_center_size(anchor, gap_sz), 3.0, bg);
+    }
+    let bar = Rect::from_center_size(anchor, bar_sz);
+    painter.rect_filled(bar, 2.0, fill);
 }
 
 fn draw_stops_track(
     painter: &egui::Painter,
     track_rect: Rect,
     stops: &[(f32, Color32)],
-    outline: Color32,
     vertical: bool,
 ) -> Rect {
     let r = if vertical {
@@ -411,12 +412,6 @@ fn draw_stops_track(
         }
     }
     painter.add(egui::Shape::mesh(mesh));
-    painter.rect_stroke(
-        track_rect,
-        r,
-        Stroke::new(1.0_f32, outline),
-        egui::StrokeKind::Outside,
-    );
     inner
 }
 
@@ -495,31 +490,29 @@ fn draw_slider_droplet(
     halo: Color32,
 ) -> Pos2 {
     let drop_r = base_r + pop_r * pop_t;
-    let (drop_center, tip, bar_size) = if vertical {
-        let dir = if anchor.x + 34.0 <= screen_rect.max.x {
+    let dist = pop_dist.max(drop_r * 1.75) * pop_t;
+    let (drop_center, tip) = if vertical {
+        let dir = if anchor.x + 38.0 <= screen_rect.max.x {
             1.0
         } else {
             -1.0
         };
-        let dc = Pos2::new(anchor.x + pop_dist * pop_t * dir, anchor.y);
-        let tip = Pos2::new(anchor.x + 1.0 * dir, anchor.y);
-        let half_w = (track_thick * 0.5 + 2.5) * pop_t;
-        (dc, tip, Vec2::new(half_w * 2.0, 2.4))
+        let dc = Pos2::new(anchor.x + dist * dir, anchor.y);
+        let tip = Pos2::new(anchor.x + 2.0 * dir, anchor.y);
+        (dc, tip)
     } else {
-        let dir = if anchor.y + 34.0 <= screen_rect.max.y {
+        let dir = if anchor.y + 38.0 <= screen_rect.max.y {
             1.0
         } else {
             -1.0
         };
-        let dc = Pos2::new(anchor.x, anchor.y + pop_dist * pop_t * dir);
-        let tip = Pos2::new(anchor.x, anchor.y + 1.0 * dir);
-        let half_h = (track_thick * 0.5 + 2.5) * pop_t;
-        (dc, tip, Vec2::new(2.4, half_h * 2.0))
+        let dc = Pos2::new(anchor.x, anchor.y + dist * dir);
+        let tip = Pos2::new(anchor.x, anchor.y + 2.0 * dir);
+        (dc, tip)
     };
-    draw_teardrop(painter, drop_center, drop_r, tip, fill, halo);
-    if pop_t > 0.05 {
-        let bar = Rect::from_center_size(anchor, bar_size);
-        painter.rect_filled(bar, 1.2, Color32::WHITE);
+    draw_m3_handle_bar(painter, anchor, track_thick, pop_t, vertical, fill, Some(halo));
+    if pop_t > 0.04 {
+        draw_teardrop(painter, drop_center, drop_r, tip, fill);
     }
     drop_center
 }
@@ -572,14 +565,16 @@ fn color_slider_impl(
         );
         let r = (if selected { 4.7 } else { 3.9 }) * dot_scale;
         ui.painter().circle_filled(dot_center, r, col);
-        ui.painter().circle_stroke(
-            dot_center,
-            r,
-            Stroke::new(
-                if selected { 1.4_f32 } else { 0.9_f32 },
-                if selected { Color32::WHITE } else { theme.outline },
-            ),
-        );
+        if selected {
+            ui.painter()
+                .circle_stroke(dot_center, r + 1.0, Stroke::new(1.4_f32, theme.on_surface));
+        } else if (luminance(col) - luminance(theme.surface)).abs() < 35.0 {
+            ui.painter().circle_stroke(
+                dot_center,
+                r,
+                Stroke::new(0.9_f32, with_alpha(theme.on_surface, 60)),
+            );
+        }
     }
 
     let resp = ui.interact(
@@ -606,7 +601,7 @@ fn color_slider_impl(
 
     let screen_rect = ui.ctx().screen_rect();
     let painter = ui.painter().with_clip_rect(screen_rect);
-    let inner = draw_stops_track(&painter, track_rect, &COLOR_STOPS, theme.outline, vertical);
+    let inner = draw_stops_track(&painter, track_rect, &COLOR_STOPS, vertical);
 
     let pop_t = spring_animate(
         ui.ctx(),
@@ -621,6 +616,11 @@ fn color_slider_impl(
     } else {
         Pos2::new(inner.left() + inner.width() * vis_pos, track_rect.center().y)
     };
+    let handle_fill = if (luminance(current) - luminance(theme.surface)).abs() < 35.0 {
+        theme.on_surface
+    } else {
+        current
+    };
     draw_slider_droplet(
         &painter,
         anchor,
@@ -631,7 +631,7 @@ fn color_slider_impl(
         17.5,
         vertical,
         screen_rect,
-        current,
+        handle_fill,
         theme.surface,
     );
 
@@ -668,7 +668,6 @@ fn draw_simple_stops_slider(
         }
     }
 
-    let current = sample_stops(stops, *pos_val);
     let active = resp.dragged() || resp.is_pointer_button_down_on();
     let vis_pos = slider_visual_pos(
         ui.ctx(),
@@ -677,7 +676,7 @@ fn draw_simple_stops_slider(
         active,
     );
 
-    let inner = draw_stops_track(ui.painter(), track_rect, stops, theme.outline, false);
+    let inner = draw_stops_track(ui.painter(), track_rect, stops, false);
     let anchor = Pos2::new(inner.left() + inner.width() * vis_pos, track_rect.center().y);
 
     let pop_t = spring_animate(
@@ -689,8 +688,16 @@ fn draw_simple_stops_slider(
     )
     .clamp(0.0, 1.15);
 
-    if pop_t <= 0.02 {
-        draw_teardrop(ui.painter(), anchor, 7.2, anchor, current, Color32::WHITE);
+    if pop_t <= 0.04 {
+        draw_m3_handle_bar(
+            ui.painter(),
+            anchor,
+            track_h,
+            0.0,
+            false,
+            theme.accent,
+            Some(theme.surface_container),
+        );
     } else {
         let screen_rect = ui.ctx().screen_rect();
         let fg_painter = ui
@@ -705,13 +712,13 @@ fn draw_simple_stops_slider(
             anchor,
             track_h,
             pop_t,
-            7.2,
-            5.6,
-            18.0,
+            5.0,
+            5.8,
+            21.0,
             false,
             screen_rect,
-            current,
-            Color32::WHITE,
+            theme.accent,
+            theme.surface_container,
         );
     }
 
@@ -719,8 +726,65 @@ fn draw_simple_stops_slider(
     (changed, committed)
 }
 
-pub fn m3_bg_slider(ui: &mut Ui, bg_pos: &mut f32, theme: &ThemeColors) -> (bool, bool) {
-    draw_simple_stops_slider(ui, "bg", bg_pos, &BG_STOPS, theme)
+/// Light / Dark theme pill slider with Sun (left) and Moon (right) icons.
+pub fn m3_theme_switch(ui: &mut Ui, dark_mode: &mut bool, theme: &ThemeColors) -> bool {
+    let total_size = Vec2::new(186.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(total_size, Sense::click_and_drag());
+    let prev = *dark_mode;
+
+    if (resp.clicked() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        *dark_mode = pos.x >= rect.center().x;
+    }
+
+    let slide_t = spring_animate(
+        ui.ctx(),
+        ui.make_persistent_id("m3_theme_switch_slide"),
+        if *dark_mode { 1.0 } else { 0.0 },
+        0.34,
+        0.76,
+    )
+    .clamp(-0.04, 1.04);
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, 15.0, theme.surface_container_high);
+
+    let half_w = rect.width() * 0.5;
+    let base_thumb = Rect::from_min_size(
+        Pos2::new(rect.left() + 2.0 + slide_t * half_w, rect.top() + 2.0),
+        Vec2::new(half_w - 4.0, rect.height() - 4.0),
+    );
+    let thumb_id = ui.make_persistent_id("m3_theme_switch_thumb");
+    let pressed = button_press_hold(
+        ui.ctx(),
+        thumb_id,
+        resp.is_pointer_button_down_on(),
+        resp.clicked(),
+    );
+    let scale = spring_stretch_scale(ui.ctx(), thumb_id, resp.hovered(), pressed);
+    let thumb_rect = Rect::from_center_size(
+        base_thumb.center(),
+        Vec2::new(base_thumb.width() * scale.x, base_thumb.height() * scale.y),
+    );
+    let thumb_r = morph_radius(ui.ctx(), thumb_id, thumb_rect.height(), true);
+    painter.rect_filled(thumb_rect, thumb_r, theme.accent);
+
+    let sun_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + half_w * 0.5, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    let moon_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + half_w * 1.5, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    let inactive_col = with_alpha(theme.on_surface, 165);
+    let sun_col = lerp_color(theme.on_accent, inactive_col, slide_t.clamp(0.0, 1.0));
+    let moon_col = lerp_color(inactive_col, theme.on_accent, slide_t.clamp(0.0, 1.0));
+    draw_sun_icon(painter, sun_rect, sun_col, !*dark_mode);
+    draw_moon_icon(painter, moon_rect, moon_col, *dark_mode);
+
+    *dark_mode != prev
 }
 
 pub fn m3_accent_slider(ui: &mut Ui, accent_pos: &mut f32, theme: &ThemeColors) -> (bool, bool) {
@@ -732,11 +796,8 @@ pub fn m3_jpeg_quality_slider(ui: &mut Ui, quality: &mut u8, theme: &ThemeColors
     let total_size = Vec2::new(186.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(total_size, Sense::click_and_drag());
     let track_h = 8.0;
-    let track_w = total_size.x - 44.0;
-    let track_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + track_w * 0.5 + 4.0, rect.center().y),
-        Vec2::new(track_w - 8.0, track_h),
-    );
+    let track_rect =
+        Rect::from_center_size(rect.center(), Vec2::new(total_size.x - 16.0, track_h));
 
     let mut changed = false;
     if (resp.dragged() || resp.clicked())
@@ -755,19 +816,26 @@ pub fn m3_jpeg_quality_slider(ui: &mut Ui, quality: &mut u8, theme: &ThemeColors
     let active = resp.dragged() || resp.is_pointer_button_down_on();
     let vis_t = slider_visual_pos(ui.ctx(), ui.make_persistent_id("m3_jpeg_q_vis"), t, active);
 
-    ui.painter()
-        .rect_filled(track_rect, 4.0, theme.surface_container_high);
-    ui.painter().rect_stroke(
-        track_rect,
-        4.0,
-        Stroke::new(0.8_f32, theme.outline),
-        egui::StrokeKind::Inside,
-    );
-    let fill_w = (track_rect.width() * vis_t).max(8.0);
-    let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_rect.height()));
-    ui.painter().rect_filled(fill_rect, 4.0, theme.accent);
-
     let anchor = Pos2::new(track_rect.left() + track_rect.width() * vis_t, track_rect.center().y);
+    let gap = 5.5;
+    let left_end = (anchor.x - gap).min(track_rect.right());
+    if left_end - track_rect.left() > 1.0 {
+        let left_rect = Rect::from_min_max(
+            track_rect.min,
+            Pos2::new(left_end, track_rect.bottom()),
+        );
+        ui.painter().rect_filled(left_rect, 4.0, theme.accent);
+    }
+    let right_start = (anchor.x + gap).max(track_rect.left());
+    if track_rect.right() - right_start > 1.0 {
+        let right_rect = Rect::from_min_max(
+            Pos2::new(right_start, track_rect.top()),
+            track_rect.max,
+        );
+        ui.painter()
+            .rect_filled(right_rect, 4.0, theme.surface_container_high);
+    }
+
     let pop_t = spring_animate(
         ui.ctx(),
         ui.make_persistent_id("m3_jpeg_q_droplet"),
@@ -777,8 +845,8 @@ pub fn m3_jpeg_quality_slider(ui: &mut Ui, quality: &mut u8, theme: &ThemeColors
     )
     .clamp(0.0, 1.15);
 
-    if pop_t <= 0.02 {
-        draw_teardrop(ui.painter(), anchor, 6.8, anchor, theme.accent, theme.surface);
+    if pop_t <= 0.04 {
+        draw_m3_handle_bar(ui.painter(), anchor, track_h, 0.0, false, theme.accent, None);
     } else {
         let screen_rect = ui.ctx().screen_rect();
         let fg_painter = ui
@@ -794,33 +862,25 @@ pub fn m3_jpeg_quality_slider(ui: &mut Ui, quality: &mut u8, theme: &ThemeColors
             anchor,
             track_h,
             pop_t,
+            5.2,
             6.8,
-            6.4,
-            18.0,
+            23.0,
             false,
             screen_rect,
             theme.accent,
-            theme.surface,
+            lerp_color(theme.surface, theme.surface_container, 0.5),
         );
         if pop_t > 0.35 {
             let a = (((pop_t - 0.35) / 0.65).clamp(0.0, 1.0) * 255.0) as u8;
             fg_painter.text(
                 drop_center,
                 egui::Align2::CENTER_CENTER,
-                format!("{clamped}"),
+                format!("{clamped}%"),
                 egui::FontId::proportional(9.5),
                 with_alpha(theme.on_accent, a),
             );
         }
     }
-
-    ui.painter().text(
-        Pos2::new(rect.right() - 2.0, rect.center().y),
-        egui::Align2::RIGHT_CENTER,
-        format!("{clamped}%"),
-        egui::FontId::proportional(11.5),
-        theme.accent,
-    );
 
     let committed = resp.drag_stopped() || resp.clicked();
     (changed, committed)
@@ -906,14 +966,10 @@ fn size_slider_impl(
             with_alpha(theme.on_surface, 150)
         };
         ui.painter().circle_filled(dot_center, r, fill);
-        ui.painter().circle_stroke(
-            dot_center,
-            r,
-            Stroke::new(
-                if selected { 1.3_f32 } else { 0.8_f32 },
-                if selected { Color32::WHITE } else { theme.outline },
-            ),
-        );
+        if selected {
+            ui.painter()
+                .circle_stroke(dot_center, r + 1.0, Stroke::new(1.3_f32, theme.on_surface));
+        }
         preset_resp.on_hover_text(SIZE_PRESET_LABELS[idx]);
     }
 
@@ -946,28 +1002,6 @@ fn size_slider_impl(
     let screen_rect = ui.ctx().screen_rect();
     let painter = ui.painter().with_clip_rect(screen_rect);
 
-    painter.rect_filled(track_rect, track_thick * 0.5, theme.surface_container_high);
-    let fill_rect = if vertical {
-        let fill_h = (track_rect.height() * vis_t).max(track_thick);
-        Rect::from_min_max(
-            Pos2::new(track_rect.left(), track_rect.bottom() - fill_h),
-            track_rect.max,
-        )
-    } else {
-        let fill_w = (track_rect.width() * vis_t).max(track_thick);
-        Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_thick))
-    };
-    painter.rect_filled(fill_rect, track_thick * 0.5, theme.accent);
-
-    let pop_t = spring_animate(
-        ui.ctx(),
-        ui.make_persistent_id(("m3_size_droplet", vertical)),
-        if active { 1.0 } else { 0.0 },
-        0.34,
-        0.72,
-    )
-    .clamp(0.0, 1.15);
-
     let anchor = if vertical {
         Pos2::new(
             track_rect.center().x,
@@ -979,28 +1013,67 @@ fn size_slider_impl(
             track_rect.center().y,
         )
     };
-    let drop_center = draw_slider_droplet(
-        &painter,
-        anchor,
-        track_thick,
-        pop_t,
-        6.0,
-        7.2,
-        17.5,
-        vertical,
-        screen_rect,
-        theme.accent,
-        theme.surface,
-    );
+    let gap = 5.5;
+    let r_tr = track_thick * 0.5;
+    if vertical {
+        let act_top = (anchor.y + gap).min(track_rect.bottom());
+        if track_rect.bottom() - act_top > 1.0 {
+            let r = Rect::from_min_max(Pos2::new(track_rect.left(), act_top), track_rect.max);
+            painter.rect_filled(r, r_tr, theme.accent);
+        }
+        let inact_bot = (anchor.y - gap).max(track_rect.top());
+        if inact_bot - track_rect.top() > 1.0 {
+            let r = Rect::from_min_max(track_rect.min, Pos2::new(track_rect.right(), inact_bot));
+            painter.rect_filled(r, r_tr, theme.surface_container_high);
+        }
+    } else {
+        let act_right = (anchor.x - gap).min(track_rect.right());
+        if act_right - track_rect.left() > 1.0 {
+            let r = Rect::from_min_max(track_rect.min, Pos2::new(act_right, track_rect.bottom()));
+            painter.rect_filled(r, r_tr, theme.accent);
+        }
+        let inact_left = (anchor.x + gap).max(track_rect.left());
+        if track_rect.right() - inact_left > 1.0 {
+            let r = Rect::from_min_max(Pos2::new(inact_left, track_rect.top()), track_rect.max);
+            painter.rect_filled(r, r_tr, theme.surface_container_high);
+        }
+    }
 
-    if pop_t > 0.3 {
-        painter.text(
-            drop_center,
-            egui::Align2::CENTER_CENTER,
-            format!("{:.0}", *value),
-            egui::FontId::proportional(11.0),
-            theme.on_accent,
+    let pop_t = spring_animate(
+        ui.ctx(),
+        ui.make_persistent_id(("m3_size_droplet", vertical)),
+        if active { 1.0 } else { 0.0 },
+        0.34,
+        0.72,
+    )
+    .clamp(0.0, 1.15);
+
+    if pop_t <= 0.04 {
+        draw_m3_handle_bar(&painter, anchor, track_thick, 0.0, vertical, theme.accent, None);
+    } else {
+        let drop_center = draw_slider_droplet(
+            &painter,
+            anchor,
+            track_thick,
+            pop_t,
+            5.2,
+            6.6,
+            22.0,
+            vertical,
+            screen_rect,
+            theme.accent,
+            theme.surface,
         );
+
+        if pop_t > 0.3 {
+            painter.text(
+                drop_center,
+                egui::Align2::CENTER_CENTER,
+                format!("{:.0}", *value),
+                egui::FontId::proportional(11.0),
+                theme.on_accent,
+            );
+        }
     }
 
     let dragging = resp.dragged();

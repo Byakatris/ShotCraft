@@ -14,8 +14,8 @@ use crate::diagnostics;
 use crate::export::ExportFormat;
 use crate::icons;
 use crate::material::{
-    lerp_color, m3_accent_slider, m3_bg_slider, m3_jpeg_quality_slider, morph_radius,
-    spring_animate, spring_reset, spring_scale, with_alpha, ThemeColors,
+    button_press_hold, lerp_color, m3_accent_slider, m3_jpeg_quality_slider, m3_theme_switch,
+    morph_radius, spring_animate, spring_reset, spring_stretch_scale, with_alpha, ThemeColors,
 };
 use crate::platform::{
     is_launch_at_startup, is_wayland_session, pick_folder_dialog, set_launch_at_startup,
@@ -23,7 +23,7 @@ use crate::platform::{
 use crate::render::{configure_egui_dark_fonts, GlEguiWindow, WindowChrome};
 use crate::settings::{
     default_desktop_dir, AppSettings, HotkeyCode, HotkeySlot, HotkeySpec, Language, RulerUnit,
-    Strings, TextFont, ToolbarLayout,
+    Strings, TextFont, ToolbarLayout, TranslateLang,
 };
 use crate::updater::UpdateState;
 
@@ -60,6 +60,7 @@ pub struct SettingsWindow {
     measured_extra_h: f32,
     applied_win_h: f32,
     next_repaint_at: Option<Instant>,
+    last_titlebar_theme: Option<((u8, u8, u8), bool)>,
 }
 
 struct SettingsUiState {
@@ -70,6 +71,7 @@ struct SettingsUiState {
     launch_at_startup: bool,
     picking_folder: bool,
     lang_dropdown_open: bool,
+    translate_dropdown_open: bool,
     font_dropdown_open: bool,
     angle_editing: bool,
     angle_just_opened: bool,
@@ -107,21 +109,18 @@ impl SettingsLayoutMetrics {
     };
 }
 
-const FRAME_PAD: f32 = 10.0;
 const TOP_FRAME_PAD: f32 = if cfg!(target_os = "macos") {
-    40.0
+    36.0
 } else {
-    FRAME_PAD
+    0.0
 };
-const SURFACE_STROKE: f32 = 1.0;
-const SURFACE_INNER_PAD: f32 = 6.0;
+const SURFACE_INNER_PAD: f32 = 10.0;
 const GAP: f32 = 6.0;
 const COL_W: f32 = 400.0;
 const CONTROL_W: f32 = 186.0;
 const LABEL_MAX_W: f32 = 178.0;
 const CARD_PAD: f32 = 12.0;
-const CARD_STROKE: f32 = 1.0;
-const CARD_CHROME_V: f32 = (CARD_PAD + CARD_STROKE) * 2.0;
+const CARD_CHROME_V: f32 = CARD_PAD * 2.0;
 const HEADING_H: f32 = 16.0;
 const HEADING_GAP: f32 = 8.0;
 const ROW_H: f32 = 30.0;
@@ -132,17 +131,11 @@ const LEFT_BASE_ROW_GAP: f32 = 8.0;
 const RIGHT_BASE_ROW_GAP: f32 = 7.0;
 const SUBTAB_H: f32 = 42.0;
 const FOOTER_PAD_V: f32 = 8.0;
-const FOOTER_STROKE: f32 = 1.0;
-const FOOTER_H: f32 = ROW_H + (FOOTER_PAD_V + FOOTER_STROKE) * 2.0;
+const FOOTER_H: f32 = ROW_H + FOOTER_PAD_V * 2.0;
 const WAYLAND_NOTE_GAP: f32 = 6.0;
 const WAYLAND_NOTE_H: f32 = 14.0;
 const WAYLAND_EXTRA_H: f32 = WAYLAND_NOTE_GAP + WAYLAND_NOTE_H;
-const WIN_W: f32 = FRAME_PAD * 2.0
-    + SURFACE_STROKE * 2.0
-    + SURFACE_INNER_PAD * 2.0
-    + COL_W * 2.0
-    + GAP;
-const TITLEBAR_BG: egui::Color32 = egui::Color32::from_rgb(38, 39, 42);
+const WIN_W: f32 = SURFACE_INNER_PAD * 2.0 + COL_W * 2.0 + GAP;
 
 const EXPORT_CARD_H: f32 = CARD_CHROME_V
     + HEADING_H
@@ -153,7 +146,7 @@ const EXPORT_CARD_H: f32 = CARD_CHROME_V
     + EXPORT_PATH_BOT_GAP
     + ROW_H;
 
-const LEFT_BASE_H: f32 = (CARD_CHROME_V + HEADING_H + HEADING_GAP + 5.0 * ROW_H + 4.0 * LEFT_BASE_ROW_GAP)
+const LEFT_BASE_H: f32 = (CARD_CHROME_V + HEADING_H + HEADING_GAP + 6.0 * ROW_H + 5.0 * LEFT_BASE_ROW_GAP)
     + GAP
     + EXPORT_CARD_H;
 
@@ -178,11 +171,11 @@ fn compute_body_h(slot_h: f32, is_wayland: bool) -> f32 {
 }
 
 fn compute_surface_h(slot_h: f32, is_wayland: bool) -> f32 {
-    (SURFACE_STROKE + SURFACE_INNER_PAD) * 2.0 + compute_body_h(slot_h, is_wayland) + GAP + FOOTER_H
+    SURFACE_INNER_PAD * 2.0 + compute_body_h(slot_h, is_wayland) + GAP + FOOTER_H
 }
 
 fn compute_window_h(slot_h: f32, is_wayland: bool, extra_h: f32) -> f32 {
-    TOP_FRAME_PAD + compute_surface_h(slot_h, is_wayland) + extra_h + FRAME_PAD
+    TOP_FRAME_PAD + compute_surface_h(slot_h, is_wayland) + extra_h
 }
 
 fn is_test_build_version(ver: &str) -> bool {
@@ -201,10 +194,13 @@ fn format_settings_title(t: &Strings) -> String {
 }
 
 impl SettingsWindow {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         event_loop: &ActiveEventLoop,
         lang: Language,
         initial_format: ExportFormat,
+        dark_mode: bool,
+        accent_color_pos: f32,
         event_proxy: EventLoopProxy<AppEvent>,
         update_state: UpdateState,
     ) -> Result<Self, String> {
@@ -219,6 +215,19 @@ impl SettingsWindow {
             .with_title(title)
             .with_resizable(false)
             .with_inner_size(LogicalSize::new(WIN_W, initial_h));
+        if let Some(icon) = crate::tray::app_window_icon() {
+            #[cfg(target_os = "windows")]
+            {
+                use winit::platform::windows::WindowAttributesExtWindows;
+                win_attrs = win_attrs
+                    .with_window_icon(Some(icon.clone()))
+                    .with_taskbar_icon(Some(icon));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                win_attrs = win_attrs.with_window_icon(Some(icon));
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             use winit::platform::macos::WindowAttributesExtMacOS;
@@ -234,10 +243,13 @@ impl SettingsWindow {
             false,
             configure_egui_dark_fonts,
         )?;
+        let init_theme = ThemeColors::from_seed(dark_mode, accent_color_pos);
+        let init_rgb = (init_theme.surface.r(), init_theme.surface.g(), init_theme.surface.b());
         if let Ok(handle) = gl_win.window.window_handle() {
             crate::platform::configure_settings_window(
                 handle.as_raw(),
-                (TITLEBAR_BG.r(), TITLEBAR_BG.g(), TITLEBAR_BG.b()),
+                init_rgb,
+                init_theme.is_dark,
             );
         }
         let launch_at_startup = is_launch_at_startup();
@@ -255,6 +267,7 @@ impl SettingsWindow {
                 launch_at_startup,
                 picking_folder: false,
                 lang_dropdown_open: false,
+                translate_dropdown_open: false,
                 font_dropdown_open: false,
                 angle_editing: false,
                 angle_just_opened: false,
@@ -272,6 +285,7 @@ impl SettingsWindow {
             measured_extra_h: 0.0,
             applied_win_h: initial_h,
             next_repaint_at: None,
+            last_titlebar_theme: Some((init_rgb, init_theme.is_dark)),
         })
     }
 
@@ -544,7 +558,24 @@ impl SettingsWindow {
             self.gl_win.window.set_title(&format_settings_title(t));
         }
 
-        let clear_col = TITLEBAR_BG;
+        let cur_theme = ThemeColors::from_seed(
+            settings.dark_mode,
+            settings.accent_color_pos,
+        );
+        let surface_rgb = (cur_theme.surface.r(), cur_theme.surface.g(), cur_theme.surface.b());
+        let titlebar_key = (surface_rgb, cur_theme.is_dark);
+        if self.last_titlebar_theme != Some(titlebar_key) {
+            if let Ok(handle) = self.gl_win.window.window_handle() {
+                crate::platform::update_settings_window_theme(
+                    handle.as_raw(),
+                    surface_rgb,
+                    cur_theme.is_dark,
+                );
+            }
+            self.last_titlebar_theme = Some(titlebar_key);
+        }
+
+        let clear_col = cur_theme.surface;
         let repaint_delay = self.gl_win.paint_frame(
             [
                 clear_col.r() as f32 / 255.0,
@@ -565,13 +596,7 @@ impl SettingsWindow {
             self.next_repaint_at = None;
             self.gl_win.window.request_redraw();
         } else {
-            let now = Instant::now();
-            let mut next = repaint_delay.map(|d| now + d);
-            if self.ui.recording.is_some() {
-                let rec_tick = now + Duration::from_millis(33);
-                next = Some(next.map_or(rec_tick, |n| n.min(rec_tick)));
-            }
-            self.next_repaint_at = next;
+            self.next_repaint_at = repaint_delay.map(|d| Instant::now() + d);
         }
 
         outcome
@@ -587,10 +612,15 @@ impl SettingsUiState {
     ) -> (SettingsOutcome, bool, SettingsLayoutMetrics) {
         let reveal_t = (slot_h / SUBTAB_H).clamp(0.0, 1.0);
         let t = Strings::for_lang(settings.language);
-        let theme = ThemeColors::from_positions(settings.bg_color_pos, settings.accent_color_pos);
+        let theme = ThemeColors::from_seed(
+            settings.dark_mode,
+            settings.accent_color_pos,
+        );
+        theme.apply_to_egui(ctx);
         let mut outcome = SettingsOutcome::KeepOpen;
         let mut lang_changed = false;
         let mut dropdown_anchor = Rect::NOTHING;
+        let mut translate_anchor = Rect::NOTHING;
         let mut font_anchor = Rect::NOTHING;
         let prev_recording = self.recording;
 
@@ -612,28 +642,23 @@ impl SettingsUiState {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(TITLEBAR_BG)
+                    .fill(theme.surface)
                     .inner_margin(egui::Margin {
-                        left: FRAME_PAD as i8,
-                        right: FRAME_PAD as i8,
+                        left: 0,
+                        right: 0,
                         top: TOP_FRAME_PAD as i8,
-                        bottom: FRAME_PAD as i8,
+                        bottom: 0,
                     }),
             )
             .show(ctx, |ui| {
                 let surface_resp = egui::Frame::NONE
                     .fill(theme.surface)
-                    .corner_radius(CornerRadius::same(14))
-                    .stroke(Stroke::new(
-                        SURFACE_STROKE,
-                        egui::Color32::from_rgb(10, 11, 14),
-                    ))
                     .inner_margin(egui::Margin::same(SURFACE_INNER_PAD as i8))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
                         let body_h = compute_body_h(slot_h, self.is_wayland);
                         let left_row_gap =
-                            LEFT_BASE_ROW_GAP + (body_h - (LEFT_BASE_H + slot_h)).max(0.0) / 4.0;
+                            LEFT_BASE_ROW_GAP + (body_h - (LEFT_BASE_H + slot_h)).max(0.0) / 5.0;
                         let right_row_gap =
                             RIGHT_BASE_ROW_GAP + (body_h - right_base_h(self.is_wayland)).max(0.0) / 6.0;
 
@@ -651,6 +676,7 @@ impl SettingsUiState {
                                         &theme,
                                         left_row_gap,
                                         &mut dropdown_anchor,
+                                        &mut translate_anchor,
                                         &mut font_anchor,
                                     );
                                     outcome = outcome.merge(app_out);
@@ -734,6 +760,28 @@ impl SettingsUiState {
             },
         );
 
+        let translate_popup_rect = draw_dropdown_popup(
+            ctx,
+            "translate_dropdown_popup",
+            "translate_drop_anim",
+            self.translate_dropdown_open,
+            translate_anchor,
+            &theme,
+            |ui| {
+                for tl in TranslateLang::ALL {
+                    let selected = settings.translate_lang == tl;
+                    if dropdown_item(ui, tl.label(), 13.0, selected, &theme) {
+                        if !selected {
+                            settings.translate_lang = tl;
+                            settings.save();
+                            outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+                        }
+                        self.translate_dropdown_open = false;
+                    }
+                }
+            },
+        );
+
         let font_popup_rect = draw_dropdown_popup(
             ctx,
             "font_dropdown_popup",
@@ -768,6 +816,12 @@ impl SettingsUiState {
                 && !dropdown_anchor.contains(click_pos)
             {
                 self.lang_dropdown_open = false;
+            }
+            if self.translate_dropdown_open
+                && !translate_popup_rect.contains(click_pos)
+                && !translate_anchor.contains(click_pos)
+            {
+                self.translate_dropdown_open = false;
             }
             if self.font_dropdown_open
                 && !font_popup_rect.contains(click_pos)
@@ -820,6 +874,7 @@ impl SettingsUiState {
         theme: &ThemeColors,
         row_gap: f32,
         dropdown_anchor: &mut Rect,
+        translate_anchor: &mut Rect,
         font_anchor: &mut Rect,
     ) -> (SettingsOutcome, Rect) {
         let mut outcome = SettingsOutcome::KeepOpen;
@@ -836,14 +891,43 @@ impl SettingsUiState {
                 *dropdown_anchor = rect;
                 if resp.clicked() {
                     self.lang_dropdown_open = !self.lang_dropdown_open;
+                    self.translate_dropdown_open = false;
                     self.font_dropdown_open = false;
                 }
             });
             ui.add_space(row_gap);
 
+            settings_row(
+                ui,
+                icons::draw_settings_translate_icon,
+                t.settings_translate_lang,
+                icon_col,
+                theme,
+                |ui| {
+                    let arrow = if self.translate_dropdown_open { "^" } else { "v" };
+                    let label = format!("{}  {}", settings.translate_lang.label(), arrow);
+                    let (rect, resp) = draw_dropdown_trigger(
+                        ui,
+                        &label,
+                        13.0,
+                        self.translate_dropdown_open,
+                        theme,
+                    );
+                    *translate_anchor = rect;
+                    if resp.clicked() {
+                        self.translate_dropdown_open = !self.translate_dropdown_open;
+                        self.lang_dropdown_open = false;
+                        self.font_dropdown_open = false;
+                    }
+                },
+            );
+            ui.add_space(row_gap);
+
             settings_row(ui, icons::draw_settings_bg_icon, t.settings_bg_color, icon_col, theme, |ui| {
-                let (changed, committed) = m3_bg_slider(ui, &mut settings.bg_color_pos, theme);
-                self.apply_slider_save(changed, committed, settings, &mut outcome);
+                if m3_theme_switch(ui, &mut settings.dark_mode, theme) {
+                    settings.save();
+                    outcome = outcome.merge(SettingsOutcome::PrefsChanged);
+                }
             });
             ui.add_space(row_gap);
 
@@ -870,6 +954,7 @@ impl SettingsUiState {
                 if resp.clicked() {
                     self.font_dropdown_open = !self.font_dropdown_open;
                     self.lang_dropdown_open = false;
+                    self.translate_dropdown_open = false;
                 }
             });
             ui.add_space(row_gap);
@@ -888,7 +973,6 @@ impl SettingsUiState {
                     if let Some(next) = m3_segmented_control(
                         ui,
                         "settings_layout_slide",
-                        Some("seg_pill_spring"),
                         settings.toolbar_layout,
                         &options,
                         &[egui::Id::new("seg_horiz"), egui::Id::new("seg_vert")],
@@ -958,7 +1042,6 @@ impl SettingsUiState {
                     if let Some(next) = m3_segmented_control(
                         ui,
                         "settings_ruler_unit_slide",
-                        None,
                         settings.ruler_unit,
                         &options,
                         &hit_ids,
@@ -993,7 +1076,6 @@ impl SettingsUiState {
                     if let Some(next) = m3_segmented_control(
                         ui,
                         "settings_ruler_dec_slide",
-                        None,
                         settings.ruler_decimals,
                         &options,
                         &hit_ids,
@@ -1026,6 +1108,12 @@ impl SettingsUiState {
                     let sw_resp =
                         ui.interact(sw_rect, egui::Id::new("settings_autostart_hit"), egui::Sense::click());
                     let on = self.launch_at_startup;
+                    let pressed = button_press_hold(
+                        ui.ctx(),
+                        sw_resp.id,
+                        sw_resp.is_pointer_button_down_on(),
+                        sw_resp.clicked(),
+                    );
                     let anim_t = spring_animate(
                         ui.ctx(),
                         egui::Id::new("settings_autostart_sw"),
@@ -1034,25 +1122,28 @@ impl SettingsUiState {
                         0.82,
                     )
                     .clamp(0.0, 1.0);
-                    let track_bg = if on {
-                        theme.accent
-                    } else {
-                        theme.surface_container_high
-                    };
+                    let track_bg = lerp_color(theme.surface_container_high, theme.accent, anim_t);
                     ui.painter().rect_filled(sw_rect, 12.0, track_bg);
-                    if !on {
-                        ui.painter().rect_stroke(
-                            sw_rect,
-                            12.0,
-                            Stroke::new(1.0_f32, theme.outline),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
                     let knob_x = sw_rect.left() + 12.0 + anim_t * (sw_rect.width() - 24.0);
-                    let knob_col = if on { theme.on_accent } else { theme.on_surface };
+                    let knob_col = lerp_color(theme.on_surface, theme.on_accent, anim_t);
+                    let knob_r_target = if pressed {
+                        9.2
+                    } else if sw_resp.hovered() {
+                        8.5
+                    } else {
+                        7.5
+                    };
+                    let knob_r = spring_animate(
+                        ui.ctx(),
+                        egui::Id::new("settings_autostart_knob_r"),
+                        knob_r_target,
+                        0.28,
+                        0.78,
+                    )
+                    .clamp(6.0, 10.5);
                     ui.painter().circle_filled(
                         Pos2::new(knob_x, sw_rect.center().y),
-                        if sw_resp.hovered() { 8.5 } else { 7.5 },
+                        knob_r,
                         knob_col,
                     );
                     if sw_resp.clicked() {
@@ -1081,7 +1172,6 @@ impl SettingsUiState {
         let icon_col = muted_text_color(theme.on_surface);
         let sub_bg_idx = ui.painter().add(egui::Shape::Noop);
         let sub_grad_idx = ui.painter().add(egui::Shape::Noop);
-        let sub_border_idx = ui.painter().add(egui::Shape::Noop);
         let export_rect = m3_card(ui, theme, |ui| {
             section_heading(ui, t.settings_section_export, theme);
             ui.add_space(HEADING_GAP);
@@ -1098,7 +1188,7 @@ impl SettingsUiState {
                 }
                 ui.add_space(8.0);
                 let can_pick = !self.picking_folder;
-                if m3_sized_pill_btn(ui, half_btn, t.settings_choose, can_pick, can_pick, theme) {
+                if m3_sized_pill_btn(ui, half_btn, t.settings_choose, false, can_pick, theme) {
                     self.picking_folder = true;
                     if let Some(proxy) = self.event_proxy.clone() {
                         std::thread::spawn(move || {
@@ -1157,7 +1247,6 @@ impl SettingsUiState {
                     if let Some(next) = m3_segmented_control(
                         ui,
                         "settings_export_fmt_slide",
-                        None,
                         settings.export_format,
                         &options,
                         &hit_ids,
@@ -1176,7 +1265,7 @@ impl SettingsUiState {
 
         let mut subtab_rect = None;
         if slot_h >= 1.0 {
-            const OVERLAP: f32 = 8.0;
+            const OVERLAP: f32 = 14.0;
             let (clip_rect, _) =
                 ui.allocate_exact_size(Vec2::new(COL_W, slot_h), egui::Sense::hover());
             subtab_rect = Some(clip_rect);
@@ -1188,40 +1277,42 @@ impl SettingsUiState {
             let vis_alpha = reveal_t.powf(0.75).clamp(0.0, 1.0);
             let sub_base = lerp_color(theme.surface, theme.surface_container, 0.5);
             let sub_bg = with_alpha(sub_base, (255.0 * vis_alpha).round() as u8);
-            let sub_border = with_alpha(theme.accent, (115.0 * vis_alpha).round() as u8);
             let corner_r = CornerRadius {
                 nw: 0,
                 ne: 0,
-                sw: 8,
-                se: 8,
+                sw: 12,
+                se: 12,
             };
             ui.painter()
                 .set(sub_bg_idx, egui::Shape::rect_filled(drawer_rect, corner_r, sub_bg));
-            ui.painter().set(
-                sub_border_idx,
-                egui::Shape::rect_stroke(
-                    drawer_rect,
-                    corner_r,
-                    Stroke::new(1.0_f32, sub_border),
-                    egui::StrokeKind::Inside,
-                ),
-            );
 
-            let grad_h = 16.0_f32.min(slot_h);
-            if grad_h > 0.5 {
+            let gy_top = drawer_rect.top();
+            let gy_seam = export_rect.bottom();
+            let gy_bot = (drawer_rect.bottom() - 12.0).max(gy_seam);
+            let gy_mid = (gy_seam + (gy_bot - gy_seam) * 0.42).min(gy_bot);
+            if gy_bot > gy_top + 0.5 {
                 let mut mesh = egui::Mesh::default();
-                let top_col = egui::Color32::from_black_alpha((95.0 * vis_alpha).round() as u8);
+                let max_a = if theme.is_dark { 58.0 } else { 22.0 };
+                let top_col = egui::Color32::from_black_alpha((max_a * vis_alpha).round() as u8);
+                let mid_col =
+                    egui::Color32::from_black_alpha((max_a * 0.30 * vis_alpha).round() as u8);
                 let bot_col = egui::Color32::TRANSPARENT;
-                let gx0 = drawer_rect.left() + 1.0;
-                let gx1 = (drawer_rect.right() - 1.0).max(gx0);
-                let gy0 = (export_rect.bottom() - 2.0).max(drawer_rect.top());
-                let gy1 = (export_rect.bottom() + grad_h).min(drawer_rect.bottom());
-                mesh.colored_vertex(Pos2::new(gx0, gy0), top_col);
-                mesh.colored_vertex(Pos2::new(gx1, gy0), top_col);
-                mesh.colored_vertex(Pos2::new(gx1, gy1), bot_col);
-                mesh.colored_vertex(Pos2::new(gx0, gy1), bot_col);
-                mesh.add_triangle(0, 1, 2);
-                mesh.add_triangle(0, 2, 3);
+                let gx0 = drawer_rect.left();
+                let gx1 = drawer_rect.right().max(gx0);
+                for (y, col) in [
+                    (gy_top, top_col),
+                    (gy_seam, top_col),
+                    (gy_mid, mid_col),
+                    (gy_bot, bot_col),
+                ] {
+                    mesh.colored_vertex(Pos2::new(gx0, y), col);
+                    mesh.colored_vertex(Pos2::new(gx1, y), col);
+                }
+                for band in 0..3u32 {
+                    let b = band * 2;
+                    mesh.add_triangle(b, b + 1, b + 3);
+                    mesh.add_triangle(b, b + 3, b + 2);
+                }
                 ui.painter().set(sub_grad_idx, egui::Shape::mesh(mesh));
             }
 
@@ -1285,7 +1376,7 @@ impl SettingsUiState {
                                 egui::Label::new(
                                     egui::RichText::new(warn)
                                         .size(11.0)
-                                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                                        .color(theme.error),
                                 )
                                 .truncate(),
                             );
@@ -1371,17 +1462,9 @@ impl SettingsUiState {
 
     fn draw_footer_bar(&mut self, ui: &mut egui::Ui, t: &Strings, theme: &ThemeColors) -> Rect {
         let muted = muted_text_color(theme.on_surface);
-        let presentation = format_update_status(
-            &self.update_state,
-            t,
-            theme,
-            env!("CARGO_PKG_VERSION"),
-        );
-        let accent_border = with_alpha(theme.accent, 135);
         let resp = egui::Frame::NONE
             .fill(theme.surface_container)
-            .stroke(Stroke::new(FOOTER_STROKE, accent_border))
-            .corner_radius(CornerRadius::same(8))
+            .corner_radius(CornerRadius::same(12))
             .inner_margin(egui::Margin::symmetric(12, FOOTER_PAD_V as i8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1394,8 +1477,7 @@ impl SettingsUiState {
                     if is_test_build_version(env!("CARGO_PKG_VERSION")) {
                         ui.add_space(6.0);
                         egui::Frame::NONE
-                            .fill(with_alpha(theme.accent, 42))
-                            .stroke(Stroke::new(1.0_f32, with_alpha(theme.accent, 180)))
+                            .fill(with_alpha(theme.accent, 34))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(egui::Margin::symmetric(6, 1))
                             .show(ui, |ui| {
@@ -1465,6 +1547,12 @@ impl SettingsUiState {
                         }
 
                         if !matches!(self.update_state, UpdateState::Idle) {
+                            let presentation = format_update_status(
+                                &self.update_state,
+                                t,
+                                theme,
+                                env!("CARGO_PKG_VERSION"),
+                            );
                             ui.add_space(10.0);
                             if let UpdateState::Downloading { progress, .. } = &self.update_state {
                                 let (bar_rect, _) = ui
@@ -1506,12 +1594,7 @@ impl SettingsUiState {
                     });
                 });
             });
-        let r = resp.response.rect;
-        ui.painter().line_segment(
-            [Pos2::new(r.left() + 10.0, r.top() + 0.5), Pos2::new(r.right() - 10.0, r.top() + 0.5)],
-            Stroke::new(1.0_f32, with_alpha(theme.accent, 180)),
-        );
-        r
+        resp.response.rect
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -1576,7 +1659,6 @@ fn settings_row(
 fn m3_segmented_control<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     slide_id: &'static str,
-    pill_spring_id: Option<&'static str>,
     current: T,
     options: &[(T, &str)],
     hit_ids: &[egui::Id],
@@ -1589,12 +1671,6 @@ fn m3_segmented_control<T: Copy + PartialEq>(
     let (seg_rect, _) = ui.allocate_exact_size(Vec2::new(CONTROL_W, ROW_H), egui::Sense::hover());
     ui.painter()
         .rect_filled(seg_rect, 15.0, theme.surface_container_high);
-    ui.painter().rect_stroke(
-        seg_rect,
-        15.0,
-        Stroke::new(1.0_f32, theme.outline),
-        egui::StrokeKind::Inside,
-    );
 
     let active_idx = options
         .iter()
@@ -1623,22 +1699,39 @@ fn m3_segmented_control<T: Copy + PartialEq>(
         Pos2::new(seg_rect.left() + 2.0 + slide_t * seg_w, seg_rect.top() + 2.0),
         Vec2::new(seg_w - 4.0, seg_rect.height() - 4.0),
     );
-    let pill_draw = if let Some(pid) = pill_spring_id {
-        let (_, active_resp) = &resps[active_idx];
-        let pill_scale = spring_scale(
-            ui.ctx(),
-            egui::Id::new(pid),
-            active_resp.hovered(),
-            active_resp.is_pointer_button_down_on(),
-        );
-        Rect::from_center_size(pill_rect.center(), pill_rect.size() * pill_scale)
-    } else {
-        pill_rect
-    };
-    ui.painter().rect_filled(pill_draw, 13.0, theme.accent);
-
     let mut chosen = None;
-    for (i, ((val, label), (btn_rect, resp))) in options.iter().zip(resps.iter()).enumerate() {
+    for (i, ((val, _), (_, resp))) in options.iter().zip(resps.iter()).enumerate() {
+        if resp.clicked() && i != active_idx {
+            chosen = Some(*val);
+        }
+    }
+    let (_, active_resp) = &resps[active_idx];
+    let raw_any_pressed = resps.iter().any(|(_, r)| r.is_pointer_button_down_on());
+    let any_pressed = button_press_hold(
+        ui.ctx(),
+        ui.make_persistent_id(slide_id),
+        raw_any_pressed,
+        chosen.is_some() || resps.iter().any(|(_, r)| r.clicked()),
+    );
+    let pill_scale = spring_stretch_scale(
+        ui.ctx(),
+        egui::Id::new((slide_id, "pill_spring")),
+        active_resp.hovered(),
+        any_pressed,
+    );
+    let pill_draw = Rect::from_center_size(
+        pill_rect.center(),
+        Vec2::new(pill_rect.width() * pill_scale.x, pill_rect.height() * pill_scale.y),
+    );
+    let pill_r = morph_radius(
+        ui.ctx(),
+        egui::Id::new((slide_id, "pill_r")),
+        pill_draw.height(),
+        true,
+    );
+    ui.painter().rect_filled(pill_draw, pill_r, theme.accent);
+
+    for (i, ((_, label), (btn_rect, _))) in options.iter().zip(resps.iter()).enumerate() {
         let selected = i == active_idx;
         ui.painter()
             .with_clip_rect(btn_rect.shrink2(Vec2::new(2.0, 0.0)))
@@ -1653,9 +1746,6 @@ fn m3_segmented_control<T: Copy + PartialEq>(
                     theme.on_surface
                 },
             );
-        if resp.clicked() && !selected {
-            chosen = Some(*val);
-        }
     }
     chosen
 }
@@ -1671,8 +1761,11 @@ fn draw_morph_pill(
     fill: egui::Color32,
     stroke: Option<Stroke>,
 ) -> Rect {
-    let scale = spring_scale(ui.ctx(), resp.id, hovered, pressed);
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let scale = spring_stretch_scale(ui.ctx(), resp.id, hovered, pressed);
+    let draw_rect = Rect::from_center_size(
+        rect.center(),
+        Vec2::new(rect.width() * scale.x, rect.height() * scale.y),
+    );
     let r = morph_radius(ui.ctx(), resp.id, draw_rect.height(), morphed || pressed);
     ui.painter().rect_filled(draw_rect, r, fill);
     if let Some(s) = stroke {
@@ -1775,7 +1868,7 @@ fn format_update_status(
         },
         UpdateState::Failed(err) => UpdateStatusPresentation {
             text: t.update_failed.to_string(),
-            color: egui::Color32::from_rgb(255, 130, 130),
+            color: theme.error,
             release_url: None,
             tooltip: Some(err.clone()),
         },
@@ -1809,26 +1902,28 @@ fn draw_dropdown_trigger(
     theme: &ThemeColors,
 ) -> (Rect, egui::Response) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(186.0, 30.0), egui::Sense::click());
+    let pressed = button_press_hold(
+        ui.ctx(),
+        resp.id,
+        resp.is_pointer_button_down_on(),
+        resp.clicked(),
+    );
+    let lit = open || pressed;
     let draw_rect = draw_morph_pill(
         ui,
         rect,
         &resp,
         open,
         resp.hovered(),
-        resp.is_pointer_button_down_on(),
-        if open {
+        pressed,
+        if lit {
             theme.accent
+        } else if resp.hovered() {
+            theme.hover_container()
         } else {
             theme.surface_container_high
         },
-        Some(Stroke::new(
-            1.0_f32,
-            if resp.hovered() && !open {
-                theme.accent
-            } else {
-                theme.outline
-            },
-        )),
+        None,
     );
     let clipped = ui.painter().with_clip_rect(draw_rect.shrink2(Vec2::new(8.0, 0.0)));
     clipped.text(
@@ -1836,7 +1931,7 @@ fn draw_dropdown_trigger(
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::proportional(font_size),
-        if open {
+        if lit {
             theme.on_accent
         } else {
             theme.on_surface
@@ -1853,13 +1948,12 @@ fn dropdown_popup_frame(
 ) {
     egui::Frame::NONE
         .fill(theme.surface_container)
-        .stroke(Stroke::new(1.2_f32, theme.accent))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(12))
         .shadow(egui::Shadow {
             offset: [0, 6],
             blur: 16,
             spread: 0,
-            color: egui::Color32::from_black_alpha(115),
+            color: egui::Color32::from_black_alpha(if theme.is_dark { 105 } else { 40 }),
         })
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
@@ -1880,27 +1974,38 @@ fn dropdown_item(
 ) -> bool {
     let (r, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), egui::Sense::click());
-    let bg = if selected {
+    let hovered = resp.hovered();
+    let clicked = resp.clicked();
+    let pressed = button_press_hold(ui.ctx(), resp.id, resp.is_pointer_button_down_on(), clicked);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let scale = spring_stretch_scale(ui.ctx(), resp.id, hovered, pressed);
+    let grow_x = (r.width() * (scale.x - 1.0)).clamp(-4.0, 4.0);
+    let draw_r = Rect::from_center_size(r.center(), Vec2::new(r.width() + grow_x, r.height() * scale.y));
+    let radius = morph_radius(ui.ctx(), resp.id, draw_r.height(), selected || pressed);
+    let lit = selected || pressed;
+    let bg = if lit {
         theme.accent
-    } else if resp.hovered() {
+    } else if hovered {
         theme.surface_container_high
     } else {
         egui::Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(r, 6.0, bg);
-    let clipped = ui.painter().with_clip_rect(r.shrink2(Vec2::new(8.0, 0.0)));
+    ui.painter().rect_filled(draw_r, radius, bg);
+    let clipped = ui.painter().with_clip_rect(draw_r.shrink2(Vec2::new(8.0, 0.0)));
     clipped.text(
-        Pos2::new(r.left() + 10.0, r.center().y),
+        Pos2::new(draw_r.left() + 10.0, draw_r.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(font_size),
-        if selected {
+        if lit {
             theme.on_accent
         } else {
             theme.on_surface
         },
     );
-    resp.clicked()
+    clicked
 }
 
 fn step_angle_preset(cur: u16, steps: isize) -> u16 {
@@ -1929,10 +2034,11 @@ fn angle_step_widget(
 
     if *editing {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(186.0, 30.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 7.0, theme.surface_container_high);
+        let edit_r = (30.0_f32 * 0.28).clamp(6.0, 10.0);
+        ui.painter().rect_filled(rect, edit_r, theme.surface_container_high);
         ui.painter().rect_stroke(
             rect,
-            7.0,
+            edit_r,
             Stroke::new(1.4_f32, theme.accent),
             egui::StrokeKind::Inside,
         );
@@ -1995,12 +2101,21 @@ fn angle_step_widget(
         *just_opened = true;
     }
 
-    let bg = if resp.dragged() {
+    let pressed = button_press_hold(
+        ui.ctx(),
+        resp.id,
+        resp.is_pointer_button_down_on(),
+        resp.clicked(),
+    );
+    let lit = resp.dragged() || pressed;
+    let bg = if lit {
         theme.accent
+    } else if resp.hovered() {
+        theme.hover_container()
     } else {
         theme.surface_container_high
     };
-    let fg = if resp.dragged() {
+    let fg = if lit {
         theme.on_accent
     } else {
         theme.accent
@@ -2011,16 +2126,9 @@ fn angle_step_widget(
         &resp,
         resp.dragged(),
         resp.hovered(),
-        resp.is_pointer_button_down_on(),
+        pressed,
         bg,
-        Some(Stroke::new(
-            1.0_f32,
-            if resp.hovered() {
-                theme.accent
-            } else {
-                theme.outline
-            },
-        )),
+        None,
     );
     ui.painter().text(
         draw_rect.center(),
@@ -2035,28 +2143,21 @@ fn angle_step_widget(
 }
 
 fn m3_card(ui: &mut egui::Ui, theme: &ThemeColors, add_contents: impl FnOnce(&mut egui::Ui)) -> Rect {
-    let accent_border = with_alpha(theme.accent, 135);
     let resp = egui::Frame::NONE
         .fill(theme.surface_container)
-        .stroke(Stroke::new(CARD_STROKE, accent_border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(12))
         .shadow(egui::Shadow {
             offset: [0, 2],
             blur: 8,
             spread: 0,
-            color: egui::Color32::from_black_alpha(48),
+            color: egui::Color32::from_black_alpha(if theme.is_dark { 42 } else { 18 }),
         })
         .inner_margin(egui::Margin::same(CARD_PAD as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
-    let r = resp.response.rect;
-    ui.painter().line_segment(
-        [Pos2::new(r.left() + 8.0, r.top() + 0.5), Pos2::new(r.right() - 8.0, r.top() + 0.5)],
-        Stroke::new(1.0_f32, with_alpha(theme.accent, 180)),
-    );
-    r
+    resp.response.rect
 }
 
 fn m3_sized_pill_btn(
@@ -2074,15 +2175,21 @@ fn m3_sized_pill_btn(
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), sense);
     let hovered = enabled && resp.hovered();
-    let pressed = enabled && resp.is_pointer_button_down_on();
+    let pressed = enabled
+        && button_press_hold(
+            ui.ctx(),
+            resp.id,
+            resp.is_pointer_button_down_on(),
+            resp.clicked(),
+        );
     let (bg, fg) = if !enabled {
         (
             theme.surface_container_high,
             with_alpha(theme.on_surface, 140),
         )
-    } else if primary {
+    } else if primary || pressed {
         (
-            if hovered {
+            if primary && hovered && !pressed {
                 theme.accent_hover
             } else {
                 theme.accent
@@ -2090,15 +2197,16 @@ fn m3_sized_pill_btn(
             theme.on_accent,
         )
     } else {
-        (theme.surface_container_high, theme.on_surface)
-    };
-    let stroke = (!primary).then(|| {
-        Stroke::new(
-            1.0_f32,
-            if hovered { theme.accent } else { theme.outline },
+        (
+            if hovered {
+                theme.hover_container()
+            } else {
+                theme.surface_container_high
+            },
+            theme.on_surface,
         )
-    });
-    let draw_rect = draw_morph_pill(ui, rect, &resp, primary, hovered, pressed, bg, stroke);
+    };
+    let draw_rect = draw_morph_pill(ui, rect, &resp, false, hovered, pressed, bg, None);
     ui.painter()
         .with_clip_rect(draw_rect.shrink2(Vec2::new(6.0, 0.0)))
         .text(
@@ -2120,10 +2228,11 @@ fn m3_icon_pill_btn(
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
     let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    let stroke = Stroke::new(
-        1.0_f32,
-        if hovered { theme.accent } else { theme.outline },
+    let pressed = button_press_hold(
+        ui.ctx(),
+        resp.id,
+        resp.is_pointer_button_down_on(),
+        resp.clicked(),
     );
     let draw_rect = draw_morph_pill(
         ui,
@@ -2132,10 +2241,22 @@ fn m3_icon_pill_btn(
         false,
         hovered,
         pressed,
-        theme.surface_container_high,
-        Some(stroke),
+        if pressed {
+            theme.accent
+        } else if hovered {
+            theme.hover_container()
+        } else {
+            theme.surface_container_high
+        },
+        None,
     );
-    let icon_col = if hovered { theme.accent } else { theme.on_surface };
+    let icon_col = if pressed {
+        theme.on_accent
+    } else if hovered {
+        theme.accent
+    } else {
+        theme.on_surface
+    };
     draw_icon(
         ui.painter(),
         Rect::from_center_size(draw_rect.center(), Vec2::splat(16.0)),
@@ -2165,20 +2286,25 @@ fn hotkey_row(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (rect, resp) =
                 ui.allocate_exact_size(Vec2::new(CONTROL_W, ROW_H), egui::Sense::click());
+            let pressed = button_press_hold(
+                ui.ctx(),
+                resp.id,
+                resp.is_pointer_button_down_on(),
+                resp.clicked(),
+            );
             let bg = if recording {
                 theme.accent_hover
+            } else if pressed {
+                theme.accent
+            } else if resp.hovered() {
+                theme.hover_container()
             } else {
                 theme.surface_container_high
             };
-            let stroke_col = if recording {
-                let pulse = (ui.ctx().input(|i| i.time) * 6.0).sin() as f32 * 0.5 + 0.5;
-                egui::Color32::from_white_alpha((120.0 + 135.0 * pulse).round() as u8)
-            } else if failed {
-                egui::Color32::from_rgb(240, 110, 110)
-            } else if resp.hovered() {
-                theme.accent
+            let stroke = if failed && !recording {
+                Some(Stroke::new(1.4_f32, theme.error))
             } else {
-                theme.outline
+                None
             };
             let draw_rect = draw_morph_pill(
                 ui,
@@ -2186,12 +2312,9 @@ fn hotkey_row(
                 &resp,
                 recording,
                 resp.hovered(),
-                resp.is_pointer_button_down_on(),
+                pressed,
                 bg,
-                Some(Stroke::new(
-                    if recording || failed { 1.6_f32 } else { 1.0_f32 },
-                    stroke_col,
-                )),
+                stroke,
             );
 
             if recording {
@@ -2206,7 +2329,7 @@ fn hotkey_row(
                 let parts = spec.display_parts();
                 let font = egui::FontId::proportional(11.0);
                 let text_col = if failed {
-                    egui::Color32::from_rgb(255, 130, 130)
+                    theme.error
                 } else {
                     theme.accent
                 };
@@ -2228,12 +2351,6 @@ fn hotkey_row(
                 for (g_opt, &w) in galleys[..count].iter_mut().zip(widths[..count].iter()) {
                     let cap_rect = Rect::from_min_size(Pos2::new(x, cap_top), Vec2::new(w, cap_h));
                     clipped.rect_filled(cap_rect, 5.0, theme.surface);
-                    clipped.rect_stroke(
-                        cap_rect,
-                        5.0,
-                        Stroke::new(0.9_f32, theme.outline),
-                        egui::StrokeKind::Inside,
-                    );
                     if let Some(galley) = g_opt.take() {
                         let gsz = galley.size();
                         let pos = Pos2::new(
@@ -2284,7 +2401,7 @@ mod tests {
     #[test]
     fn format_update_status_maps_all_states_without_duplicate_version() {
         let t = Strings::for_lang(Language::En);
-        let theme = ThemeColors::from_positions(0.28, 0.56);
+        let theme = ThemeColors::from_seed(true, 0.56);
 
         let idle = format_update_status(&UpdateState::Idle, t, &theme, "0.6.2");
         assert_eq!(idle.text, "v0.6.2");
@@ -2350,6 +2467,7 @@ mod tests {
             launch_at_startup: false,
             picking_folder: false,
             lang_dropdown_open: false,
+            translate_dropdown_open: false,
             font_dropdown_open: false,
             angle_editing: false,
             angle_just_opened: false,
@@ -2399,12 +2517,12 @@ mod tests {
         ];
         for (fmt, t, lang, wayland) in cases {
             let m = run_settings_layout(fmt, t, lang, wayland);
-            let inner_pad = SURFACE_INNER_PAD + SURFACE_STROKE;
+            let inner_pad = SURFACE_INNER_PAD;
 
-            // Symmetrical 10px outer frame (left/right/bottom) and exact top frame
-            assert_close(m.surface_rect.left() - m.screen_rect.left(), FRAME_PAD, "outer left");
-            assert_close(m.screen_rect.right() - m.surface_rect.right(), FRAME_PAD, "outer right");
-            assert_close(m.screen_rect.bottom() - m.surface_rect.bottom(), FRAME_PAD, "outer bottom");
+            // Surface fills left/right/bottom flush with exact top frame
+            assert_close(m.surface_rect.left() - m.screen_rect.left(), 0.0, "outer left");
+            assert_close(m.screen_rect.right() - m.surface_rect.right(), 0.0, "outer right");
+            assert_close(m.screen_rect.bottom() - m.surface_rect.bottom(), 0.0, "outer bottom");
             assert_close(m.surface_rect.top() - m.screen_rect.top(), TOP_FRAME_PAD, "outer top");
 
             // Inner surface padding around cards and footer

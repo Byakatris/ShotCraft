@@ -135,8 +135,20 @@ pub fn configure_overlay_window(
     imp::configure_overlay_window(raw_handle, physical_bounds, transparent, mode);
 }
 
-pub fn configure_settings_window(raw_handle: RawWindowHandle, titlebar_rgb: (u8, u8, u8)) {
-    imp::configure_settings_window(raw_handle, titlebar_rgb);
+pub fn configure_settings_window(
+    raw_handle: RawWindowHandle,
+    titlebar_rgb: (u8, u8, u8),
+    is_dark: bool,
+) {
+    imp::configure_settings_window(raw_handle, titlebar_rgb, is_dark);
+}
+
+pub fn update_settings_window_theme(
+    raw_handle: RawWindowHandle,
+    titlebar_rgb: (u8, u8, u8),
+    is_dark: bool,
+) {
+    imp::update_settings_window_theme(raw_handle, titlebar_rgb, is_dark);
 }
 
 pub fn is_wayland_session() -> bool {

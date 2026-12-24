@@ -289,6 +289,8 @@ struct GitHubRelease {
     #[serde(default)]
     draft: bool,
     #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     html_url: Option<String>,
     #[serde(default)]
     assets: Option<Vec<GitHubAsset>>,
@@ -358,17 +360,22 @@ pub fn parse_github_release_json(
     let root: GitHubRelease = serde_json::from_str(json)
         .map_err(|e| UpdaterError::Parse(format!("Invalid release JSON: {e}")))?;
 
-    if root.draft {
-        return Err(UpdaterError::Parse("Draft release ignored".to_string()));
+    if root.draft || root.prerelease {
+        return Err(UpdaterError::Parse("Draft or prerelease ignored".to_string()));
     }
 
     let tag_name = root
         .tag_name
         .ok_or_else(|| UpdaterError::Parse("Release JSON missing tag_name".to_string()))?;
 
-    let (maj, min, pat) = parse_semver(&tag_name)
+    let trimmed_tag = tag_name.trim().strip_prefix(['v', 'V']).unwrap_or(tag_name.trim());
+    let ((maj, min, pat), is_pre) = parse_semver_full(&tag_name)
         .ok_or_else(|| UpdaterError::Parse(format!("Invalid release tag semver: {tag_name}")))?;
-    let version = format!("{maj}.{min}.{pat}");
+    let version = if is_pre {
+        trimmed_tag.to_string()
+    } else {
+        format!("{maj}.{min}.{pat}")
+    };
 
     let html_url = root
         .html_url
@@ -650,14 +657,12 @@ pub fn cleanup_old_updates() {
 
 fn canonical_asset_name(version: &str, target: PlatformTarget) -> Option<String> {
     match target {
-        PlatformTarget::MacOsArm64 | PlatformTarget::MacOsX64 => {
-            Some(format!("ShotCraft-v{version}.dmg"))
-        }
+        PlatformTarget::MacOsArm64 => Some(format!("ShotCraft-v{version}.dmg")),
         PlatformTarget::WindowsX64 => Some(format!("ShotCraft-v{version}-Setup.exe")),
         PlatformTarget::WindowsArm64 => Some(format!("ShotCraft-v{version}-arm64-Setup.exe")),
         PlatformTarget::LinuxDeb => Some(format!("ShotCraft-v{version}-linux-amd64.deb")),
         PlatformTarget::LinuxTarGz => Some(format!("ShotCraft-v{version}-linux-x86_64.tar.gz")),
-        PlatformTarget::Unsupported => None,
+        PlatformTarget::MacOsX64 | PlatformTarget::Unsupported => None,
     }
 }
 
@@ -666,7 +671,13 @@ fn release_info_from_redirect_location(
     target: PlatformTarget,
 ) -> Result<ReleaseInfo, UpdaterError> {
     const TAG_PREFIX: &str = "https://github.com/Byakatris/ShotCraft/releases/tag/";
-    let trimmed = location.trim();
+    let raw = location.trim();
+    let normalized = if raw.starts_with('/') {
+        format!("https://github.com{raw}")
+    } else {
+        raw.to_string()
+    };
+    let trimmed = normalized.as_str();
     if !is_trusted_release_page_url(trimmed) {
         return Err(UpdaterError::UntrustedUrl(format!(
             "Untrusted redirect location: {trimmed}"
@@ -747,7 +758,11 @@ pub fn check_for_updates(cached_etag: Option<&str>) -> Result<UpdateCheckResult,
             }
         }
         Err(UpdaterError::Network(msg))
-            if msg.contains("status 403") || msg.contains("status 429") =>
+            if msg.contains("status 403")
+                || msg.contains("status 429")
+                || ["status 500", "status 502", "status 503", "status 504"]
+                    .iter()
+                    .any(|s| msg.contains(s)) =>
         {
             crate::diagnostics::log_info(
                 "updater.check",
@@ -972,20 +987,23 @@ done
 if [ "$exited" -eq 1 ]; then
   bak="${dst_app}.bak"
   rm -rf "$bak"
+  replaced=0
   if mv "$dst_app" "$bak"; then
     if ditto "$src_app" "$dst_app"; then
       rm -rf "$bak"
-      # ureq downloads do not attach com.apple.quarantine; preserve Gatekeeper / signature attributes intact.
-      open "$dst_app"
+      replaced=1
     else
       mv "$bak" "$dst_app" 2>/dev/null || true
-      open "$dst_app" 2>/dev/null || true
     fi
   fi
 fi
 hdiutil detach -quiet "$mnt" 2>/dev/null || hdiutil detach -force -quiet "$mnt" 2>/dev/null || true
 rmdir "$mnt" 2>/dev/null || true
 rm -f "$dmg" 2>/dev/null || true
+if [ "${replaced:-0}" -eq 1 ] || [ "$exited" -eq 1 ]; then
+  # ureq downloads do not attach com.apple.quarantine; preserve Gatekeeper / signature attributes intact.
+  open "$dst_app" 2>/dev/null || true
+fi
 "#;
 
     if let Err(e) = Command::new("/bin/sh")
@@ -1124,11 +1142,11 @@ if [ "$exited" -eq 1 ]; then
     SHOTCRAFT_INSTALL_BIN="$target_bin" sh "$inst" >/dev/null 2>&1
   fi
   status=$?
-  if [ "$status" -eq 0 ] && [ -x "$target_bin" ]; then
-    nohup "$target_bin" >/dev/null 2>&1 &
-  fi
 fi
 rm -rf "$ext_dir" "$pkg" 2>/dev/null || true
+if [ "$exited" -eq 1 ] && [ "${status:-1}" -eq 0 ] && [ -x "$target_bin" ]; then
+  nohup "$target_bin" >/dev/null 2>&1 &
+fi
 "#;
 
         if let Err(e) = Command::new("/bin/sh")
@@ -1228,6 +1246,8 @@ mod tests {
         assert!(is_newer_version("0.6.0", "v0.6.1"));
         assert!(is_newer_version("0.6.0", "v0.10.0"));
         assert!(is_newer_version("0.7.0-rc1", "v0.7.0"));
+        assert!(is_newer_version("0.8.0-test", "v0.8.0"));
+        assert!(!is_newer_version("0.8.0-test", "v0.7.10"));
         assert!(!is_newer_version("0.7.0", "v0.7.0-rc1"));
         assert!(!is_newer_version("0.6.0", "v0.6.0"));
         assert!(!is_newer_version("0.6.0", "v0.5.9"));
@@ -1423,6 +1443,10 @@ mod tests {
         assert_eq!(tar.asset_name, "ShotCraft-v0.7.9-linux-x86_64.tar.gz");
 
         assert!(matches!(
+            release_info_from_redirect_location(loc, PlatformTarget::MacOsX64),
+            Err(UpdaterError::UnsupportedPlatform(_))
+        ));
+        assert!(matches!(
             release_info_from_redirect_location(loc, PlatformTarget::Unsupported),
             Err(UpdaterError::UnsupportedPlatform(_))
         ));
@@ -1440,5 +1464,22 @@ mod tests {
             ),
             Err(UpdaterError::Parse(_))
         ));
+
+        let rel = release_info_from_redirect_location(
+            "/Byakatris/ShotCraft/releases/tag/v0.8.0",
+            PlatformTarget::MacOsArm64,
+        )
+        .unwrap();
+        assert_eq!(rel.version, "0.8.0");
+
+        let pre_json = r#"{"tag_name":"v0.8.0-test","prerelease":true,"assets":[]}"#;
+        assert!(parse_github_release_json(pre_json, PlatformTarget::MacOsArm64).is_err());
+    }
+
+    #[test]
+    #[ignore = "Manual live GitHub updater check"]
+    fn verify_live_check_for_updates_fallback() {
+        let res = check_for_updates(None).expect("check_for_updates should succeed");
+        println!("Live check_for_updates result: {res:?}");
     }
 }

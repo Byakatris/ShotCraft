@@ -45,6 +45,14 @@ pub fn cached_base_font_definitions() -> egui::FontDefinitions {
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
                 .insert(0, "roboto_m3".to_owned());
+            let roboto_fam = egui::FontFamily::Name(
+                crate::settings::TextFont::Roboto.egui_family().into(),
+            );
+            fonts
+                .families
+                .entry(roboto_fam)
+                .or_default()
+                .push("roboto_m3".to_owned());
             fonts
         })
         .clone()

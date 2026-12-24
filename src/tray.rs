@@ -308,129 +308,33 @@ fn build_menu(settings: &AppSettings, available_version: Option<&str>) -> Result
     Ok(menu)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (hx - r);
-    let qy = (py - cy).abs() - (hy - r);
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray_icon.png");
+#[cfg(target_os = "macos")]
+const TRAY_ICON_MACOS_PNG: &[u8] = include_bytes!("../assets/tray_icon_macos.png");
+
+fn decode_png_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to decode embedded PNG icon: {e}"))?
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((img.into_raw(), w, h))
 }
 
-fn sdf_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let pax = px - ax;
-    let pay = py - ay;
-    let bax = bx - ax;
-    let bay = by - ay;
-    let len_sq = (bax * bax + bay * bay).max(1e-6);
-    let h = ((pax * bax + pay * bay) / len_sq).clamp(0.0, 1.0);
-    let dx = pax - bax * h;
-    let dy = pay - bay * h;
-    (dx * dx + dy * dy).sqrt()
+/// Full-color ShotCraft eagle-aperture window/taskbar icon (64x64 RGBA).
+pub fn app_window_icon() -> Option<winit::window::Icon> {
+    let (rgba, w, h) = decode_png_rgba(TRAY_ICON_PNG).ok()?;
+    winit::window::Icon::from_rgba(rgba, w, h).ok()
 }
 
-fn blend_over(dst: &mut [u8; 4], src_rgb: [u8; 3], cov: f32) {
-    let a = cov.clamp(0.0, 1.0);
-    if a <= 0.001 {
-        return;
-    }
-    let da = dst[3] as f32 / 255.0;
-    let out_a = a + da * (1.0 - a);
-    if out_a <= 1e-5 {
-        return;
-    }
-    for i in 0..3 {
-        let sc = src_rgb[i] as f32;
-        let dc = dst[i] as f32;
-        let out_c = (sc * a + dc * da * (1.0 - a)) / out_a;
-        dst[i] = out_c.round().clamp(0.0, 255.0) as u8;
-    }
-    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-}
-
-/// Generate a crisp 32x32 anti-aliased tray icon (64x64 SDF supersampled + 2x2 box downsampled).
+/// Decode the embedded 64x64 tray icon (monochrome template on macOS, full-color squircle elsewhere).
 pub(crate) fn make_shotcraft_icon_rgba() -> (Vec<u8>, u32) {
-    const OUT_SIZE: usize = 32;
-    const SS: usize = 64;
-
     #[cfg(target_os = "macos")]
-    let fg_rgb: [u8; 3] = [0, 0, 0];
+    let bytes = TRAY_ICON_MACOS_PNG;
     #[cfg(not(target_os = "macos"))]
-    let fg_rgb: [u8; 3] = [94, 234, 212];
-
-    let mut hi = vec![[0u8; 4]; SS * SS];
-    for sy in 0..SS {
-        for sx in 0..SS {
-            let px = (sx as f32 + 0.5) * 0.5; // [0..32] logical space
-            let py = (sy as f32 + 0.5) * 0.5;
-            let mut px_col = [0u8; 4];
-
-            #[cfg(not(target_os = "macos"))]
-            {
-                let bg_d = sdf_rounded_box(px, py, 16.0, 16.0, 15.0, 15.0, 6.2);
-                let bg_cov = (0.5 - bg_d).clamp(0.0, 1.0);
-                blend_over(&mut px_col, [15, 22, 38], bg_cov);
-            }
-
-            // Rounded viewfinder corner brackets
-            let brackets = [
-                ((4.2, 10.0), (4.2, 4.2), (10.0, 4.2)),
-                ((22.0, 4.2), (27.8, 4.2), (27.8, 10.0)),
-                ((4.2, 22.0), (4.2, 27.8), (10.0, 27.8)),
-                ((22.0, 27.8), (27.8, 27.8), (27.8, 22.0)),
-            ];
-            let mut fg_d = f32::INFINITY;
-            for (a, b, c) in brackets {
-                fg_d = fg_d.min(sdf_segment(px, py, a.0, a.1, b.0, b.1) - 1.15);
-                fg_d = fg_d.min(sdf_segment(px, py, b.0, b.1, c.0, c.1) - 1.15);
-            }
-
-            // Clean rounded "S" (left)
-            let s_segs = [
-                ((14.2, 11.2), (9.8, 11.2)),
-                ((9.8, 11.2), (9.8, 15.8)),
-                ((9.8, 15.8), (14.2, 15.8)),
-                ((14.2, 15.8), (14.2, 20.8)),
-                ((14.2, 20.8), (9.8, 20.8)),
-            ];
-            for (a, b) in s_segs {
-                fg_d = fg_d.min(sdf_segment(px, py, a.0, a.1, b.0, b.1) - 1.15);
-            }
-
-            // Clean rounded "C" (right)
-            let c_segs = [
-                ((22.2, 11.2), (17.8, 11.2)),
-                ((17.8, 11.2), (17.8, 20.8)),
-                ((17.8, 20.8), (22.2, 20.8)),
-            ];
-            for (a, b) in c_segs {
-                fg_d = fg_d.min(sdf_segment(px, py, a.0, a.1, b.0, b.1) - 1.15);
-            }
-
-            let fg_cov = (0.45 - fg_d).clamp(0.0, 1.0);
-            blend_over(&mut px_col, fg_rgb, fg_cov);
-            hi[sy * SS + sx] = px_col;
-        }
-    }
-
-    let mut rgba = Vec::with_capacity(OUT_SIZE * OUT_SIZE * 4);
-    for y in 0..OUT_SIZE {
-        for x in 0..OUT_SIZE {
-            let mut sum = [0u32; 4];
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let s = hi[(y * 2 + dy) * SS + (x * 2 + dx)];
-                    for c in 0..4 {
-                        sum[c] += u32::from(s[c]);
-                    }
-                }
-            }
-            for s in sum {
-                rgba.push(((s + 2) / 4) as u8);
-            }
-        }
-    }
-    (rgba, OUT_SIZE as u32)
+    let bytes = TRAY_ICON_PNG;
+    let (rgba, w, h) = decode_png_rgba(bytes).expect("embedded tray icon PNG must be valid");
+    assert_eq!(w, h, "embedded tray icon must be square");
+    (rgba, w)
 }
 
 fn make_shotcraft_icon() -> Result<Icon, String> {
@@ -446,12 +350,17 @@ mod tests {
     #[test]
     fn tray_icon_rgba_has_valid_dimensions_and_opaque_monogram() {
         let (rgba, size) = make_shotcraft_icon_rgba();
-        assert_eq!(size, 32);
-        assert_eq!(rgba.len(), 32 * 32 * 4);
+        assert_eq!(size, 64);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
         let opaque = rgba.as_chunks::<4>().0.iter().filter(|px| px[3] == 255).count();
-        assert!(opaque >= 60);
+        assert!(opaque >= 200);
         // Outer corner pixel must be transparent
         assert_eq!(rgba[3], 0);
+    }
+
+    #[test]
+    fn app_window_icon_decodes_cleanly() {
+        assert!(app_window_icon().is_some());
     }
 
     #[test]

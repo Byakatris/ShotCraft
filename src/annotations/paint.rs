@@ -10,8 +10,8 @@ use crate::render::MarkerGlState;
 use super::{
     callout_anchor, compute_arrow_geometry, compute_ruler_label_rect, contrasting_fg, dash_params,
     ellipse_points, rect_corner_radius, sample_dashed_polyline, smooth_chaikin, text_blur_rect,
-    text_box_and_content_rects, Annotation, MARKER_ALPHA, MARKER_WIDTH_MULT, RULER_CROSS_HALF,
-    RULER_LINE_WIDTH, RULER_PILL_RADIUS, TEXT_BG_RADIUS,
+    text_box_and_content_rects, Annotation, TextPlacement, MARKER_ALPHA, MARKER_WIDTH_MULT,
+    RULER_CROSS_HALF, RULER_LINE_WIDTH, RULER_PILL_RADIUS, TEXT_BG_RADIUS,
 };
 
 fn emit_aa_disc(
@@ -246,6 +246,30 @@ pub(crate) fn tessellate_polylines_aa<S: AsRef<[Pos2]>>(
     (verts, indices, bbox)
 }
 
+pub(crate) fn resolve_text_font_family(
+    ctx: &egui::Context,
+    font: crate::settings::TextFont,
+) -> egui::FontFamily {
+    let fam = egui::FontFamily::Name(font.egui_family().into());
+    if ctx.fonts(|f| f.families().contains(&fam)) {
+        fam
+    } else {
+        egui::FontFamily::Proportional
+    }
+}
+
+fn resolve_font_from_list(
+    families: &[egui::FontFamily],
+    font: crate::settings::TextFont,
+) -> egui::FontFamily {
+    let fam = egui::FontFamily::Name(font.egui_family().into());
+    if families.contains(&fam) {
+        fam
+    } else {
+        egui::FontFamily::Proportional
+    }
+}
+
 fn mesh_from_cov_verts(verts: &[[f32; 3]], indices: Vec<u32>, color: Color32) -> egui::Mesh {
     let mut mesh = egui::Mesh {
         indices,
@@ -315,6 +339,14 @@ pub fn paint_annotations(
     let map_rect = |r: Rect| -> Rect { Rect::from_min_max(map_pt(r.min), map_pt(r.max)) };
 
     let clip_rect = painter.clip_rect();
+    let needs_fonts = annotations.iter().any(|a| {
+        matches!(a, Annotation::Text { .. } | Annotation::TextReplace { .. })
+    });
+    let registered_families: Vec<egui::FontFamily> = if needs_fonts {
+        painter.ctx().fonts(|f| f.families())
+    } else {
+        Vec::new()
+    };
     for (idx, ann) in annotations.iter().enumerate() {
         let skip_baked = defer_blur_idx == Some(idx);
         let mut cached_text_layout = None;
@@ -339,13 +371,13 @@ pub fn paint_annotations(
                     painter.rect_filled(
                         local_rect,
                         4.0,
-                        Color32::from_rgba_unmultiplied(16, 22, 36, 130),
+                        Color32::from_black_alpha(130),
                     );
                 }
                 painter.rect_stroke(
                     local_rect,
                     4.0,
-                    Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(94, 234, 212, 185)),
+                    Stroke::new(1.2_f32, crate::material::with_alpha(accent, 185)),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -505,19 +537,24 @@ pub fn paint_annotations(
                 font,
                 box_size,
             } => {
-                if !map_rect(ann.bounding_rect()).expand(16.0).intersects(clip_rect)
+                let layout =
+                    text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size);
+                let content_r = layout.content_rect;
+                let bg_global = text_blur_rect(content_r, *size);
+                let mut bounds = layout.box_rect.union(bg_global);
+                if let Some(target) = arrow_to {
+                    bounds.extend_with(super::text_drag_handle(content_r));
+                    bounds.extend_with(*target);
+                }
+                if !map_rect(bounds.expand(6.0)).expand(16.0).intersects(clip_rect)
                     && selected_idx != Some(idx)
                 {
                     continue;
                 }
                 let font_id = egui::FontId::new(
                     *size * view_scale,
-                    egui::FontFamily::Name(font.egui_family().into()),
+                    resolve_font_from_list(&registered_families, *font),
                 );
-                let layout =
-                    text_box_and_content_rects(*pos, text, *size, *placement, *font, *box_size);
-                let content_r = layout.content_rect;
-                let bg_global = text_blur_rect(content_r, *size);
                 let bg_local = map_rect(bg_global);
 
                 if !skip_baked && let Some(&patch_tex) = blur_patches.get(&idx) {
@@ -534,16 +571,8 @@ pub fn paint_annotations(
                     painter.rect_filled(
                         bg_local,
                         TEXT_BG_RADIUS * view_scale,
-                        Color32::from_rgba_unmultiplied(14, 18, 28, 210),
+                        Color32::from_rgba_unmultiplied(18, 18, 20, 215),
                     );
-                    if !skip_baked {
-                        painter.rect_stroke(
-                            bg_local,
-                            TEXT_BG_RADIUS * view_scale,
-                            Stroke::new(1.0_f32, Color32::from_white_alpha(38)),
-                            egui::StrokeKind::Middle,
-                        );
-                    }
                 }
 
                 if let Some(target) = arrow_to {
@@ -556,6 +585,63 @@ pub fn paint_annotations(
                         view_scale,
                     );
                 }
+                for pl in &layout.lines {
+                    let center_top = map_pt(Pos2::new(pl.origin.x + pl.width * 0.5, pl.origin.y));
+                    painter.text(
+                        center_top,
+                        egui::Align2::CENTER_TOP,
+                        &pl.text,
+                        font_id.clone(),
+                        *color,
+                    );
+                }
+                cached_text_layout = Some(layout);
+            }
+            Annotation::TextReplace {
+                cover_rects,
+                pos,
+                box_size,
+                text,
+                color,
+                bg_color,
+                size,
+                font,
+            } => {
+                let layout = text_box_and_content_rects(
+                    *pos,
+                    text,
+                    *size,
+                    TextPlacement::LeftTop,
+                    *font,
+                    Some(*box_size),
+                );
+                let mut bounds = layout
+                    .box_rect
+                    .union(layout.content_rect.expand2(Vec2::new(3.0, 2.0)));
+                for cr in cover_rects {
+                    bounds = bounds.union(cr.expand2(Vec2::new(2.5, 1.5)));
+                }
+                if !map_rect(bounds).expand(12.0).intersects(clip_rect)
+                    && selected_idx != Some(idx)
+                {
+                    continue;
+                }
+                let font_id = egui::FontId::new(
+                    *size * view_scale,
+                    resolve_font_from_list(&registered_families, *font),
+                );
+                for cr in cover_rects {
+                    painter.rect_filled(
+                        map_rect(cr.expand2(Vec2::new(2.5, 1.5))),
+                        3.0 * view_scale,
+                        *bg_color,
+                    );
+                }
+                painter.rect_filled(
+                    map_rect(layout.content_rect.expand2(Vec2::new(3.0, 2.0))),
+                    3.0 * view_scale,
+                    *bg_color,
+                );
                 for pl in &layout.lines {
                     let center_top = map_pt(Pos2::new(pl.origin.x + pl.width * 0.5, pl.origin.y));
                     painter.text(
@@ -700,7 +786,7 @@ pub fn paint_annotations(
                         painter.rect_filled(
                             pill_local,
                             cr,
-                            Color32::from_rgba_unmultiplied(14, 18, 28, 125),
+                            Color32::from_rgba_unmultiplied(18, 18, 20, 145),
                         );
                     }
                     painter.text(
@@ -756,6 +842,39 @@ pub fn paint_annotations(
                 }
                 if let Some(target) = arrow_to {
                     let lcp = map_pt(*target);
+                    painter.circle_filled(lcp, 6.0, accent);
+                    painter.circle_stroke(lcp, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
+                }
+            } else if let Some(layout) = cached_text_layout.as_ref()
+                && let Annotation::TextReplace { cover_rects, .. } = ann
+            {
+                let mut global_b = layout
+                    .box_rect
+                    .union(layout.content_rect.expand2(Vec2::new(3.0, 2.0)));
+                for cr in cover_rects {
+                    global_b = global_b.union(cr.expand2(Vec2::new(2.5, 1.5)));
+                }
+                let b = map_rect(global_b).expand(4.0);
+                painter.rect_stroke(
+                    b,
+                    6.0,
+                    Stroke::new(1.4_f32, accent),
+                    egui::StrokeKind::Outside,
+                );
+                let guide_global = layout.box_rect.expand(4.0);
+                painter.rect_stroke(
+                    map_rect(guide_global),
+                    6.0,
+                    Stroke::new(1.2_f32, crate::material::with_alpha(accent, 160)),
+                    egui::StrokeKind::Outside,
+                );
+                for cp in [
+                    guide_global.left_top(),
+                    guide_global.right_top(),
+                    guide_global.right_bottom(),
+                    guide_global.left_bottom(),
+                ] {
+                    let lcp = map_pt(cp);
                     painter.circle_filled(lcp, 6.0, accent);
                     painter.circle_stroke(lcp, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
                 }

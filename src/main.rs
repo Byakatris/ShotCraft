@@ -16,6 +16,7 @@ mod platform;
 mod render;
 mod settings;
 mod settings_ui;
+mod translate;
 mod tray;
 mod tray_menu;
 mod updater;

@@ -9,7 +9,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{WindowAttributes, WindowId, WindowLevel};
 
 use crate::capture::CapturedScreen;
-use crate::material::draw_rounded_texture_uv;
+use crate::material::{draw_rounded_texture_uv, with_alpha, ThemeColors};
 use crate::render::{cached_base_font_definitions, GlEguiWindow, WindowChrome};
 
 const FLASH_DURATION_SECS: f32 = 0.68;
@@ -65,7 +65,7 @@ pub struct CaptureFlashWindow {
     tex_id: egui::TextureId,
     bg_tex_id: Option<egui::TextureId>,
     logical_size: Vec2,
-    accent: Color32,
+    theme: ThemeColors,
     badge: Option<String>,
     started_at: Option<Instant>,
     frame_interval: Duration,
@@ -78,7 +78,7 @@ impl CaptureFlashWindow {
         screen: &CapturedScreen,
         shot_image: &RgbaImage,
         bg_image: Option<&Arc<RgbaImage>>,
-        accent: Color32,
+        theme: ThemeColors,
         badge: Option<String>,
     ) -> Result<Self, String> {
         #[allow(unused_mut)]
@@ -143,7 +143,7 @@ impl CaptureFlashWindow {
             tex_id,
             bg_tex_id,
             logical_size: Vec2::new(screen.logical_width.max(1.0), screen.logical_height.max(1.0)),
-            accent,
+            theme,
             badge,
             started_at: None,
             frame_interval,
@@ -190,12 +190,12 @@ impl CaptureFlashWindow {
         let raw_input = self.gl_win.take_egui_input();
         let frame_rect = Rect::from_center_size(frame.center, self.logical_size * frame.scale);
         let tint = Color32::from_rgba_unmultiplied(255, 255, 255, frame.alpha);
-        let border_col = Color32::from_rgba_unmultiplied(
-            self.accent.r(),
-            self.accent.g(),
-            self.accent.b(),
-            frame.alpha,
+        let border_col = with_alpha(self.theme.accent, frame.alpha);
+        let toast_bg = with_alpha(
+            self.theme.surface,
+            ((frame.alpha as f32) * 0.94).round().clamp(0.0, 255.0) as u8,
         );
+        let toast_fg = with_alpha(self.theme.on_surface, frame.alpha);
 
         let card_tex_id = self.tex_id;
         let bg_tex_id = self.bg_tex_id.unwrap_or(card_tex_id);
@@ -210,7 +210,7 @@ impl CaptureFlashWindow {
             painter.rect_filled(
                 local_rect,
                 0.0,
-                Color32::from_rgba_unmultiplied(6, 10, 20, frame.dim_alpha),
+                Color32::from_black_alpha(frame.dim_alpha),
             );
             draw_rounded_texture_uv(
                 &painter,
@@ -231,24 +231,24 @@ impl CaptureFlashWindow {
                 && frame.alpha > 8
             {
                 let font = egui::FontId::proportional(13.0);
-                let text_col = Color32::from_rgba_unmultiplied(245, 247, 250, frame.alpha);
-                let galley = painter.layout_no_wrap(badge_text.to_string(), font.clone(), text_col);
+                let galley = painter.layout_no_wrap(badge_text.to_string(), font.clone(), toast_fg);
                 let pill_w = (galley.size().x + 38.0).max(96.0);
                 let pill_h = 32.0;
                 let pill_center = Pos2::new(local_rect.center().x, local_rect.bottom() - 54.0);
                 let pill_rect = Rect::from_center_size(pill_center, Vec2::new(pill_w, pill_h));
-                let bg_alpha = ((frame.alpha as f32) * 0.88).round().clamp(0.0, 255.0) as u8;
-                painter.rect_filled(
-                    pill_rect,
-                    pill_h * 0.5,
-                    Color32::from_rgba_unmultiplied(18, 22, 30, bg_alpha),
+                let shadow_alpha = ((frame.alpha as f32) * if self.theme.is_dark { 0.42 } else { 0.16 })
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                painter.add(
+                    egui::Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(shadow_alpha),
+                    }
+                    .as_shape(pill_rect, pill_h * 0.5),
                 );
-                painter.rect_stroke(
-                    pill_rect,
-                    pill_h * 0.5,
-                    Stroke::new(1.0_f32, border_col),
-                    egui::StrokeKind::Inside,
-                );
+                painter.rect_filled(pill_rect, pill_h * 0.5, toast_bg);
                 painter.circle_filled(
                     Pos2::new(pill_rect.left() + 14.0, pill_rect.center().y),
                     4.0,
@@ -260,7 +260,7 @@ impl CaptureFlashWindow {
                         pill_rect.center().y - galley.size().y * 0.5,
                     ),
                     galley,
-                    text_col,
+                    toast_fg,
                 );
             }
         });

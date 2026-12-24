@@ -40,6 +40,7 @@ use crate::ocr::{
 use crate::platform;
 use crate::render::{cached_base_font_definitions, GlEguiWindow, WindowChrome};
 use crate::settings::{Language, RulerUnit, Strings, TextFont, ToolbarLayout};
+use crate::translate::{self, TranslateLang, TranslationResult};
 
 pub use flash::CaptureFlashWindow;
 
@@ -49,6 +50,7 @@ pub struct OverlayConfig {
     pub window_select_mode: bool,
     pub live_draw: bool,
     pub lang: Language,
+    pub translate_lang: TranslateLang,
     pub theme: ThemeColors,
     pub initial_color_pos: f32,
     pub initial_thickness: f32,
@@ -224,6 +226,35 @@ pub(super) struct InteractionState {
     pub(super) pending_ruler_cal: Option<PendingRulerCalibration>,
 }
 
+pub(super) enum TranslationPopupState {
+    Loading,
+    Ready(TranslationResult),
+    Error(String),
+}
+
+pub(super) struct TranslationPopup {
+    pub(super) source_text: String,
+    pub(super) anchor_global: Rect,
+    pub(super) cover_rects: Vec<Rect>,
+    pub(super) vertical_text: bool,
+    pub(super) state: TranslationPopupState,
+    pub(super) just_opened: bool,
+}
+
+type PendingTranslationRx = (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::mpsc::Receiver<Result<TranslationResult, String>>,
+);
+
+impl Drop for OcrState {
+    fn drop(&mut self) {
+        if let Some((_, cancel, _)) = self.translation_rx.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 pub(super) struct OcrState {
     pub(super) scanned_rect: Option<Rect>,
     pub(super) lines: Vec<OcrLine>,
@@ -233,6 +264,9 @@ pub(super) struct OcrState {
     pub(super) sel_anchor: Option<TextCursor>,
     pub(super) sel_focus: Option<TextCursor>,
     pub(super) toast: Option<(String, Instant)>,
+    pub(super) translation_rx: Option<PendingTranslationRx>,
+    pub(super) translation_popup: Option<TranslationPopup>,
+    pub(super) mod_tap_started: Option<Instant>,
 }
 
 impl OcrState {
@@ -246,6 +280,9 @@ impl OcrState {
             sel_anchor: None,
             sel_focus: None,
             toast: None,
+            translation_rx: None,
+            translation_popup: None,
+            mod_tap_started: None,
         }
     }
 }
@@ -257,6 +294,7 @@ pub(super) struct OverlayShared {
     pub(super) windows: Vec<WindowCandidate>,
     pub(super) hovered_window_label: Option<String>,
     pub(super) lang: Language,
+    pub(super) translate_lang: TranslateLang,
     pub(super) theme: ThemeColors,
     pub(super) snap_angle_deg: u16,
     pub(super) ruler_unit: RulerUnit,
@@ -377,6 +415,7 @@ impl OverlayWindow {
             windows: config.windows,
             hovered_window_label: None,
             lang: config.lang,
+            translate_lang: config.translate_lang,
             theme: config.theme,
             snap_angle_deg: config.snap_angle_deg.clamp(1, 90),
             ruler_unit: config.ruler_unit,
@@ -540,6 +579,12 @@ impl OverlayWindow {
         }
     }
 
+    pub fn poll_translation_and_redraw(&mut self) {
+        if self.shared.poll_translation() {
+            self.request_all_redraws();
+        }
+    }
+
     pub fn on_live_background_failed(&mut self, msg: String) {
         self.shared.ocr.live_bg_requested = false;
         self.shared.ocr.error = Some(msg);
@@ -611,6 +656,7 @@ impl OverlayWindow {
 
     pub fn on_wakeup_tick(&mut self, now: Instant) {
         let ocr_done = self.shared.poll_ocr();
+        let tr_done = self.shared.poll_translation();
         let err_expired = self
             .shared
             .status_error
@@ -628,7 +674,7 @@ impl OverlayWindow {
         if toast_expired {
             self.shared.ocr.toast = None;
         }
-        if ocr_done || err_expired || toast_expired {
+        if ocr_done || tr_done || err_expired || toast_expired {
             self.request_all_redraws();
             for p in &mut self.panes {
                 p.next_repaint_at = None;
@@ -676,6 +722,9 @@ impl OverlayWindow {
         }
 
         let mut cursor_dirty = false;
+        if matches!(event, WindowEvent::MouseInput { .. }) {
+            self.shared.ocr.mod_tap_started = None;
+        }
         if let WindowEvent::CursorMoved { position, .. } = event {
             let pane = &self.panes[pane_idx];
             let sf = pane.gl_win.window.scale_factor() as f32;
@@ -689,6 +738,41 @@ impl OverlayWindow {
         }
 
         if let WindowEvent::KeyboardInput { event: key_ev, .. } = event {
+            let is_primary_mod_key = if cfg!(target_os = "macos") {
+                matches!(
+                    key_ev.physical_key,
+                    PhysicalKey::Code(KeyCode::SuperLeft | KeyCode::SuperRight)
+                )
+            } else {
+                matches!(
+                    key_ev.physical_key,
+                    PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight)
+                )
+            };
+            if key_ev.state == ElementState::Pressed {
+                if is_primary_mod_key {
+                    if !key_ev.repeat
+                        && self.shared.tools.active_tool == Tool::Ocr
+                        && self.shared.input.mode == Mode::Annotating
+                        && self.shared.ocr.translation_popup.is_none()
+                        && !self.shared.selected_ocr_text().is_empty()
+                    {
+                        self.shared.ocr.mod_tap_started = Some(Instant::now());
+                    }
+                } else {
+                    self.shared.ocr.mod_tap_started = None;
+                }
+            } else if key_ev.state == ElementState::Released
+                && is_primary_mod_key
+                && let Some(t0) = self.shared.ocr.mod_tap_started.take()
+                && t0.elapsed() < Duration::from_millis(500)
+                && self.shared.tools.active_tool == Tool::Ocr
+                && self.shared.input.mode == Mode::Annotating
+                && self.shared.ocr.translation_popup.is_none()
+                && self.shared.start_translation_for_current_selection()
+            {
+                self.request_all_redraws();
+            }
             if !key_ev.repeat
                 && matches!(
                     key_ev.physical_key,
@@ -723,7 +807,8 @@ impl OverlayWindow {
                 match key_ev.physical_key {
                     PhysicalKey::Code(KeyCode::KeyC) => {
                         if self.shared.tools.active_tool == Tool::Ocr
-                            && self.shared.copy_selected_ocr_text()
+                            && (self.shared.copy_translation_text()
+                                || self.shared.copy_selected_ocr_text())
                         {
                             self.request_all_redraws();
                             return OverlayOutcome::KeepOpen;
@@ -797,6 +882,9 @@ impl OverlayWindow {
                     _ => None,
                 };
                 if let Some(tool) = picked {
+                    if tool != self.shared.tools.active_tool {
+                        self.shared.close_translation_popup();
+                    }
                     self.shared.tools.active_tool = tool;
                     if tool == Tool::Ocr {
                         self.shared.ocr.error = None;
@@ -1060,6 +1148,7 @@ impl OverlayShared {
         self.ocr.error = None;
         self.ocr.sel_anchor = None;
         self.ocr.sel_focus = None;
+        self.ocr.translation_popup = None;
 
         let cropped = if self.virtual_screen.image.width() > 2 {
             render_export(
@@ -1138,6 +1227,274 @@ impl OverlayShared {
                 false
             }
         }
+    }
+
+    pub(super) fn start_translation_for_current_selection(&mut self) -> bool {
+        let selected = self.selected_ocr_text();
+        if selected.is_empty() {
+            return false;
+        }
+        let Some(sel_global) = self.input.selection else {
+            return false;
+        };
+        let (cover_rects, anchor_global, vertical_text) =
+            if let (Some(a), Some(b)) = (self.ocr.sel_anchor, self.ocr.sel_focus) {
+                let rects = selection_highlight_rects(&self.ocr.lines, a, b);
+                let mut ug: Option<Rect> = None;
+                for &hr in &rects {
+                    ug = Some(match ug {
+                        Some(prev) => prev.union(hr),
+                        None => hr,
+                    });
+                }
+                let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                let flat = ocr::flatten_words(&self.ocr.lines);
+                let (mut vert, mut total) = (0usize, 0usize);
+                for (idx, fw) in flat.iter().enumerate() {
+                    if idx >= start.word_idx && idx <= end.word_idx {
+                        total += 1;
+                        if matches!(
+                            self.ocr.lines[fw.line_idx].orientation,
+                            ocr::TextOrientation::Deg90 | ocr::TextOrientation::Deg270
+                        ) {
+                            vert += 1;
+                        }
+                    }
+                }
+                (rects, ug.unwrap_or(sel_global), total > 0 && vert * 2 >= total)
+            } else {
+                (Vec::new(), sel_global, false)
+            };
+        self.start_translation(selected, anchor_global, cover_rects, vertical_text);
+        true
+    }
+
+    pub(super) fn start_translation(
+        &mut self,
+        text: String,
+        anchor_global: Rect,
+        cover_rects: Vec<Rect>,
+        vertical_text: bool,
+    ) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let rects = if cover_rects.is_empty() {
+            vec![anchor_global]
+        } else {
+            cover_rects
+        };
+        let target = self.translate_lang;
+        if let Some(cached) = translate::lookup_cached_translation(&trimmed, target) {
+            if let Some((_, prev_cancel, _)) = self.ocr.translation_rx.take() {
+                prev_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.ocr.translation_popup = Some(TranslationPopup {
+                source_text: trimmed,
+                anchor_global,
+                cover_rects: rects,
+                vertical_text,
+                state: TranslationPopupState::Ready(cached),
+                just_opened: true,
+            });
+            return;
+        }
+        if let Some((_, prev_cancel, _)) = self.ocr.translation_rx.take() {
+            prev_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.ocr.translation_popup = Some(TranslationPopup {
+            source_text: trimmed.clone(),
+            anchor_global,
+            cover_rects: rects,
+            vertical_text,
+            state: TranslationPopupState::Loading,
+            just_opened: true,
+        });
+        let req_text = trimmed.clone();
+        let proxy = self.event_proxy.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = std::sync::Arc::clone(&cancel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ocr.translation_rx = Some((trimmed, cancel, rx));
+        std::thread::spawn(move || {
+            let _ = tx.send(translate::translate_text_cancellable(&req_text, target, &cancel_worker));
+            if let Some(p) = proxy {
+                let _ = p.send_event(AppEvent::TranslationDone);
+            }
+        });
+    }
+
+    pub(super) fn poll_translation(&mut self) -> bool {
+        let recv = match &self.ocr.translation_rx {
+            Some((key_text, _, rx)) => match rx.try_recv() {
+                Ok(res) => Some((key_text.clone(), Ok(res))),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some((key_text.clone(), Err(())))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            },
+            None => return false,
+        };
+        let Some((key_text, outcome)) = recv else {
+            return false;
+        };
+        self.ocr.translation_rx = None;
+        match outcome {
+            Ok(Ok(res)) => {
+                if let Some(popup) = &mut self.ocr.translation_popup
+                    && popup.source_text == key_text
+                    && matches!(popup.state, TranslationPopupState::Loading)
+                {
+                    popup.state = TranslationPopupState::Ready(res);
+                }
+            }
+            Ok(Err(err)) => {
+                if let Some(popup) = &mut self.ocr.translation_popup
+                    && popup.source_text == key_text
+                    && matches!(popup.state, TranslationPopupState::Loading)
+                {
+                    popup.state = TranslationPopupState::Error(err);
+                }
+            }
+            Err(()) => {
+                if let Some(popup) = &mut self.ocr.translation_popup
+                    && popup.source_text == key_text
+                    && matches!(popup.state, TranslationPopupState::Loading)
+                {
+                    popup.state = TranslationPopupState::Error("Cancelled".to_string());
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn close_translation_popup(&mut self) {
+        if let Some((_, cancel, _)) = self.ocr.translation_rx.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.ocr.translation_popup = None;
+    }
+
+    pub(super) fn copy_translation_text(&mut self) -> bool {
+        let text = match &self.ocr.translation_popup {
+            Some(popup) => match &popup.state {
+                TranslationPopupState::Ready(res) => res.translated_text.clone(),
+                _ => return false,
+            },
+            None => return false,
+        };
+        match platform::copy_text_to_clipboard(&text) {
+            Ok(()) => {
+                let t = Strings::for_lang(self.lang);
+                self.ocr.toast = Some((t.ocr_copied_translation.to_string(), Instant::now()));
+                self.ocr.translation_popup = None;
+                true
+            }
+            Err(e) => {
+                self.set_error(e);
+                false
+            }
+        }
+    }
+
+    pub(super) fn apply_translation_replacement(&mut self) -> bool {
+        let (translated_text, cover_rects, vertical_text) = match &self.ocr.translation_popup {
+            Some(popup) => match &popup.state {
+                TranslationPopupState::Ready(res) if !res.translated_text.trim().is_empty() => (
+                    res.translated_text.clone(),
+                    popup.cover_rects.clone(),
+                    popup.vertical_text,
+                ),
+                _ => return false,
+            },
+            None => return false,
+        };
+        if cover_rects.is_empty() {
+            return false;
+        }
+
+        let mut union_rect = cover_rects[0];
+        for &r in &cover_rects[1..] {
+            union_rect = union_rect.union(r);
+        }
+        let bounds = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(
+                self.virtual_screen.logical_width.max(1.0),
+                self.virtual_screen.logical_height.max(1.0),
+            ),
+        );
+        let sample_region = union_rect.expand(6.0).intersect(bounds);
+        let (bg_color, fg_color) = if sample_region.is_positive()
+            && self.virtual_screen.image.width() > 2
+        {
+            let patch = render_export(
+                &self.virtual_screen.image,
+                sample_region,
+                self.virtual_screen.scale_factor,
+                &self.annotations,
+            );
+            crate::annotations::sample_text_replacement_colors(
+                &patch,
+                sample_region.min,
+                self.virtual_screen.scale_factor,
+                &cover_rects,
+                self.theme.surface,
+                self.theme.on_surface,
+            )
+        } else if sample_region.is_positive() && !self.export_screens.is_empty() {
+            let (cropped, local_sel, shifted) =
+                self.cropped_region_and_shifted(sample_region, &self.annotations);
+            let patch = render_export(
+                &cropped,
+                local_sel,
+                self.virtual_screen.scale_factor,
+                &shifted,
+            );
+            crate::annotations::sample_text_replacement_colors(
+                &patch,
+                sample_region.min,
+                self.virtual_screen.scale_factor,
+                &cover_rects,
+                self.theme.surface,
+                self.theme.on_surface,
+            )
+        } else {
+            (self.theme.surface, self.theme.on_surface)
+        };
+
+        let (pos, box_size, size) = crate::annotations::fit_replacement_text(
+            &translated_text,
+            &cover_rects,
+            vertical_text,
+            TextFont::Roboto,
+        );
+        let ann = Annotation::TextReplace {
+            cover_rects,
+            pos,
+            box_size,
+            text: translated_text,
+            color: fg_color,
+            bg_color,
+            size,
+            font: TextFont::Roboto,
+        };
+        let step = self.tools.step_counter;
+        let new_idx = self.annotations.len();
+        self.annotations.push(ann);
+        self.push_undo_cmd(AnnotationCommand::Push {
+            ann: None,
+            prev_step: step,
+            next_step: step,
+        });
+        self.input.last_edited_idx = Some(new_idx);
+        self.input.selected_annotation = None;
+        self.rebake_blurs_from(new_idx);
+        self.ocr.translation_popup = None;
+        self.ocr.sel_anchor = None;
+        self.ocr.sel_focus = None;
+        true
     }
 
     pub(super) fn push_undo_cmd(&mut self, cmd: AnnotationCommand) {
@@ -1508,6 +1865,7 @@ impl OverlayShared {
     pub(super) fn prepare_export_selection(&mut self) -> Option<Rect> {
         self.commit_pending_text();
         self.cancel_pending_ruler_cal();
+        self.close_translation_popup();
         self.input.selection
     }
 }
@@ -1799,6 +2157,7 @@ impl OverlayPane {
             shared.ocr.toast = None;
         }
         shared.poll_ocr();
+        shared.poll_translation();
         if shared.input.mode == Mode::Annotating
             && shared.input.drag_action.is_none()
             && (!shared.live_draw || shared.tools.active_tool == Tool::Ocr)
@@ -1816,6 +2175,7 @@ impl OverlayPane {
         let egui_ctx = self.gl_win.egui_ctx.clone();
 
         let full_output = egui_ctx.run(raw_input, |ctx| {
+            shared.theme.apply_to_egui(ctx);
             let editing_text = shared.input.pending_text.is_some()
                 || shared.input.pending_ruler_cal.is_some();
             let (esc, del, enter_commit, shift_held, cmd_held) = ctx.input(|i| {
@@ -1835,6 +2195,8 @@ impl OverlayPane {
                     shared.cancel_pending_ruler_cal();
                 } else if shared.input.pending_text.is_some() {
                     shared.cancel_pending_text();
+                } else if shared.ocr.translation_popup.is_some() {
+                    shared.close_translation_popup();
                 } else {
                     outcome = OverlayOutcome::Close;
                     return;
@@ -1845,6 +2207,8 @@ impl OverlayPane {
                     shared.commit_pending_ruler_cal();
                 } else if shared.input.pending_text.is_some() {
                     shared.commit_pending_text();
+                } else if shared.ocr.translation_popup.is_some() {
+                    shared.apply_translation_replacement();
                 } else if !shared.live_draw
                     && shared.input.selection.is_some()
                     && shared.input.mode == Mode::Annotating
@@ -1896,7 +2260,7 @@ impl OverlayPane {
                         painter.rect_filled(
                             local_rect,
                             0.0,
-                            Color32::from_rgba_unmultiplied(6, 10, 20, 96),
+                            Color32::from_black_alpha(96),
                         );
                     }
 
@@ -1974,7 +2338,12 @@ impl OverlayPane {
                                 );
                                 let badge_rect =
                                     Rect::from_min_size(badge_pos, Vec2::new(badge_w, 26.0));
-                                draw_m3_panel(painter, badge_rect, 8.0, &shared.theme);
+                                draw_m3_panel(
+                                    painter,
+                                    badge_rect,
+                                    badge_rect.height() * 0.5,
+                                    &shared.theme,
+                                );
                                 painter.text(
                                     badge_rect.center(),
                                     egui::Align2::CENTER_CENTER,
@@ -1986,22 +2355,30 @@ impl OverlayPane {
                         } else {
                             *win_sel_anim_active = false;
                             if draw_toolbar_here {
-                                let hint_rect = Rect::from_center_size(
-                                    local_rect.center(),
-                                    Vec2::new(390.0, 44.0),
-                                );
-                                draw_m3_panel(painter, hint_rect, 10.0, &shared.theme);
                                 let t = Strings::for_lang(shared.lang);
                                 let hint_text = if shared.input.mode == Mode::WindowSelect {
                                     t.hint_window
                                 } else {
                                     t.hint_area
                                 };
-                                painter.text(
-                                    hint_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    hint_text,
-                                    egui::FontId::proportional(14.0),
+                                let hint_font = egui::FontId::proportional(14.0);
+                                let galley =
+                                    painter.layout_no_wrap(hint_text.to_string(), hint_font, shared.theme.on_surface);
+                                let hint_w = (galley.size().x + 48.0)
+                                    .clamp(280.0, (local_rect.width() - 32.0).max(280.0));
+                                let hint_rect = Rect::from_center_size(
+                                    local_rect.center(),
+                                    Vec2::new(hint_w, 44.0),
+                                );
+                                draw_m3_panel(
+                                    painter,
+                                    hint_rect,
+                                    hint_rect.height() * 0.5,
+                                    &shared.theme,
+                                );
+                                painter.galley(
+                                    hint_rect.center() - galley.size() * 0.5,
+                                    galley,
                                     shared.theme.on_surface,
                                 );
                             }
@@ -2244,11 +2621,10 @@ fn configure_m3_style(ctx: &egui::Context, active_text_font: TextFont) {
     let fam = egui::FontFamily::Name(active_text_font.egui_family().into());
     match active_text_font {
         TextFont::Roboto => {
-            fonts
-                .families
-                .entry(fam)
-                .or_default()
-                .push("roboto_m3".to_owned());
+            let entry = fonts.families.entry(fam).or_default();
+            if !entry.iter().any(|k| k == "roboto_m3") {
+                entry.push("roboto_m3".to_owned());
+            }
         }
         tf => {
             if let Some(font_data) = tf.cached_egui_font_data() {
@@ -2320,7 +2696,8 @@ mod tests {
             windows: Vec::new(),
             hovered_window_label: None,
             lang: Language::En,
-            theme: ThemeColors::from_positions(0.28, 0.56),
+            translate_lang: TranslateLang::En,
+            theme: ThemeColors::from_seed(true, 0.56),
             snap_angle_deg: 90,
             ruler_unit: RulerUnit::Px,
             ruler_decimals: 1,
@@ -2683,5 +3060,125 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn apply_translation_replacement_pushes_undoable_annotation_and_clears_popup() {
+        let mut s = test_shared();
+        let rect = Rect::from_min_max(Pos2::new(20.0, 30.0), Pos2::new(140.0, 52.0));
+        s.ocr.sel_anchor = Some(TextCursor {
+            word_idx: 0,
+            char_idx: 0,
+        });
+        s.ocr.sel_focus = Some(TextCursor {
+            word_idx: 0,
+            char_idx: 5,
+        });
+        s.ocr.translation_popup = Some(TranslationPopup {
+            source_text: "Hello".to_string(),
+            anchor_global: rect,
+            cover_rects: vec![rect],
+            vertical_text: false,
+            state: TranslationPopupState::Ready(TranslationResult {
+                translated_text: "Привіт".to_string(),
+                detected_lang: Some("EN".to_string()),
+                target_lang: TranslateLang::Uk,
+            }),
+            just_opened: false,
+        });
+
+        assert!(s.apply_translation_replacement());
+        assert!(s.ocr.translation_popup.is_none());
+        assert!(s.ocr.sel_anchor.is_none());
+        assert!(s.ocr.sel_focus.is_none());
+        assert_eq!(s.annotations.len(), 1);
+        match &s.annotations[0] {
+            Annotation::TextReplace {
+                text, cover_rects, ..
+            } => {
+                assert_eq!(text, "Привіт");
+                assert_eq!(cover_rects, &vec![rect]);
+            }
+            _ => panic!("expected Annotation::TextReplace"),
+        }
+
+        s.undo();
+        assert!(s.annotations.is_empty());
+        s.redo();
+        assert_eq!(s.annotations.len(), 1);
+    }
+
+    #[test]
+    fn copy_translation_text_requires_ready_popup() {
+        let mut s = test_shared();
+        assert!(!s.copy_translation_text());
+
+        let rect = Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(80.0, 30.0));
+        s.ocr.translation_popup = Some(TranslationPopup {
+            source_text: "Hello".to_string(),
+            anchor_global: rect,
+            cover_rects: vec![rect],
+            vertical_text: false,
+            state: TranslationPopupState::Loading,
+            just_opened: false,
+        });
+        assert!(!s.copy_translation_text());
+    }
+
+    #[test]
+    fn text_replace_paints_cleanly_when_active_font_is_non_roboto() {
+        let ctx = egui::Context::default();
+        configure_m3_style(&ctx, TextFont::Arial);
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0));
+        let anns = [
+            Annotation::TextReplace {
+                cover_rects: vec![Rect::from_min_max(
+                    Pos2::new(20.0, 20.0),
+                    Pos2::new(120.0, 44.0),
+                )],
+                pos: Pos2::new(20.0, 22.0),
+                box_size: Vec2::new(120.0, 24.0),
+                text: "Привіт".to_string(),
+                color: Color32::BLACK,
+                bg_color: Color32::WHITE,
+                size: 16.0,
+                font: TextFont::Roboto,
+            },
+            Annotation::Text {
+                pos: Pos2::new(20.0, 80.0),
+                text: "Fallback".to_string(),
+                color: Color32::WHITE,
+                size: 16.0,
+                arrow_to: None,
+                thickness: 3.0,
+                placement: TextPlacement::LeftTop,
+                font: TextFont::Georgia,
+                box_size: None,
+            },
+        ];
+        let empty_blurs = HashMap::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_annotations(
+                        ui.painter(),
+                        &anns,
+                        None,
+                        None,
+                        Vec2::ZERO,
+                        1.0,
+                        &empty_blurs,
+                        Color32::from_rgb(94, 234, 212),
+                        None,
+                        bounds,
+                    );
+                });
+            },
+        );
+        assert!(!out.shapes.is_empty());
     }
 }

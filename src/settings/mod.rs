@@ -11,6 +11,7 @@ use crate::annotations::Tool;
 use crate::diagnostics;
 use crate::export::ExportFormat;
 
+pub use crate::translate::TranslateLang;
 pub use fonts::TextFont;
 pub use hotkey::{HotkeyCode, HotkeySlot, HotkeySpec};
 pub use i18n::{Language, Strings};
@@ -58,6 +59,8 @@ pub struct AppSettings {
     pub schema_version: u32,
     #[serde(deserialize_with = "de_language")]
     pub language: Language,
+    #[serde(deserialize_with = "de_translate_lang")]
+    pub translate_lang: TranslateLang,
     pub save_dir: PathBuf,
     #[serde(deserialize_with = "de_export_format")]
     pub export_format: ExportFormat,
@@ -67,7 +70,7 @@ pub struct AppSettings {
     pub hk_area: HotkeySpec,
     pub hk_window: HotkeySpec,
     pub hk_live_draw: HotkeySpec,
-    pub bg_color_pos: f32,
+    pub dark_mode: bool,
     pub accent_color_pos: f32,
     pub draw_color_pos: f32,
     pub draw_thickness: f32,
@@ -102,6 +105,9 @@ fn de_or_fallback<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
 fn de_language<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Language, D::Error> {
     de_or_fallback(d, Language::En)
 }
+fn de_translate_lang<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TranslateLang, D::Error> {
+    de_or_fallback(d, TranslateLang::En)
+}
 fn de_export_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ExportFormat, D::Error> {
     de_or_fallback(d, ExportFormat::Png)
 }
@@ -118,7 +124,6 @@ fn de_tool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Tool, D::Error> {
     de_or_fallback(d, Tool::Arrow)
 }
 
-const DEF_BG_COLOR_POS: f32 = 0.28;
 const DEF_ACCENT_COLOR_POS: f32 = 0.56;
 const DEF_DRAW_COLOR_POS: f32 = 0.56;
 const DEF_DRAW_THICKNESS: f32 = 5.0;
@@ -132,6 +137,7 @@ impl Default for AppSettings {
         Self {
             schema_version: 1,
             language: Language::En,
+            translate_lang: TranslateLang::En,
             save_dir: default_desktop_dir(),
             export_format: ExportFormat::Png,
             jpeg_quality: 90,
@@ -140,7 +146,7 @@ impl Default for AppSettings {
             hk_area: DEF_HK_AREA,
             hk_window: DEF_HK_WINDOW,
             hk_live_draw: DEF_HK_LIVE_DRAW,
-            bg_color_pos: DEF_BG_COLOR_POS,
+            dark_mode: true,
             accent_color_pos: DEF_ACCENT_COLOR_POS,
             draw_color_pos: DEF_DRAW_COLOR_POS,
             draw_thickness: DEF_DRAW_THICKNESS,
@@ -226,7 +232,6 @@ impl AppSettings {
         let clamp_unit = |v: f32, fallback: f32| {
             if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback }
         };
-        self.bg_color_pos = clamp_unit(self.bg_color_pos, DEF_BG_COLOR_POS);
         self.accent_color_pos = clamp_unit(self.accent_color_pos, DEF_ACCENT_COLOR_POS);
         self.draw_color_pos = clamp_unit(self.draw_color_pos, DEF_DRAW_COLOR_POS);
         self.draw_thickness = if self.draw_thickness.is_finite() {
@@ -284,6 +289,9 @@ impl AppSettings {
                 "language" => {
                     s.language = Language::from_code(v);
                 }
+                "translate_lang" => {
+                    s.translate_lang = TranslateLang::from_code(v);
+                }
                 "save_dir" => {
                     let clean = v.trim_matches(|c| c == '\r' || c == '\n');
                     if !clean.trim().is_empty() {
@@ -310,9 +318,11 @@ impl AppSettings {
                         s.hk_live_draw = hk;
                     }
                 }
-                "bg_color_pos" => {
-                    if let Some(p) = parse_clamped_f32(v, 0.0, 1.0) {
-                        s.bg_color_pos = p;
+                "dark_mode" => {
+                    match v.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" => s.dark_mode = true,
+                        "false" | "0" => s.dark_mode = false,
+                        _ => {}
                     }
                 }
                 "accent_color_pos" => {
@@ -406,14 +416,15 @@ impl AppSettings {
             ToolbarLayout::Vertical => "vertical",
         };
         format!(
-            "language={}\nsave_dir={}\nhk_fullscreen={}\nhk_area={}\nhk_window={}\nhk_live_draw={}\nbg_color_pos={:.3}\naccent_color_pos={:.3}\ndraw_color_pos={:.3}\ndraw_thickness={:.2}\nsnap_angle_deg={}\nruler_unit={}\nruler_decimals={}\ntext_font={}\ntoolbar_layout={}\nlast_tool={}\n",
+            "language={}\ntranslate_lang={}\nsave_dir={}\nhk_fullscreen={}\nhk_area={}\nhk_window={}\nhk_live_draw={}\ndark_mode={}\naccent_color_pos={:.3}\ndraw_color_pos={:.3}\ndraw_thickness={:.2}\nsnap_angle_deg={}\nruler_unit={}\nruler_decimals={}\ntext_font={}\ntoolbar_layout={}\nlast_tool={}\n",
             self.language.code(),
+            self.translate_lang.code(),
             sanitize_path_for_line(&self.save_dir),
             self.hk_fullscreen.serialize(),
             self.hk_area.serialize(),
             self.hk_window.serialize(),
             self.hk_live_draw.serialize(),
-            self.bg_color_pos,
+            self.dark_mode,
             self.accent_color_pos,
             self.draw_color_pos,
             self.draw_thickness,
@@ -559,8 +570,9 @@ mod tests {
     fn settings_serialize_parse_roundtrip_and_edge_cases() {
         let s = AppSettings {
             language: Language::Uk,
+            translate_lang: TranslateLang::De,
             save_dir: PathBuf::from("/tmp/shotcraft shots/sub=1"),
-            bg_color_pos: 0.75,
+            dark_mode: false,
             accent_color_pos: 0.125,
             draw_color_pos: 0.5,
             draw_thickness: 12.5,
@@ -574,6 +586,8 @@ mod tests {
         let serialized = s.serialize_to_string();
         let parsed = AppSettings::parse_from_str(&serialized);
         assert_eq!(parsed.language, s.language);
+        assert_eq!(parsed.translate_lang, TranslateLang::De);
+        assert!(!parsed.dark_mode);
         assert_eq!(parsed.save_dir, s.save_dir);
         assert_eq!(parsed.snap_angle_deg, 45);
         assert_eq!(parsed.text_font, TextFont::CourierNew);
@@ -581,11 +595,10 @@ mod tests {
         assert_eq!(parsed.last_tool, Tool::Blur);
         assert!((parsed.draw_thickness - 12.5).abs() < 0.01);
 
-        // NaN, infinity, bare modifier-less hotkeys, duplicate hotkeys, CRLF
+        // NaN, infinity, bare modifier-less hotkeys, duplicate hotkeys, CRLF, legacy key ignored
         let edge = AppSettings::parse_from_str(
             "unknown_key=123\r\nbg_color_pos=NaN\r\naccent_color_pos=inf\r\ndraw_thickness=999.0\r\nsnap_angle_deg=0\r\nsave_dir=   \r\nhk_fullscreen=0,0,0,0,A\r\nhk_area=0,1,1,0,1\r\nbad_line\r\n",
         );
-        assert_eq!(edge.bg_color_pos, AppSettings::default().bg_color_pos);
         assert_eq!(edge.accent_color_pos, AppSettings::default().accent_color_pos);
         assert_eq!(edge.draw_thickness, 20.0);
         assert_eq!(edge.snap_angle_deg, 1);
@@ -643,15 +656,21 @@ mod tests {
         let mut parsed: AppSettings = serde_json::from_str(partial_json).unwrap();
         parsed.sanitize();
         assert_eq!(parsed.language, Language::Uk);
+        assert_eq!(parsed.translate_lang, TranslateLang::En);
         assert_eq!(parsed.export_format, ExportFormat::Webp);
         assert_eq!(parsed.jpeg_quality, 90);
         assert_eq!(parsed.ruler_unit, RulerUnit::Px);
         assert_eq!(parsed.ruler_decimals, 1);
         assert_eq!(parsed.schema_version, 1);
+        assert!(parsed.dark_mode);
 
+        parsed.dark_mode = false;
+        parsed.translate_lang = TranslateLang::Uk;
         let full_json = serde_json::to_string_pretty(&parsed).unwrap();
         let roundtrip: AppSettings = serde_json::from_str(&full_json).unwrap();
         assert_eq!(roundtrip, parsed);
+        assert!(!roundtrip.dark_mode);
+        assert_eq!(roundtrip.translate_lang, TranslateLang::Uk);
 
         let mut clamped: AppSettings = serde_json::from_str(r#"{"ruler_decimals":99}"#).unwrap();
         clamped.sanitize();

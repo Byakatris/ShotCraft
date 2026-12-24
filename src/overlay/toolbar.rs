@@ -5,13 +5,14 @@ use crate::annotations::{
 };
 use crate::icons;
 use crate::material::{
-    draw_m3_panel, draw_rounded_texture_uv, m3_action_button, m3_color_slider,
+    button_press_hold, draw_m3_panel, draw_rounded_texture_uv, m3_action_button, m3_color_slider,
     m3_color_slider_vertical, m3_size_slider, m3_size_slider_vertical, m3_tool_button,
-    spring_animate, spring_init_if_missing, with_alpha, ThemeColors,
+    morph_radius, spring_animate, spring_init_if_missing, spring_stretch_scale, with_alpha,
+    ThemeColors,
 };
 use crate::settings::{Strings, TextFont, ToolbarLayout};
 
-use super::{DragAction, OverlayOutcome, OverlayShared};
+use super::{DragAction, OverlayOutcome, OverlayShared, TranslationPopupState};
 
 pub(super) struct PendingEditorMetrics {
     pub(super) box_w: f32,
@@ -57,7 +58,7 @@ enum ToolIconKind {
     Static(fn(&egui::Painter, Rect, Color32)),
     Mod(fn(&egui::Painter, Rect, Color32, bool)),
 }
-type ToolEntry<'a> = (Tool, &'a str, &'a str, ToolIconKind);
+type ToolEntry = (Tool, &'static str, &'static str, ToolIconKind);
 
 pub(super) fn draw_text_callout_preview(
     painter: &egui::Painter,
@@ -116,13 +117,7 @@ pub(super) fn draw_text_callout_preview(
             painter.rect_filled(
                 bg_local,
                 8.0,
-                Color32::from_rgba_unmultiplied(14, 18, 28, 210),
-            );
-            painter.rect_stroke(
-                bg_local,
-                8.0,
-                Stroke::new(1.0_f32, Color32::from_white_alpha(38)),
-                egui::StrokeKind::Middle,
+                with_alpha(shared.theme.surface, 224),
             );
         }
         if let Some(target) = pending.arrow_to {
@@ -184,7 +179,7 @@ pub(super) fn draw_inline_text_editor(
 
     let edit_font_id = egui::FontId::new(
         font_size * view_scale,
-        egui::FontFamily::Name(edit_font.egui_family().into()),
+        crate::annotations::paint::resolve_text_font_family(ctx, edit_font),
     );
     let wrap_limit = orig_wrap.unwrap_or(EDITOR_MAX_WRAP_W).max(24.0) * view_scale;
 
@@ -354,28 +349,19 @@ pub(super) fn draw_floating_toolbar(
                 .rect_filled(grip_pill, CornerRadius::same(2), grip_col);
 
             let t = Strings::for_lang(shared.lang);
-            let tip_pen = Strings::with_mod(t.tool_pen);
-            let tip_marker = Strings::with_mod(t.tool_marker);
-            let tip_line = Strings::with_mod(t.tool_line);
-            let tip_arrow = Strings::with_mod(t.tool_arrow);
-            let tip_ellipse = Strings::with_mod(t.tool_ellipse);
-            let tip_rect = Strings::with_mod(t.tool_rect);
-            let tip_blur = Strings::with_mod(t.tool_blur);
-            let tip_ruler = Strings::with_mod(t.tool_ruler);
-
-            let tools: Vec<ToolEntry<'_>> = vec![
+            let tools: [ToolEntry; 12] = [
                 (Tool::Move, "t_move", t.tool_move, ToolIconKind::Static(icons::draw_move_icon)),
-                (Tool::Pen, "t_pen", &tip_pen, ToolIconKind::Mod(icons::draw_pen_icon)),
-                (Tool::Marker, "t_marker", &tip_marker, ToolIconKind::Mod(icons::draw_marker_icon)),
-                (Tool::Line, "t_line", &tip_line, ToolIconKind::Mod(icons::draw_line_icon)),
-                (Tool::Arrow, "t_arrow", &tip_arrow, ToolIconKind::Mod(icons::draw_arrow_icon)),
+                (Tool::Pen, "t_pen", t.tool_pen, ToolIconKind::Mod(icons::draw_pen_icon)),
+                (Tool::Marker, "t_marker", t.tool_marker, ToolIconKind::Mod(icons::draw_marker_icon)),
+                (Tool::Line, "t_line", t.tool_line, ToolIconKind::Mod(icons::draw_line_icon)),
+                (Tool::Arrow, "t_arrow", t.tool_arrow, ToolIconKind::Mod(icons::draw_arrow_icon)),
                 (Tool::Text, "t_text", t.tool_text, ToolIconKind::Static(icons::draw_text_icon)),
-                (Tool::Ellipse, "t_ellipse", &tip_ellipse, ToolIconKind::Mod(icons::draw_ellipse_icon)),
-                (Tool::Rect, "t_rect", &tip_rect, ToolIconKind::Mod(icons::draw_rect_icon)),
+                (Tool::Ellipse, "t_ellipse", t.tool_ellipse, ToolIconKind::Mod(icons::draw_ellipse_icon)),
+                (Tool::Rect, "t_rect", t.tool_rect, ToolIconKind::Mod(icons::draw_rect_icon)),
                 (Tool::Step, "t_step", t.tool_step, ToolIconKind::Static(icons::draw_step_icon)),
-                (Tool::Blur, "t_blur", &tip_blur, ToolIconKind::Mod(icons::draw_blur_icon)),
+                (Tool::Blur, "t_blur", t.tool_blur, ToolIconKind::Mod(icons::draw_blur_icon)),
                 (Tool::Ocr, "t_ocr", t.tool_ocr, ToolIconKind::Static(icons::draw_ocr_icon)),
-                (Tool::Ruler, "t_ruler", &tip_ruler, ToolIconKind::Mod(icons::draw_ruler_icon)),
+                (Tool::Ruler, "t_ruler", t.tool_ruler, ToolIconKind::Mod(icons::draw_ruler_icon)),
             ];
 
             let prev_color_pos = shared.tools.color_pos;
@@ -410,7 +396,7 @@ pub(super) fn draw_floating_toolbar(
                         );
 
                         let sep_x = bar_rect.left() + 51.0;
-                        let sep_col = with_alpha(shared.theme.accent, 120);
+                        let sep_col = with_alpha(shared.theme.outline, 100);
                         ui.painter().line_segment(
                             [
                                 Pos2::new(sep_x, bar_rect.top() + grip_pad + 10.0),
@@ -477,7 +463,7 @@ pub(super) fn draw_floating_toolbar(
 
                             ui.add_space(4.0);
                             let sep_y = ui.cursor().top();
-                            let sep_col = with_alpha(shared.theme.accent, 120);
+                            let sep_col = with_alpha(shared.theme.outline, 100);
                             ui.painter().line_segment(
                                 [
                                     Pos2::new(bar_rect.left() + grip_pad + pad_x, sep_y),
@@ -588,19 +574,19 @@ fn render_tool_and_action_buttons(
     btn_sz: Vec2,
     vertical_bar: bool,
     cmd_held: bool,
-    tools: &[ToolEntry<'_>],
+    tools: &[ToolEntry; 12],
     t: &Strings,
     shared: &mut OverlayShared,
     outcome: &mut Option<OverlayOutcome>,
 ) {
-    for &(tool, id_salt, tip, icon_kind) in tools {
+    for &(tool, id_salt, tip_template, icon_kind) in tools {
         let resp = match icon_kind {
             ToolIconKind::Static(draw_fn) => m3_tool_button(
                 ui,
                 id_salt,
                 btn_sz,
                 shared.tools.active_tool == tool,
-                tip,
+                tip_template,
                 &shared.theme,
                 draw_fn,
             ),
@@ -609,7 +595,7 @@ fn render_tool_and_action_buttons(
                 id_salt,
                 btn_sz,
                 shared.tools.active_tool == tool,
-                tip,
+                tip_template,
                 &shared.theme,
                 |p, r, c| draw_fn(p, r, c, cmd_held),
             ),
@@ -617,6 +603,9 @@ fn render_tool_and_action_buttons(
         if resp.clicked() {
             shared.commit_pending_text();
             shared.cancel_pending_ruler_cal();
+            if tool != shared.tools.active_tool {
+                shared.close_translation_popup();
+            }
             shared.tools.active_tool = tool;
             if tool == Tool::Ocr {
                 shared.ocr.error = None;
@@ -635,17 +624,17 @@ fn render_tool_and_action_buttons(
     let tip_copy = Strings::with_mod(t.act_copy);
     let tip_save = Strings::with_mod(t.act_save);
 
-    if m3_action_button(ui, btn_sz, false, &tip_undo, &shared.theme, icons::draw_undo_icon)
+    if m3_action_button(ui, btn_sz, &tip_undo, &shared.theme, icons::draw_undo_icon)
         .clicked()
     {
         shared.undo();
     }
-    if m3_action_button(ui, btn_sz, false, &tip_redo, &shared.theme, icons::draw_redo_icon)
+    if m3_action_button(ui, btn_sz, &tip_redo, &shared.theme, icons::draw_redo_icon)
         .clicked()
     {
         shared.redo();
     }
-    if m3_action_button(ui, btn_sz, true, &tip_copy, &shared.theme, icons::draw_copy_icon).clicked()
+    if m3_action_button(ui, btn_sz, &tip_copy, &shared.theme, icons::draw_copy_icon).clicked()
     {
         if shared.live_draw {
             *outcome = Some(OverlayOutcome::LiveCopy);
@@ -653,7 +642,7 @@ fn render_tool_and_action_buttons(
             *outcome = Some(OverlayOutcome::CopyAndClose);
         }
     }
-    if m3_action_button(ui, btn_sz, false, &tip_save, &shared.theme, icons::draw_save_icon)
+    if m3_action_button(ui, btn_sz, &tip_save, &shared.theme, icons::draw_save_icon)
         .clicked()
     {
         if shared.live_draw {
@@ -665,7 +654,6 @@ fn render_tool_and_action_buttons(
     if m3_action_button(
         ui,
         btn_sz,
-        false,
         t.act_close,
         &shared.theme,
         icons::draw_close_icon,
@@ -691,20 +679,17 @@ pub(super) fn draw_error_banner(
         .fixed_pos(pos)
         .order(egui::Order::Tooltip)
         .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(138, 28, 36))
-                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(255, 130, 130)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(14, 8))
-                .show(ui, |ui| {
-                    ui.set_max_width(w);
-                    ui.label(
-                        egui::RichText::new(msg)
-                            .size(13.0)
-                            .color(Color32::WHITE)
-                            .strong(),
-                    );
-                });
+            let r = Rect::from_min_size(pos, Vec2::new(w, 34.0));
+            draw_m3_panel(ui.painter(), r, r.height() * 0.5, &shared.theme);
+            ui.painter()
+                .with_clip_rect(r.shrink2(Vec2::new(14.0, 0.0)))
+                .text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    egui::FontId::proportional(13.0),
+                    shared.theme.error,
+                );
         });
 }
 
@@ -727,7 +712,7 @@ pub(super) fn draw_ocr_floating_ui(
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
                 let r = Rect::from_min_size(pos, Vec2::new(w, 34.0));
-                draw_m3_panel(ui.painter(), r, 10.0, &shared.theme);
+                draw_m3_panel(ui.painter(), r, r.height() * 0.5, &shared.theme);
                 ui.painter().text(
                     r.center(),
                     egui::Align2::CENTER_CENTER,
@@ -765,7 +750,7 @@ pub(super) fn draw_ocr_floating_ui(
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let r = Rect::from_min_size(pos, Vec2::new(w, 30.0));
-                draw_m3_panel(ui.painter(), r, 9.0, &shared.theme);
+                draw_m3_panel(ui.painter(), r, r.height() * 0.5, &shared.theme);
                 ui.painter().text(
                     r.center(),
                     egui::Align2::CENTER_CENTER,
@@ -790,7 +775,7 @@ pub(super) fn draw_ocr_floating_ui(
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let r = Rect::from_min_size(pos, Vec2::new(w, 30.0));
-                draw_m3_panel(ui.painter(), r, 9.0, &shared.theme);
+                draw_m3_panel(ui.painter(), r, r.height() * 0.5, &shared.theme);
                 ui.painter().text(
                     r.center(),
                     egui::Align2::CENTER_CENTER,
@@ -802,39 +787,124 @@ pub(super) fn draw_ocr_floating_ui(
         return;
     }
 
+    if shared.ocr.translation_popup.is_some() {
+        draw_translation_popup(ctx, shared, sel_local, local_rect, toolbar_rect, global_to_local);
+        return;
+    }
+
     let selected = shared.selected_ocr_text();
     if selected.is_empty() {
         return;
     }
 
-    let label = t.ocr_copy_text;
-    let w = (label.chars().count() as f32 * 7.6 + 32.0).clamp(120.0, 260.0);
+    let copy_label = t.ocr_copy_text;
+    let translate_label = t.ocr_translate;
+    let font_id = egui::FontId::proportional(13.0);
+    let (copy_w, translate_w) = ctx.fonts(|f| {
+        let cw = f
+            .layout_no_wrap(copy_label.to_string(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x;
+        let tw = f
+            .layout_no_wrap(translate_label.to_string(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x;
+        ((cw + 28.0).max(96.0), (tw + 28.0).max(96.0))
+    });
+    let btn_gap = 8.0;
     let h = 32.0;
+    let total_w = copy_w + btn_gap + translate_w;
     let min_x = 12.0;
-    let max_x = (local_rect.max.x - w - 12.0).max(12.0);
+    let max_x = (local_rect.max.x - total_w - 12.0).max(12.0);
     let min_y = 12.0;
     let max_y = (local_rect.max.y - h - 12.0).max(12.0);
 
-    let sel_union = if let (Some(a), Some(b)) = (shared.ocr.sel_anchor, shared.ocr.sel_focus) {
-        let mut u: Option<Rect> = None;
-        for hr in crate::ocr::selection_highlight_rects(&shared.ocr.lines, a, b) {
-            let lr = Rect::from_min_max(global_to_local(hr.min), global_to_local(hr.max));
-            if local_rect.intersects(lr) {
-                u = Some(match u {
-                    Some(prev) => prev.union(lr),
-                    None => lr,
-                });
+    let sel_local_union =
+        if let (Some(a), Some(b)) = (shared.ocr.sel_anchor, shared.ocr.sel_focus) {
+            let mut ul: Option<Rect> = None;
+            for hr in crate::ocr::selection_highlight_rects(&shared.ocr.lines, a, b) {
+                let lr = Rect::from_min_max(global_to_local(hr.min), global_to_local(hr.max));
+                if local_rect.intersects(lr) {
+                    ul = Some(match ul {
+                        Some(prev) => prev.union(lr),
+                        None => lr,
+                    });
+                }
             }
-        }
-        u
-    } else {
-        None
-    };
+            ul
+        } else {
+            None
+        };
 
-    let anchor_x = sel_union.map_or(sel_local.center().x, |u| u.center().x);
+    let pos = position_ocr_popup(
+        Vec2::new(total_w, h),
+        sel_local_union,
+        sel_local,
+        toolbar_rect,
+        min_x,
+        max_x,
+        min_y,
+        max_y,
+    );
+
+    let mut copy_clicked = false;
+    let mut translate_clicked = false;
+    egui::Area::new(egui::Id::new("ocr_copy_text_pill"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let copy_rect = Rect::from_min_size(pos, Vec2::new(copy_w, h));
+            let tr_rect = Rect::from_min_size(
+                Pos2::new(copy_rect.right() + btn_gap, pos.y),
+                Vec2::new(translate_w, h),
+            );
+            copy_clicked = draw_ocr_floating_pill_btn(
+                ctx,
+                ui,
+                egui::Id::new("ocr_copy_text_btn"),
+                copy_rect,
+                copy_label,
+                13.0,
+                true,
+                &shared.theme,
+            );
+            translate_clicked = draw_ocr_floating_pill_btn(
+                ctx,
+                ui,
+                egui::Id::new("ocr_translate_text_btn"),
+                tr_rect,
+                translate_label,
+                13.0,
+                true,
+                &shared.theme,
+            );
+        });
+    if copy_clicked {
+        shared.copy_selected_ocr_text();
+        ctx.request_repaint();
+    } else if translate_clicked {
+        shared.start_translation_for_current_selection();
+        ctx.request_repaint();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn position_ocr_popup(
+    size: Vec2,
+    anchor_local: Option<Rect>,
+    sel_local: Rect,
+    toolbar_rect: Option<Rect>,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Pos2 {
+    let w = size.x;
+    let h = size.y;
+    let anchor_x = anchor_local.map_or(sel_local.center().x, |u| u.center().x);
     let cand_x = (anchor_x - w * 0.5).clamp(min_x, max_x);
     let mut candidates = Vec::with_capacity(4);
-    if let Some(u) = sel_union {
+    if let Some(u) = anchor_local {
         candidates.push(Pos2::new(cand_x, (u.bottom() + 10.0).clamp(min_y, max_y)));
         candidates.push(Pos2::new(cand_x, (u.top() - h - 10.0).clamp(min_y, max_y)));
     }
@@ -846,10 +916,10 @@ pub(super) fn draw_ocr_floating_ui(
         (sel_local.center().x - w * 0.5).clamp(min_x, max_x),
         (sel_local.top() + 12.0).clamp(min_y, max_y),
     ));
-    let pos = candidates
+    candidates
         .into_iter()
         .find(|&p| {
-            let r = Rect::from_min_size(p, Vec2::new(w, h));
+            let r = Rect::from_min_size(p, size);
             toolbar_rect.is_none_or(|tb| !tb.expand(6.0).intersects(r))
         })
         .unwrap_or_else(|| {
@@ -864,34 +934,385 @@ pub(super) fn draw_ocr_floating_ui(
                 },
             );
             Pos2::new(cand_x, fallback_y)
-        });
-    let mut clicked = false;
-    egui::Area::new(egui::Id::new("ocr_copy_text_pill"))
-        .fixed_pos(pos)
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ocr_floating_pill_btn(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: Rect,
+    label: &str,
+    font_size: f32,
+    with_panel_shadow: bool,
+    theme: &ThemeColors,
+) -> bool {
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    let hovered = resp.hovered();
+    let clicked = resp.clicked();
+    let pressed = button_press_hold(ctx, id, resp.is_pointer_button_down_on(), clicked);
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let stretch = spring_stretch_scale(ctx, id, hovered, pressed);
+    let draw_rect = Rect::from_center_size(
+        rect.center(),
+        Vec2::new(rect.width() * stretch.x, rect.height() * stretch.y),
+    );
+    let radius = morph_radius(ctx, id, draw_rect.height(), pressed);
+
+    if with_panel_shadow {
+        draw_m3_panel(ui.painter(), draw_rect, radius, theme);
+        if pressed {
+            ui.painter().rect_filled(draw_rect, radius, theme.accent);
+        } else if hovered {
+            ui.painter()
+                .rect_filled(draw_rect, radius, with_alpha(theme.accent, 34));
+        }
+    } else {
+        let bg = if pressed {
+            theme.accent
+        } else if hovered {
+            theme.hover_container()
+        } else {
+            theme.surface_container_high
+        };
+        ui.painter().rect_filled(draw_rect, radius, bg);
+    }
+
+    let text_col = if pressed {
+        theme.on_accent
+    } else if with_panel_shadow || hovered {
+        theme.accent
+    } else {
+        theme.on_surface
+    };
+    ui.painter().text(
+        draw_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(font_size),
+        text_col,
+    );
+    clicked
+}
+
+fn draw_translation_popup(
+    ctx: &egui::Context,
+    shared: &mut OverlayShared,
+    sel_local: Rect,
+    local_rect: Rect,
+    toolbar_rect: Option<Rect>,
+    global_to_local: &dyn Fn(Pos2) -> Pos2,
+) {
+    let t = Strings::for_lang(shared.lang);
+    let (anchor_global, just_opened, src_lang, target_code, body_text, is_loading, is_ready, is_error) = {
+        let Some(popup) = &shared.ocr.translation_popup else {
+            return;
+        };
+        let target_code = shared.translate_lang.short_code();
+        match &popup.state {
+            TranslationPopupState::Loading => (
+                popup.anchor_global,
+                popup.just_opened,
+                None,
+                target_code,
+                t.ocr_translating.to_string(),
+                true,
+                false,
+                false,
+            ),
+            TranslationPopupState::Ready(res) => {
+                let src = res
+                    .detected_lang
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                (
+                    popup.anchor_global,
+                    popup.just_opened,
+                    src,
+                    res.target_lang.short_code(),
+                    res.translated_text.clone(),
+                    false,
+                    true,
+                    false,
+                )
+            }
+            TranslationPopupState::Error(err) => (
+                popup.anchor_global,
+                popup.just_opened,
+                None,
+                target_code,
+                format!("{}: {err}", t.ocr_translate_failed),
+                false,
+                false,
+                true,
+            ),
+        }
+    };
+
+    let pad_x = 12.0;
+    let pad_y = 10.0;
+    let header_h = 24.0;
+    let tile_pad_x = 10.0;
+    let tile_pad_y = 8.0;
+    let btn_gap = 8.0;
+    let copy_label = t.ocr_copy_translation;
+    let save_label = t.ocr_replace_text;
+    let btn_font = egui::FontId::proportional(12.5);
+    let (mut copy_w, mut replace_w) = ctx.fonts(|f| {
+        let cw = f
+            .layout_no_wrap(copy_label.to_string(), btn_font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        let rw = f
+            .layout_no_wrap(save_label.to_string(), btn_font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        ((cw + 24.0).max(88.0), (rw + 24.0).max(88.0))
+    });
+    let card_w = 320.0_f32
+        .max(copy_w + btn_gap + replace_w + pad_x * 2.0)
+        .clamp(300.0, 380.0)
+        .min((local_rect.width() - 24.0).max(220.0));
+    let avail_footer_w = (card_w - pad_x * 2.0 - btn_gap).max(120.0);
+    if copy_w + replace_w > avail_footer_w {
+        let sc = avail_footer_w / (copy_w + replace_w);
+        copy_w *= sc;
+        replace_w *= sc;
+    }
+    let inner_text_w = (card_w - pad_x * 2.0 - tile_pad_x * 2.0).max(120.0);
+    let body_font = egui::FontId::proportional(13.5);
+    let text_h = ctx.fonts(|f| {
+        let job = egui::text::LayoutJob::simple(
+            body_text.clone(),
+            body_font.clone(),
+            Color32::WHITE,
+            inner_text_w,
+        );
+        f.layout_job(job).size().y
+    });
+    let max_scroll_h = if is_ready { 142.0 } else { 112.0 };
+    let tile_h = (text_h + tile_pad_y * 2.0 + 4.0).clamp(40.0, max_scroll_h + tile_pad_y * 2.0);
+    let footer_part = if is_ready { 8.0 + 28.0 } else { 0.0 };
+    let card_h = (pad_y * 2.0 + header_h + 6.0 + tile_h + footer_part).min(240.0);
+    let actual_tile_h = (card_h - pad_y * 2.0 - header_h - 6.0 - footer_part).max(36.0);
+
+    let anchor_local = Rect::from_min_max(
+        global_to_local(anchor_global.min),
+        global_to_local(anchor_global.max),
+    );
+    let min_x = 12.0;
+    let max_x = (local_rect.max.x - card_w - 12.0).max(12.0);
+    let min_y = 12.0;
+    let max_y = (local_rect.max.y - card_h - 12.0).max(12.0);
+    let pos = position_ocr_popup(
+        Vec2::new(card_w, card_h),
+        Some(anchor_local),
+        sel_local,
+        toolbar_rect,
+        min_x,
+        max_x,
+        min_y,
+        max_y,
+    );
+    let card_rect = Rect::from_min_size(Pos2::new(pos.x.round(), pos.y.round()), Vec2::new(card_w, card_h));
+
+    let mut close_clicked = false;
+    let mut copy_clicked = false;
+    let mut replace_clicked = false;
+
+    if let Some(popup) = &mut shared.ocr.translation_popup {
+        popup.just_opened = false;
+    }
+
+    egui::Area::new(egui::Id::new("ocr_translation_popup"))
+        .fixed_pos(card_rect.min)
+        .constrain(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            let r = Rect::from_min_size(pos, Vec2::new(w, h));
-            let resp = ui.interact(r, egui::Id::new("ocr_copy_text_btn"), egui::Sense::click());
-            draw_m3_panel(ui.painter(), r, 10.0, &shared.theme);
-            if resp.hovered() {
-                ui.painter().rect_filled(
-                    r.shrink(1.0),
-                    CornerRadius::same(9),
-                    with_alpha(shared.theme.accent, 36),
-                );
+            draw_m3_panel(ui.painter(), card_rect, 16.0, &shared.theme);
+
+            // Header row
+            let header_rect = Rect::from_min_size(
+                Pos2::new(card_rect.left() + pad_x, card_rect.top() + pad_y),
+                Vec2::new(card_w - pad_x * 2.0, header_h),
+            );
+            let hdr_col = if is_error {
+                shared.theme.error
+            } else {
+                shared.theme.accent
+            };
+            let hdr_font = egui::FontId::proportional(12.0);
+            let mut hx = header_rect.left() + 2.0;
+            let hy = header_rect.center().y;
+            if let Some(src) = &src_lang {
+                let src_g = ui
+                    .painter()
+                    .layout_no_wrap(src.clone(), hdr_font.clone(), hdr_col);
+                let sw = src_g.size().x;
+                let sh = src_g.size().y;
+                ui.painter().galley(Pos2::new(hx, hy - sh * 0.5), src_g, hdr_col);
+                hx += sw + 4.0;
+            }
+            icons::draw_arrow_right_small_icon(
+                ui.painter(),
+                Rect::from_center_size(Pos2::new(hx + 6.0, hy), Vec2::splat(12.0)),
+                hdr_col,
+            );
+            hx += 16.0;
+            ui.painter().text(
+                Pos2::new(hx, hy),
+                egui::Align2::LEFT_CENTER,
+                target_code,
+                hdr_font,
+                hdr_col,
+            );
+
+            let close_rect = Rect::from_center_size(
+                Pos2::new(header_rect.right() - 12.0, header_rect.center().y),
+                Vec2::splat(24.0),
+            );
+            let close_resp = ui.interact(
+                close_rect,
+                egui::Id::new("ocr_translation_close_btn"),
+                egui::Sense::click(),
+            );
+            let c_hov = close_resp.hovered();
+            let c_press = button_press_hold(
+                ctx,
+                egui::Id::new("ocr_tr_close_morph"),
+                close_resp.is_pointer_button_down_on(),
+                close_resp.clicked(),
+            );
+            if c_hov {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            ui.painter().text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                label,
-                egui::FontId::proportional(13.0),
-                shared.theme.accent,
+            let close_scale = spring_stretch_scale(
+                ctx,
+                egui::Id::new("ocr_tr_close_morph"),
+                c_hov,
+                c_press,
             );
-            clicked = resp.clicked();
+            let close_draw = Rect::from_center_size(
+                close_rect.center(),
+                Vec2::new(
+                    close_rect.width() * close_scale.x,
+                    close_rect.height() * close_scale.y,
+                ),
+            );
+            let c_r = morph_radius(
+                ctx,
+                egui::Id::new("ocr_tr_close_morph"),
+                close_draw.height(),
+                c_press,
+            );
+            let c_bg = if c_press {
+                shared.theme.accent
+            } else if c_hov {
+                shared.theme.hover_container()
+            } else {
+                shared.theme.surface_container_high
+            };
+            ui.painter().rect_filled(close_draw, c_r, c_bg);
+            let icon_col = if c_press {
+                shared.theme.on_accent
+            } else if c_hov {
+                shared.theme.accent
+            } else {
+                with_alpha(shared.theme.on_surface, 200)
+            };
+            icons::draw_close_icon(
+                ui.painter(),
+                Rect::from_center_size(close_draw.center(), Vec2::splat(13.0)),
+                icon_col,
+            );
+            close_clicked = close_resp.clicked();
+
+            // Borderless tonal tile
+            let tile_rect = Rect::from_min_size(
+                Pos2::new(card_rect.left() + pad_x, header_rect.bottom() + 6.0),
+                Vec2::new(card_w - pad_x * 2.0, actual_tile_h),
+            );
+            ui.painter()
+                .rect_filled(tile_rect, CornerRadius::same(10), shared.theme.surface_container_high);
+            let tile_inner = tile_rect.shrink2(Vec2::new(tile_pad_x, tile_pad_y));
+            let text_color = if is_error {
+                shared.theme.error
+            } else if is_loading {
+                with_alpha(shared.theme.on_surface, 175)
+            } else {
+                shared.theme.on_surface
+            };
+            ui.scope_builder(egui::UiBuilder::new().max_rect(tile_inner), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("ocr_translation_scroll")
+                    .max_height(tile_inner.height().max(20.0))
+                    .show(ui, |ui| {
+                        ui.set_width(tile_inner.width());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&body_text)
+                                    .font(body_font.clone())
+                                    .color(text_color),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+
+            // Footer Copy & Replace pill buttons when Ready
+            if is_ready {
+                let btn_y = tile_rect.bottom() + 8.0;
+                let replace_rect = Rect::from_min_size(
+                    Pos2::new(tile_rect.right() - replace_w, btn_y),
+                    Vec2::new(replace_w, 28.0),
+                );
+                let copy_rect = Rect::from_min_size(
+                    Pos2::new(replace_rect.left() - btn_gap - copy_w, btn_y),
+                    Vec2::new(copy_w, 28.0),
+                );
+                copy_clicked = draw_ocr_floating_pill_btn(
+                    ctx,
+                    ui,
+                    egui::Id::new("ocr_translation_copy_btn"),
+                    copy_rect,
+                    copy_label,
+                    12.5,
+                    false,
+                    &shared.theme,
+                );
+                replace_clicked = draw_ocr_floating_pill_btn(
+                    ctx,
+                    ui,
+                    egui::Id::new("ocr_translation_replace_btn"),
+                    replace_rect,
+                    save_label,
+                    12.5,
+                    false,
+                    &shared.theme,
+                );
+            }
         });
-    if clicked {
-        shared.copy_selected_ocr_text();
+
+    let clicked_outside = !just_opened
+        && ctx.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer.interact_pos().is_some_and(|p| {
+                    !card_rect.contains(p) && toolbar_rect.is_none_or(|tb| !tb.contains(p))
+                })
+        });
+
+    if close_clicked || clicked_outside {
+        shared.close_translation_popup();
+        ctx.request_repaint();
+    } else if copy_clicked {
+        shared.copy_translation_text();
+        ctx.request_repaint();
+    } else if replace_clicked {
+        shared.apply_translation_replacement();
         ctx.request_repaint();
     }
 }
@@ -939,7 +1360,7 @@ pub(super) fn draw_ruler_calibration_popup(
         .constrain(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            draw_m3_panel(ui.painter(), pop_rect, 12.0, &shared.theme);
+            draw_m3_panel(ui.painter(), pop_rect, 16.0, &shared.theme);
             let inner = pop_rect.shrink2(Vec2::new(10.0, 8.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -949,17 +1370,16 @@ pub(super) fn draw_ruler_calibration_popup(
                         .color(with_alpha(shared.theme.on_surface, 190)),
                 );
 
-                let stroke_col = if invalid_input {
-                    Color32::from_rgb(240, 100, 100)
-                } else {
-                    shared.theme.accent
-                };
-                egui::Frame::NONE
+                let frame = egui::Frame::NONE
                     .fill(shared.theme.surface_container_high)
-                    .stroke(Stroke::new(1.3_f32, stroke_col))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(egui::Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 4));
+                let frame = if invalid_input {
+                    frame.stroke(Stroke::new(1.2_f32, shared.theme.error))
+                } else {
+                    frame
+                };
+                frame.show(ui, |ui| {
                         ui.set_width(inner.width() - 16.0);
                         if let Some(cal) = &mut shared.input.pending_ruler_cal {
                             cal.just_opened = false;
@@ -1056,24 +1476,16 @@ pub(super) fn draw_ruler_cal_status_pill(
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             let r = Rect::from_min_size(pos, Vec2::new(w, h));
-            let resp = ui.interact(r, egui::Id::new("ruler_cal_reset_btn"), egui::Sense::click());
-            draw_m3_panel(ui.painter(), r, 9.0, &shared.theme);
-            if resp.hovered() {
-                ui.painter().rect_filled(
-                    r.shrink(1.0),
-                    CornerRadius::same(8),
-                    with_alpha(shared.theme.accent, 34),
-                );
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            ui.painter().text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
+            reset_clicked = draw_ocr_floating_pill_btn(
+                ctx,
+                ui,
+                egui::Id::new("ruler_cal_reset_btn"),
+                r,
                 &label,
-                egui::FontId::proportional(12.0),
-                shared.theme.accent,
+                12.0,
+                true,
+                &shared.theme,
             );
-            reset_clicked = resp.clicked();
         });
     if reset_clicked {
         shared.tools.ruler_calibration = None;
@@ -1082,12 +1494,7 @@ pub(super) fn draw_ruler_cal_status_pill(
 }
 
 fn m3_divider(ui: &mut egui::Ui, theme: &ThemeColors, vertical_bar: bool) {
-    let div_col = egui::Color32::from_rgba_unmultiplied(
-        theme.accent.r(),
-        theme.accent.g(),
-        theme.accent.b(),
-        120,
-    );
+    let div_col = with_alpha(theme.outline, 100);
     if vertical_bar {
         let (div_rect, _) = ui.allocate_exact_size(Vec2::new(24.0, 6.0), egui::Sense::hover());
         ui.painter().line_segment(
@@ -1132,7 +1539,10 @@ pub(super) fn compute_pending_editor_metrics(
             None,
         ),
     };
-    let font_id = egui::FontId::new(font_size, egui::FontFamily::Name(edit_font.egui_family().into()));
+    let font_id = egui::FontId::new(
+        font_size,
+        crate::annotations::paint::resolve_text_font_family(ctx, edit_font),
+    );
     let wrap_limit = orig_wrap.unwrap_or(EDITOR_MAX_WRAP_W).max(24.0);
     let (galley_sz, row_h) = ctx.fonts(|f| {
         let job = egui::text::LayoutJob::simple(

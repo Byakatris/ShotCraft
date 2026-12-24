@@ -14,7 +14,7 @@ use super::icon_filter::filter_icon_hallucinations;
 use super::preprocess::{
     invert_rgba, merge_with_consensus, prepare_grayscale_detail, sampled_mean_luma,
 };
-use super::{prioritized_ocr_languages, NormalizedLine, NormalizedWord};
+use super::{prioritized_ocr_languages, NormalizedLine, NormalizedWord, TextOrientation};
 
 #[repr(C)]
 struct CGImage {
@@ -118,6 +118,34 @@ fn vision_rect_to_norm(r: CGRect) -> [f32; 4] {
         x1.clamp(0.0, 1.0),
         y1.clamp(0.0, 1.0),
     ]
+}
+
+unsafe fn vision_observation_orientation(obs: *mut AnyObject) -> TextOrientation {
+    let tl_sel = sel!(topLeft);
+    let tr_sel = sel!(topRight);
+    // SAFETY: `obs` is a `VNRecognizedTextObservation` (subclass of `VNRectangleObservation` / `VNDetectedObjectObservation`).
+    unsafe {
+        let has_tl: bool = msg_send![obs, respondsToSelector: tl_sel];
+        let has_tr: bool = msg_send![obs, respondsToSelector: tr_sel];
+        if !has_tl || !has_tr {
+            return TextOrientation::Deg0;
+        }
+        let tl: CGPoint = msg_send![obs, topLeft];
+        let tr: CGPoint = msg_send![obs, topRight];
+        let dx = tr.x - tl.x;
+        let dy = tr.y - tl.y;
+        if dx.abs() >= dy.abs() {
+            if dx >= 0.0 {
+                TextOrientation::Deg0
+            } else {
+                TextOrientation::Deg180
+            }
+        } else if dy <= 0.0 {
+            TextOrientation::Deg90
+        } else {
+            TextOrientation::Deg270
+        }
+    }
 }
 
 unsafe fn nsstring_to_rust(ns_str: *mut AnyObject) -> String {
@@ -363,6 +391,7 @@ fn run_vision_pass_bytes(
                     continue;
                 }
                 let line_bbox: CGRect = msg_send![obs, boundingBox];
+                let orientation = vision_observation_orientation(obs);
                 let top_cands: *mut AnyObject = msg_send![obs, topCandidates: 2usize];
                 if top_cands.is_null() {
                     continue;
@@ -442,6 +471,7 @@ fn run_vision_pass_bytes(
                     text,
                     norm_rect: vision_rect_to_norm(line_bbox),
                     words,
+                    orientation,
                 });
             }
 
@@ -514,7 +544,7 @@ pub(super) fn recognize_normalized(
                 &langs,
                 0.007,
                 true,
-                true,
+                false,
                 0b1,
             )
         });

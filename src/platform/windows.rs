@@ -28,8 +28,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
-    DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
@@ -1117,7 +1118,41 @@ unsafe fn alloc_global_bytes(data: &[u8]) -> Result<HGLOBAL, String> {
 
 pub(super) fn hide_window_immediately(_raw_handle: RawWindowHandle) {}
 
-pub(super) fn configure_settings_window(_raw_handle: RawWindowHandle, _titlebar_rgb: (u8, u8, u8)) {}
+pub(super) fn configure_settings_window(
+    raw_handle: RawWindowHandle,
+    titlebar_rgb: (u8, u8, u8),
+    is_dark: bool,
+) {
+    update_settings_window_theme(raw_handle, titlebar_rgb, is_dark);
+}
+
+pub(super) fn update_settings_window_theme(
+    raw_handle: RawWindowHandle,
+    titlebar_rgb: (u8, u8, u8),
+    is_dark: bool,
+) {
+    if let RawWindowHandle::Win32(win32) = raw_handle {
+        let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+        let dark_val: i32 = i32::from(is_dark);
+        let (r, g, b) = titlebar_rgb;
+        let colorref: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+        // SAFETY: `hwnd` is a valid top-level window handle; attribute pointers match Win32 DWM DWORD sizes.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark_val).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                (&raw const colorref).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
 
 pub(super) fn resize_window_anchored_top(
     _raw_handle: RawWindowHandle,
@@ -1228,7 +1263,18 @@ pub(super) fn copy_image_windows_multi_format(img: &RgbaImage) -> Result<(), Str
         }
     });
 
-    let h_dib = dib_res?;
+    let h_dib = match dib_res {
+        Ok(h) => h,
+        Err(e) => {
+            if let Ok(Some(addr)) = png_res {
+                // SAFETY: `png_res` holds an unowned `HGLOBAL` allocated above.
+                unsafe {
+                    let _ = GlobalFree(Some(HGLOBAL(addr as *mut c_void)));
+                }
+            }
+            return Err(e);
+        }
+    };
     let h_png_opt = match png_res {
         Ok(addr) => addr.map(|a| HGLOBAL(a as *mut c_void)),
         Err(e) => {

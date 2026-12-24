@@ -1594,3 +1594,148 @@ fn paint_ruler_works_with_base_proportional_fonts_only() {
     let clipped = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
     assert!(!clipped.is_empty());
 }
+
+#[test]
+fn sample_text_replacement_colors_handles_light_dark_and_red_with_grid_noise() {
+    // 1. Light bg with dark text and thin blue border noise in the outer ring
+    let mut light_img = RgbaImage::from_pixel(120, 60, Rgba([242, 240, 236, 255]));
+    for x in 0..120u32 {
+        light_img.put_pixel(x, 18, Rgba([40, 110, 220, 255])); // thin blue CAD line
+    }
+    for y in 26..36u32 {
+        for x in 30..80u32 {
+            if (x + y) % 3 == 0 {
+                light_img.put_pixel(x, y, Rgba([24, 24, 28, 255]));
+            }
+        }
+    }
+    let cr = [Rect::from_min_max(Pos2::new(20.0, 20.0), Pos2::new(90.0, 42.0))];
+    let (bg, fg) = sample_text_replacement_colors(
+        &light_img,
+        Pos2::ZERO,
+        1.0,
+        &cr,
+        Color32::BLACK,
+        Color32::WHITE,
+    );
+    assert_eq!(bg, Color32::from_rgb(242, 240, 236));
+    assert!(fg.r() < 60 && fg.g() < 60 && fg.b() < 60, "expected dark fg, got {fg:?}");
+
+    // 2. Dark bg with light text
+    let mut dark_img = RgbaImage::from_pixel(120, 60, Rgba([24, 26, 32, 255]));
+    for y in 25..37u32 {
+        for x in 25..85u32 {
+            if x % 2 == 0 {
+                dark_img.put_pixel(x, y, Rgba([238, 240, 244, 255]));
+            }
+        }
+    }
+    let (bg2, fg2) = sample_text_replacement_colors(
+        &dark_img,
+        Pos2::ZERO,
+        1.0,
+        &cr,
+        Color32::WHITE,
+        Color32::BLACK,
+    );
+    assert_eq!(bg2, Color32::from_rgb(24, 26, 32));
+    assert!(fg2.r() > 210 && fg2.g() > 210 && fg2.b() > 210, "expected light fg, got {fg2:?}");
+
+    // 3. White bg with red text
+    let mut red_img = RgbaImage::from_pixel(120, 60, Rgba([255, 255, 255, 255]));
+    for y in 26..36u32 {
+        for x in 28..76u32 {
+            if (x + y) % 2 == 0 {
+                red_img.put_pixel(x, y, Rgba([210, 30, 30, 255]));
+            }
+        }
+    }
+    let (bg3, fg3) = sample_text_replacement_colors(
+        &red_img,
+        Pos2::ZERO,
+        1.0,
+        &cr,
+        Color32::BLACK,
+        Color32::WHITE,
+    );
+    assert_eq!(bg3, Color32::from_rgb(255, 255, 255));
+    assert!(fg3.r() > 180 && fg3.g() < 60 && fg3.b() < 60, "expected red fg, got {fg3:?}");
+}
+
+#[test]
+fn fit_replacement_text_handles_single_and_multiline() {
+    let single = [Rect::from_min_max(Pos2::new(20.0, 30.0), Pos2::new(180.0, 52.0))];
+    let (pos_s, box_s, sz_s) = fit_replacement_text("Hello world", &single, false, TextFont::Roboto);
+    assert!((22.0..=32.0).contains(&sz_s), "expected ink-calibrated size ~25-30 for 22px box, got {sz_s}");
+    assert!(box_s.x >= 160.0);
+    assert!((pos_s.x - 20.0).abs() < 1e-3);
+
+    // Regression: 10px tall OCR box for "Scarica ShotCraft-v0.8.0-test.exe" should match ~10px visual height
+    let tight_10 = [Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(200.0, 30.0))];
+    let (_, tight_box, tight_sz) = fit_replacement_text(
+        "Scarica ShotCraft-v0.8.0-test.exe",
+        &tight_10,
+        false,
+        TextFont::Roboto,
+    );
+    assert!((11.0..=15.0).contains(&tight_sz), "expected size ~13-14 for 10px box, got {tight_sz}");
+    let tight_layout = text_box_and_content_rects(
+        Pos2::ZERO,
+        "Scarica ShotCraft-v0.8.0-test.exe",
+        tight_sz,
+        TextPlacement::LeftTop,
+        TextFont::Roboto,
+        Some(tight_box),
+    );
+    assert!(
+        (tight_layout.content_rect.height() - 10.0).abs() <= 1.8,
+        "expected ink height close to 10px, got {}",
+        tight_layout.content_rect.height()
+    );
+
+    let multi = [
+        Rect::from_min_max(Pos2::new(20.0, 30.0), Pos2::new(140.0, 50.0)),
+        Rect::from_min_max(Pos2::new(20.0, 56.0), Pos2::new(140.0, 76.0)),
+    ];
+    let (pos_m, box_m, sz_m) = fit_replacement_text(
+        "This is a much longer translated paragraph spanning multiple lines inside the box",
+        &multi,
+        false,
+        TextFont::Roboto,
+    );
+    assert!((pos_m.x - 20.0).abs() < 1e-3);
+    assert!(box_m.x >= 120.0);
+    assert!((16.0..=26.0).contains(&sz_m), "expected multi-line size to avoid collapsing tiny, got {sz_m}");
+}
+
+#[test]
+fn render_export_text_replace_covers_old_pixels_and_draws_new_glyphs() {
+    let bg = Rgba([245, 245, 245, 255]);
+    let old_ink = Rgba([20, 20, 200, 255]);
+    let mut src = RgbaImage::from_pixel(260, 100, bg);
+    // Old blue text block to be covered
+    for y in 36..52u32 {
+        for x in 30..150u32 {
+            src.put_pixel(x, y, old_ink);
+        }
+    }
+    let cr = vec![Rect::from_min_max(Pos2::new(30.0, 36.0), Pos2::new(150.0, 52.0))];
+    let (pos, box_size, size) = fit_replacement_text("Привіт", &cr, false, TextFont::Roboto);
+    let ann = Annotation::TextReplace {
+        cover_rects: cr,
+        pos,
+        box_size,
+        text: "Привіт".to_string(),
+        color: Color32::from_rgb(200, 20, 20),
+        bg_color: Color32::from_rgb(245, 245, 245),
+        size,
+        font: TextFont::Roboto,
+    };
+    let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 100.0));
+    let out = render_export(&src, bounds, 1.0, &[ann]);
+
+    let remaining_blue = out.pixels().filter(|p| p[2] > 180 && p[0] < 40).count();
+    let drawn_red = out.pixels().filter(|p| p[0] > 150 && p[1] < 100 && p[2] < 100).count();
+    assert_eq!(remaining_blue, 0, "expected old blue pixels to be covered");
+    assert!(drawn_red > 20, "expected new red glyphs to be drawn, got {drawn_red}");
+}
