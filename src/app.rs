@@ -44,6 +44,8 @@ pub enum AppEvent {
     UpdateInstallFinished(Result<updater::InstallAction, String>),
     TriggerUpdateCheck,
     TriggerUpdateInstall,
+    OpenSettings,
+    ResetSaveDirToDesktop,
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +114,7 @@ pub struct ShotCraftApp {
     pending_live_capture: Option<PendingLiveCapture>,
     update_state: updater::UpdateState,
     available_release: Option<updater::ReleaseInfo>,
+    next_auto_update_check: Option<Instant>,
     hotkeys_suspended: bool,
 }
 
@@ -130,12 +133,63 @@ impl ShotCraftApp {
             pending_live_capture: None,
             update_state: updater::UpdateState::Idle,
             available_release: None,
+            next_auto_update_check: None,
             hotkeys_suspended: false,
         }
     }
 
     fn available_version(&self) -> Option<&str> {
         self.available_release.as_ref().map(|r| r.version.as_str())
+    }
+
+    fn report_capture_error(&self, err: &str) {
+        let t = Strings::for_lang(self.settings.language);
+        #[cfg(target_os = "macos")]
+        {
+            diagnostics::show_action_error_dialog(
+                "capture.permission",
+                t.screen_recording_title,
+                t.screen_recording_body,
+                err,
+                t.screen_recording_open_settings,
+                t.update_close,
+                || {
+                    platform::open_url(
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                    );
+                },
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            diagnostics::notify_error("ShotCraft", &format!("{}: {err}", t.err_capture_failed));
+        }
+    }
+
+    fn report_save_error(&self, err: &str, fallback_img: Option<Arc<image::RgbaImage>>) {
+        let t = Strings::for_lang(self.settings.language);
+        let proxy = self.event_proxy.clone();
+        let fmt = self.settings.export_format;
+        let quality = self.settings.jpeg_quality;
+        let tmpl = self.settings.filename_template.clone();
+        let err_prefix = t.err_save_failed;
+        diagnostics::show_action_error_dialog(
+            "export.save",
+            t.save_failed_title,
+            t.save_failed_body,
+            err,
+            t.save_use_desktop,
+            t.update_close,
+            move || {
+                let desktop = crate::settings::default_desktop_dir();
+                if let Some(img) = fallback_img
+                    && let Err(e2) = save_to_dir_async(img, &desktop, fmt, quality, &tmpl)
+                {
+                    diagnostics::notify_error("ShotCraft", &format!("{err_prefix}: {e2}"));
+                }
+                let _ = proxy.send_event(AppEvent::ResetSaveDirToDesktop);
+            },
+        );
     }
 
     fn sync_update_state(&mut self, state: updater::UpdateState) {
@@ -372,10 +426,7 @@ impl ShotCraftApp {
                             println!("Fullscreen saved: {}", path.display());
                         }
                         Err(e) => {
-                            diagnostics::notify_error(
-                                "ShotCraft",
-                                &format!("{}: {e}", t.err_save_failed),
-                            );
+                            self.report_save_error(&e, Some(Arc::clone(&screen_img)));
                         }
                     }
                 }
@@ -402,7 +453,7 @@ impl ShotCraftApp {
                 }
             }
             Err(e) => {
-                diagnostics::notify_error("ShotCraft", &format!("{}: {e}", t.err_capture_failed));
+                self.report_capture_error(&e);
             }
         }
     }
@@ -467,7 +518,6 @@ impl ShotCraftApp {
         initial_anns: Vec<Annotation>,
         initial_step: u32,
     ) {
-        let t = Strings::for_lang(self.settings.language);
         match capture_all_monitors() {
             Ok(screens) => {
                 let virt = composite_monitors_metadata(&screens);
@@ -486,7 +536,7 @@ impl ShotCraftApp {
                 }
             }
             Err(e) => {
-                diagnostics::notify_error("ShotCraft", &format!("{}: {e}", t.err_capture_failed));
+                self.report_capture_error(&e);
             }
         }
     }
@@ -621,10 +671,34 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         event_loop.set_control_flow(ControlFlow::Wait);
         if self.tray.is_none() {
+            self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(12));
             match build_tray(&self.settings, self.available_version()) {
                 Ok(state) => {
                     if let Some(win) = &mut self.settings_win {
                         win.set_hotkey_failures(state.hk_failed);
+                    }
+                    if !platform::is_wayland_session() && state.hk_failed.iter().any(|&f| f) {
+                        let t = Strings::for_lang(self.settings.language);
+                        let labels = [t.hk_full, t.hk_area, t.hk_window, t.hk_live_draw];
+                        let failed_names: Vec<&str> = state
+                            .hk_failed
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &failed)| failed.then_some(labels[i]))
+                            .collect();
+                        let detail = failed_names.join(", ");
+                        let proxy = self.event_proxy.clone();
+                        diagnostics::show_action_error_dialog(
+                            "hotkeys.startup",
+                            t.hotkey_startup_conflict_title,
+                            t.hotkey_startup_conflict_body,
+                            &detail,
+                            t.hotkey_open_settings,
+                            t.update_close,
+                            move || {
+                                let _ = proxy.send_event(AppEvent::OpenSettings);
+                            },
+                        );
                     }
                     self.tray = Some(state);
                 }
@@ -652,6 +726,16 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
             AppEvent::TriggerUpdateInstall => {
                 self.spawn_update_install();
             }
+            AppEvent::OpenSettings => {
+                self.open_settings(event_loop);
+            }
+            AppEvent::ResetSaveDirToDesktop => {
+                self.settings.save_dir = crate::settings::default_desktop_dir();
+                self.settings.save();
+                if let Some(win) = &self.settings_win {
+                    win.focus();
+                }
+            }
             AppEvent::UpdateDownloadProgress { version, progress } => {
                 if matches!(self.update_state, updater::UpdateState::Downloading { .. }) {
                     self.sync_update_state(updater::UpdateState::Downloading { version, progress });
@@ -676,10 +760,29 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                             &format!("Update available: v{}", info.version),
                         );
                         self.available_release = Some(info.clone());
-                        self.sync_update_state(updater::UpdateState::Available(info));
+                        self.sync_update_state(updater::UpdateState::Available(info.clone()));
                         self.refresh_tray_menu();
-                        if manual && self.settings_win.is_none() {
-                            self.open_settings(event_loop);
+                        if manual {
+                            if self.settings_win.is_none() {
+                                self.open_settings(event_loop);
+                            }
+                        } else if self.settings.last_notified_version.as_deref()
+                            != Some(info.version.as_str())
+                        {
+                            self.settings.last_notified_version = Some(info.version.clone());
+                            self.settings.save();
+                            let title = format!("{} v{}", t.update_notify_title, info.version);
+                            let proxy = self.event_proxy.clone();
+                            diagnostics::show_action_info_dialog(
+                                "updater.available",
+                                &title,
+                                t.update_notify_body,
+                                t.update_install,
+                                t.update_later,
+                                move || {
+                                    let _ = proxy.send_event(AppEvent::TriggerUpdateInstall);
+                                },
+                            );
                         }
                     }
                     Ok(updater::UpdateCheckResult::UpToDate { etag }) => {
@@ -701,10 +804,16 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                         diagnostics::log_error("updater.check", &err);
                         if manual {
                             self.sync_update_state(updater::UpdateState::Failed(err.clone()));
-                            if self.settings_win.is_none() {
-                                diagnostics::notify_error(
-                                    "ShotCraft",
-                                    &format!("{}: {err}", t.update_failed),
+                            if let Some(win) = &self.settings_win {
+                                win.focus();
+                            } else {
+                                diagnostics::show_update_failed_dialog(
+                                    t.update_failed_title,
+                                    t.update_failed_body,
+                                    &err,
+                                    t.update_open_github,
+                                    t.update_close,
+                                    updater::RELEASES_PAGE_URL,
                                 );
                             }
                         } else if matches!(self.update_state, updater::UpdateState::Checking) {
@@ -736,8 +845,25 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                     self.sync_update_state(updater::UpdateState::OpenedManual(ver));
                 }
                 Err(err) => {
-                    diagnostics::notify_error("ShotCraft Update Failed", &err);
-                    self.sync_update_state(updater::UpdateState::Failed(err));
+                    let t = Strings::for_lang(self.settings.language);
+                    let url = self
+                        .available_release
+                        .as_ref()
+                        .map_or(updater::RELEASES_PAGE_URL, |r| r.html_url.as_str())
+                        .to_string();
+                    self.sync_update_state(updater::UpdateState::Failed(err.clone()));
+                    if let Some(win) = &self.settings_win {
+                        win.focus();
+                    } else {
+                        diagnostics::show_update_failed_dialog(
+                            t.update_failed_title,
+                            t.update_failed_body,
+                            &err,
+                            t.update_open_github,
+                            t.update_close,
+                            &url,
+                        );
+                    }
                 }
             },
             AppEvent::OcrDone => {
@@ -968,6 +1094,19 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                 wake_until = Some(wake_until.map_or(t, |w| w.min(t)));
             }
         }
+        if let Some(check_at) = self.next_auto_update_check {
+            if now >= check_at {
+                if self.overlay.is_some() {
+                    self.next_auto_update_check = Some(now + Duration::from_secs(60));
+                } else {
+                    self.next_auto_update_check = Some(now + Duration::from_secs(6 * 60 * 60));
+                    self.spawn_update_check(false);
+                }
+            }
+            if let Some(t) = self.next_auto_update_check {
+                wake_until = Some(wake_until.map_or(t, |w| w.min(t)));
+            }
+        }
         if let Some(tray_menu) = &mut self.tray_menu
             && let Some(menu_wake) = tray_menu.next_wakeup_at()
         {
@@ -1094,10 +1233,17 @@ impl ApplicationHandler<AppEvent> for ShotCraftApp {
                             }
                         }
                         Err(e) => {
-                            let prefix = Strings::for_lang(self.settings.language).err_save_failed;
-                            if let Some(ov) = &mut self.overlay {
-                                ov.set_error(format!("{prefix}: {e}"));
-                            }
+                            let fallback_img = if let Some(mut ov) = self.overlay.take() {
+                                ov.hide_all();
+                                let job = ov.take_export_job();
+                                drop(ov);
+                                job.map(|j| Arc::new(j.render()))
+                            } else {
+                                None
+                            };
+                            self.pending_live_capture = None;
+                            self.save_overlay_tool_prefs();
+                            self.report_save_error(&e, fallback_img);
                         }
                     }
                 }

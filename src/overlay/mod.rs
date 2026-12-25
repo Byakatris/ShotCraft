@@ -214,6 +214,8 @@ pub(super) struct InteractionState {
     pub(super) drag_start: Option<Pos2>,
     pub(super) drag_curr: Option<Pos2>,
     pub(super) drag_action: Option<DragAction>,
+    pub(super) selecting_drag: bool,
+    pub(super) drag_pane_idx: Option<usize>,
     pub(super) drag_orig_ann: Option<(usize, Annotation)>,
     pub(super) drag_orig_sel: Option<Rect>,
     pub(super) shift_anchor_idx: Option<usize>,
@@ -445,6 +447,8 @@ impl OverlayWindow {
                 drag_start: None,
                 drag_curr: None,
                 drag_action: None,
+                selecting_drag: false,
+                drag_pane_idx: None,
                 drag_orig_ann: None,
                 drag_orig_sel: None,
                 shift_anchor_idx: None,
@@ -605,6 +609,7 @@ impl OverlayWindow {
         )
     }
 
+    #[allow(dead_code)]
     pub fn set_error(&mut self, msg: String) {
         self.shared.set_error(msg);
         self.request_all_redraws();
@@ -729,12 +734,43 @@ impl OverlayWindow {
             let pane = &self.panes[pane_idx];
             let sf = pane.gl_win.window.scale_factor() as f32;
             let local = Pos2::new(position.x as f32 / sf, position.y as f32 / sf);
-            self.shared.input.hover_pos = Some(pane.to_global(local));
-            if self.shared.input.drag_action.is_some()
-                || self.shared.input.mode != Mode::Annotating
-            {
+            let inside_pane = local.x >= 0.0
+                && local.y >= 0.0
+                && local.x <= pane.screen.logical_width
+                && local.y <= pane.screen.logical_height;
+            let curr = if inside_pane {
+                pane.to_global(local)
+            } else {
+                self.shared
+                    .global_cursor_pos()
+                    .unwrap_or_else(|| pane.to_global(local))
+            };
+            self.shared.input.hover_pos = Some(curr);
+            if self.shared.has_active_canvas_drag() {
+                let shift_held = shift_mod_held(self.shared.input.modifiers, None);
+                let cmd_held = primary_mod_held(self.shared.input.modifiers, None);
+                self.shared.update_active_drag(curr, shift_held, cmd_held);
+                cursor_dirty = true;
+            } else if self.shared.input.mode != Mode::Annotating {
                 cursor_dirty = true;
             }
+        }
+        if let WindowEvent::MouseInput {
+            state: ElementState::Released,
+            button: winit::event::MouseButton::Left,
+            ..
+        } = event
+            && self.shared.has_active_canvas_drag()
+        {
+            let origin_pane = self.shared.input.drag_pane_idx;
+            self.shared.finish_active_drag();
+            if let Some(orig) = origin_pane
+                && orig != pane_idx
+                && let Some(orig_pane) = self.panes.get_mut(orig)
+            {
+                let _ = orig_pane.gl_win.on_window_event(event);
+            }
+            self.request_all_redraws();
         }
 
         if let WindowEvent::KeyboardInput { event: key_ev, .. } = event {
@@ -907,7 +943,7 @@ impl OverlayWindow {
 
         let repaint = self.panes[pane_idx].gl_win.on_window_event(event);
         if repaint || cursor_dirty {
-            if self.shared.input.drag_action.is_some()
+            if self.shared.has_active_canvas_drag()
                 || self.shared.input.mode != Mode::Annotating
                 || self.shared.input.pending_text.is_some()
                 || self.shared.input.pending_ruler_cal.is_some()
@@ -976,6 +1012,36 @@ fn cropped_region_and_shifted(
 }
 
 impl OverlayShared {
+    pub(super) fn virtual_rect(&self) -> Rect {
+        Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(
+                self.virtual_screen.logical_width,
+                self.virtual_screen.logical_height,
+            ),
+        )
+    }
+
+    pub(super) fn monitor_bounds(&self) -> Vec<Rect> {
+        self.monitor_metrics.iter().map(|m| m.bounds).collect()
+    }
+
+    pub(super) fn global_cursor_pos(&self) -> Option<Pos2> {
+        let (cx, cy) = platform::cursor_position()?;
+        let dx = i64::from(cx) - i64::from(self.virtual_screen.x);
+        let dy = i64::from(cy) - i64::from(self.virtual_screen.y);
+        if self.virtual_screen.physical_coords {
+            let sf = self.virtual_screen.scale_factor.max(1.0);
+            Some(Pos2::new(dx as f32 / sf, dy as f32 / sf))
+        } else {
+            Some(Pos2::new(dx as f32, dy as f32))
+        }
+    }
+
+    pub(super) fn has_active_canvas_drag(&self) -> bool {
+        self.input.selecting_drag || self.input.drag_action.is_some()
+    }
+
     pub(super) fn text_font_size(&self) -> f32 {
         text_font_size_for_thickness(self.tools.thickness)
     }
@@ -2328,13 +2394,21 @@ impl OverlayPane {
                                 };
                                 let badge_w = (badge_text.chars().count() as f32 * 7.2 + 24.0)
                                     .clamp(100.0, 380.0);
+                                let vis_sel = sel_local.intersect(local_rect);
+                                let badge_ref = if vis_sel.is_positive() {
+                                    vis_sel
+                                } else {
+                                    sel_local
+                                };
                                 let badge_pos = Pos2::new(
-                                    sel_local.min.x + 6.0,
-                                    if sel_local.min.y > 38.0 {
-                                        sel_local.min.y - 34.0
+                                    (badge_ref.min.x + 6.0)
+                                        .clamp(8.0, (local_rect.max.x - badge_w - 8.0).max(8.0)),
+                                    (if badge_ref.min.y > 38.0 {
+                                        badge_ref.min.y - 34.0
                                     } else {
-                                        sel_local.min.y + 10.0
-                                    },
+                                        badge_ref.min.y + 10.0
+                                    })
+                                    .clamp(8.0, (local_rect.max.y - 34.0).max(8.0)),
                                 );
                                 let badge_rect =
                                     Rect::from_min_size(badge_pos, Vec2::new(badge_w, 26.0));
@@ -2514,6 +2588,7 @@ impl OverlayPane {
                         ctx,
                         ui,
                         shared,
+                        self.pane_idx,
                         local_rect,
                         virtual_rect,
                         mon_offset,
@@ -2726,6 +2801,8 @@ mod tests {
                 drag_start: None,
                 drag_curr: None,
                 drag_action: None,
+                selecting_drag: false,
+                drag_pane_idx: None,
                 drag_orig_ann: None,
                 drag_orig_sel: None,
                 shift_anchor_idx: None,

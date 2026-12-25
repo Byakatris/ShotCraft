@@ -85,6 +85,8 @@ pub struct AppSettings {
     #[serde(deserialize_with = "de_tool")]
     pub last_tool: Tool,
     pub update_etag: Option<String>,
+    #[serde(default)]
+    pub last_notified_version: Option<String>,
 }
 
 fn de_or_fallback<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
@@ -157,6 +159,7 @@ impl Default for AppSettings {
             toolbar_layout: ToolbarLayout::Horizontal,
             last_tool: Tool::Arrow,
             update_etag: None,
+            last_notified_version: None,
         }
     }
 }

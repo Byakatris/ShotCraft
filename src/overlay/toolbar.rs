@@ -763,7 +763,12 @@ pub(super) fn draw_ocr_floating_ui(
     }
 
     if shared.ocr.lines.is_empty() && shared.ocr.scanned_rect.is_some() {
-        let msg = shared.ocr.error.as_deref().unwrap_or(t.ocr_no_text);
+        let msg = if let Some(err) = &shared.ocr.error {
+            format!("{err}  •  {}", t.ocr_error_hint)
+        } else {
+            t.ocr_no_text.to_string()
+        };
+        let is_err = shared.ocr.error.is_some();
         let w = (msg.chars().count() as f32 * 7.2 + 28.0)
             .clamp(140.0, (local_rect.width() - 40.0).max(140.0));
         let pos = Pos2::new(
@@ -781,7 +786,11 @@ pub(super) fn draw_ocr_floating_ui(
                     egui::Align2::CENTER_CENTER,
                     msg,
                     egui::FontId::proportional(12.5),
-                    with_alpha(shared.theme.on_surface, 185),
+                    if is_err {
+                        shared.theme.error
+                    } else {
+                        with_alpha(shared.theme.on_surface, 185)
+                    },
                 );
             });
         return;
@@ -1045,7 +1054,10 @@ fn draw_translation_popup(
                 popup.just_opened,
                 None,
                 target_code,
-                format!("{}: {err}", t.ocr_translate_failed),
+                format!(
+                    "{}: {err}\n\n{}",
+                    t.ocr_translate_failed, t.ocr_translate_offline_hint
+                ),
                 false,
                 false,
                 true,

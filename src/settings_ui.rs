@@ -67,6 +67,7 @@ struct SettingsUiState {
     event_proxy: Option<EventLoopProxy<AppEvent>>,
     recording: Option<HotkeySlot>,
     hotkey_warning: Option<(String, Instant)>,
+    autostart_warning: Option<(String, Instant)>,
     hk_failed: [bool; 4],
     launch_at_startup: bool,
     picking_folder: bool,
@@ -81,6 +82,7 @@ struct SettingsUiState {
     pending_slider_save: bool,
     is_wayland: bool,
     update_state: UpdateState,
+    update_error_dialog: Option<String>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -253,6 +255,10 @@ impl SettingsWindow {
             );
         }
         let launch_at_startup = is_launch_at_startup();
+        let initial_update_error = match &update_state {
+            UpdateState::Failed(err) => Some(err.clone()),
+            _ => None,
+        };
         gl_win.window.focus_window();
         gl_win.window.request_redraw();
 
@@ -263,6 +269,7 @@ impl SettingsWindow {
                 event_proxy: Some(event_proxy),
                 recording: None,
                 hotkey_warning: None,
+                autostart_warning: None,
                 hk_failed: [false; 4],
                 launch_at_startup,
                 picking_folder: false,
@@ -277,6 +284,7 @@ impl SettingsWindow {
                 pending_slider_save: false,
                 is_wayland,
                 update_state,
+                update_error_dialog: initial_update_error,
             },
             slot_anim_x: initial_slot_h,
             slot_anim_v: 0.0,
@@ -306,6 +314,20 @@ impl SettingsWindow {
     }
 
     pub fn set_update_state(&mut self, state: UpdateState) {
+        match &state {
+            UpdateState::Failed(err) => {
+                self.ui.update_error_dialog = Some(err.clone());
+            }
+            UpdateState::Checking
+            | UpdateState::Available(_)
+            | UpdateState::UpToDate
+            | UpdateState::Downloading { .. }
+            | UpdateState::Installed(_)
+            | UpdateState::OpenedManual(_) => {
+                self.ui.update_error_dialog = None;
+            }
+            UpdateState::Idle => {}
+        }
         self.ui.update_state = state;
         self.gl_win.window.request_redraw();
     }
@@ -325,7 +347,16 @@ impl SettingsWindow {
             .hotkey_warning
             .as_ref()
             .map(|(_, ts)| *ts + Duration::from_secs(4));
-        match (warn_exp, self.next_repaint_at) {
+        let auto_exp = self
+            .ui
+            .autostart_warning
+            .as_ref()
+            .map(|(_, ts)| *ts + Duration::from_secs(5));
+        let earliest_warn = match (warn_exp, auto_exp) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match (earliest_warn, self.next_repaint_at) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -834,6 +865,38 @@ impl SettingsUiState {
             }
         }
 
+        if let Some((_, ts)) = self.autostart_warning
+            && ts.elapsed() > Duration::from_secs(5)
+        {
+            self.autostart_warning = None;
+        }
+        if let Some(err_msg) = self.update_error_dialog.clone() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.update_error_dialog = None;
+            } else {
+                match draw_m3_alert_modal(
+                    ctx,
+                    "update_error_modal",
+                    t.update_failed_title,
+                    t.update_failed_body,
+                    Some(&err_msg),
+                    Some(crate::updater::RELEASES_PAGE_URL),
+                    t.update_open_github,
+                    t.update_close,
+                    &theme,
+                ) {
+                    AlertModalAction::Primary | AlertModalAction::Link => {
+                        crate::updater::open_url_in_browser(crate::updater::RELEASES_PAGE_URL);
+                        self.update_error_dialog = None;
+                    }
+                    AlertModalAction::Secondary => {
+                        self.update_error_dialog = None;
+                    }
+                    AlertModalAction::None => {}
+                }
+            }
+        }
+
         let metrics = SettingsLayoutMetrics {
             screen_rect: ctx.screen_rect(),
             surface_rect,
@@ -1002,7 +1065,25 @@ impl SettingsUiState {
         let mut outcome = SettingsOutcome::KeepOpen;
         let icon_col = muted_text_color(theme.on_surface);
         let card_rect = m3_card(ui, theme, |ui| {
-            section_heading(ui, t.settings_section_behavior, theme);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), HEADING_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    section_heading(ui, t.settings_section_behavior, theme);
+                    if let Some((warn, _)) = &self.autostart_warning {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(warn)
+                                        .size(11.0)
+                                        .color(theme.error),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
+                },
+            );
             ui.add_space(HEADING_GAP);
 
             settings_row(ui, icons::draw_settings_angle_icon, t.settings_shift_angle, icon_col, theme, |ui| {
@@ -1149,8 +1230,15 @@ impl SettingsUiState {
                     if sw_resp.clicked() {
                         let next = !on;
                         match set_launch_at_startup(next) {
-                            Ok(()) => self.launch_at_startup = next,
-                            Err(e) => diagnostics::log_error("autostart", &e),
+                            Ok(()) => {
+                                self.launch_at_startup = next;
+                                self.autostart_warning = None;
+                            }
+                            Err(e) => {
+                                diagnostics::log_error("autostart", &e);
+                                self.autostart_warning =
+                                    Some((t.autostart_failed.to_string(), Instant::now()));
+                            }
                         }
                     }
                 },
@@ -1581,9 +1669,10 @@ impl SettingsUiState {
                                 }),
                             );
                             if let Some(url) = presentation.release_url {
+                                let tip = presentation.tooltip.unwrap_or_else(|| url.clone());
                                 let resp = status_resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(&url);
+                                    .on_hover_text(tip);
                                 if resp.clicked() {
                                     crate::updater::open_url_in_browser(&url);
                                 }
@@ -1597,6 +1686,117 @@ impl SettingsUiState {
         resp.response.rect
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlertModalAction {
+    None,
+    Primary,
+    Secondary,
+    Link,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_m3_alert_modal(
+    ctx: &egui::Context,
+    id_salt: &str,
+    title: &str,
+    body: &str,
+    detail: Option<&str>,
+    link_url: Option<&str>,
+    primary_label: &str,
+    secondary_label: &str,
+    theme: &ThemeColors,
+) -> AlertModalAction {
+    let mut action = AlertModalAction::None;
+    let screen_rect = ctx.screen_rect();
+    egui::Area::new(egui::Id::new((id_salt, "backdrop")))
+        .fixed_pos(screen_rect.min)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (_, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            ui.painter().rect_filled(
+                screen_rect,
+                0.0,
+                egui::Color32::from_black_alpha(135),
+            );
+        });
+
+    let modal_w = 430.0_f32.min((screen_rect.width() - 32.0).max(260.0));
+    egui::Area::new(egui::Id::new(id_salt))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(theme.surface)
+                .stroke(Stroke::new(1.0_f32, with_alpha(theme.error, 120)))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(egui::Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(modal_w);
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(15.0)
+                            .strong()
+                            .color(theme.error),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(body)
+                            .size(12.5)
+                            .color(theme.on_surface),
+                    );
+                    if let Some(err_msg) = detail
+                        && !err_msg.trim().is_empty()
+                    {
+                        ui.add_space(8.0);
+                        egui::Frame::NONE
+                            .fill(theme.surface_container_high)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(err_msg)
+                                            .size(11.0)
+                                            .color(muted_text_color(theme.on_surface)),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                    if let Some(url) = link_url {
+                        ui.add_space(8.0);
+                        let url_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(url)
+                                        .size(11.5)
+                                        .color(theme.accent)
+                                        .underline(),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if url_resp.clicked() {
+                            action = AlertModalAction::Link;
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let p_w = (primary_label.chars().count() as f32 * 7.5 + 32.0).max(136.0);
+                        if m3_sized_pill_btn(ui, p_w, primary_label, true, true, theme) {
+                            action = AlertModalAction::Primary;
+                        }
+                        ui.add_space(8.0);
+                        if m3_sized_pill_btn(ui, 96.0, secondary_label, false, true, theme) {
+                            action = AlertModalAction::Secondary;
+                        }
+                    });
+                });
+        });
+    action
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_dropdown_popup(
     ctx: &egui::Context,
@@ -1869,8 +2069,8 @@ fn format_update_status(
         UpdateState::Failed(err) => UpdateStatusPresentation {
             text: t.update_failed.to_string(),
             color: theme.error,
-            release_url: None,
-            tooltip: Some(err.clone()),
+            release_url: Some(crate::updater::RELEASES_PAGE_URL.to_string()),
+            tooltip: Some(format!("{err}\n{}", crate::updater::RELEASES_PAGE_URL)),
         },
     }
 }
@@ -2433,8 +2633,11 @@ mod tests {
         assert!(!inst.text.contains(t.update_available));
 
         let fail = format_update_status(&UpdateState::Failed("timeout".into()), t, &theme, "0.6.2");
-        assert!(fail.release_url.is_none());
-        assert_eq!(fail.tooltip.as_deref(), Some("timeout"));
+        assert_eq!(
+            fail.release_url.as_deref(),
+            Some(crate::updater::RELEASES_PAGE_URL)
+        );
+        assert!(fail.tooltip.as_deref().is_some_and(|s| s.contains("timeout")));
     }
 
     #[test]
@@ -2463,6 +2666,7 @@ mod tests {
             event_proxy: None,
             recording: None,
             hotkey_warning: None,
+            autostart_warning: None,
             hk_failed: [false; 4],
             launch_at_startup: false,
             picking_folder: false,
@@ -2477,6 +2681,7 @@ mod tests {
             pending_slider_save: false,
             is_wayland,
             update_state: UpdateState::Idle,
+            update_error_dialog: None,
         };
         let slot_h = if format == ExportFormat::Jpeg {
             (SUBTAB_H * reveal_t).round()
@@ -2574,5 +2779,399 @@ mod tests {
         assert!(is_test_build_version("0.7.9-test"));
         assert!(is_test_build_version("0.8.0-TEST"));
         assert!(!is_test_build_version("0.7.9"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "Manual preview renderer for all 6 warnings via SHOTCRAFT_WARNINGS_PREVIEW_DIR"]
+    fn render_all_warnings_preview_pngs() {
+        use std::ffi::{c_char, c_void};
+        use glow::HasContext;
+
+        #[link(name = "OpenGL", kind = "framework")]
+        unsafe extern "C" {
+            fn CGLChoosePixelFormat(
+                attribs: *const i32,
+                pix: *mut *mut c_void,
+                npix: *mut i32,
+            ) -> i32;
+            fn CGLDestroyPixelFormat(pix: *mut c_void) -> i32;
+            fn CGLCreateContext(
+                pix: *mut c_void,
+                share: *mut c_void,
+                ctx: *mut *mut c_void,
+            ) -> i32;
+            fn CGLDestroyContext(ctx: *mut c_void) -> i32;
+            fn CGLSetCurrentContext(ctx: *mut c_void) -> i32;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFBundleGetBundleWithIdentifier(bundle_id: *const c_void) -> *mut c_void;
+            fn CFBundleGetFunctionPointerForName(
+                bundle: *mut c_void,
+                fn_name: *const c_void,
+            ) -> *const c_void;
+            fn CFStringCreateWithCString(
+                alloc: *const c_void,
+                c_str: *const c_char,
+                encoding: u32,
+            ) -> *mut c_void;
+            fn CFRelease(cf: *const c_void);
+        }
+
+        let out_dir = std::env::var("SHOTCRAFT_WARNINGS_PREVIEW_DIR")
+            .unwrap_or_else(|_| "/tmp/shotcraft_warnings_preview".to_string());
+        std::fs::create_dir_all(&out_dir).expect("create preview dir");
+
+        unsafe {
+            let attribs: [i32; 8] = [
+                99, 0x3200, // kCGLPFAOpenGLProfile, kCGLOGLPVersion_3_2_Core
+                5,          // kCGLPFAAccelerated
+                8, 24,      // kCGLPFAColorSize, 24
+                11, 8,      // kCGLPFAAlphaSize, 8
+                0,
+            ];
+            let mut pix = std::ptr::null_mut();
+            let mut npix = 0i32;
+            let mut err = CGLChoosePixelFormat(attribs.as_ptr(), &mut pix, &mut npix);
+            if err != 0 || pix.is_null() {
+                let sw_attribs: [i32; 7] = [99, 0x3200, 8, 24, 11, 8, 0];
+                err = CGLChoosePixelFormat(sw_attribs.as_ptr(), &mut pix, &mut npix);
+                assert_eq!(err, 0, "CGLChoosePixelFormat failed");
+            }
+            let mut cgl_ctx = std::ptr::null_mut();
+            assert_eq!(CGLCreateContext(pix, std::ptr::null_mut(), &mut cgl_ctx), 0);
+            CGLDestroyPixelFormat(pix);
+            assert_eq!(CGLSetCurrentContext(cgl_ctx), 0);
+
+            let cf_id = CFStringCreateWithCString(
+                std::ptr::null(),
+                c"com.apple.opengl".as_ptr(),
+                0x0800_0100,
+            );
+            let bundle = CFBundleGetBundleWithIdentifier(cf_id);
+            CFRelease(cf_id);
+            let gl = std::sync::Arc::new(glow::Context::from_loader_function(|name| {
+                let c_name = std::ffi::CString::new(name).unwrap();
+                let cf_fn = CFStringCreateWithCString(
+                    std::ptr::null(),
+                    c_name.as_ptr(),
+                    0x0800_0100,
+                );
+                let ptr = CFBundleGetFunctionPointerForName(bundle, cf_fn);
+                CFRelease(cf_fn);
+                ptr
+            }));
+
+            let mut painter =
+                egui_glow::Painter::new(gl.clone(), "", None, false).expect("painter");
+
+            let render_scene = |painter: &mut egui_glow::Painter,
+                                out_path: &str,
+                                win_w: f32,
+                                win_h: f32,
+                                draw_fn: &mut dyn FnMut(&egui::Context)| {
+                let scale = 2.0_f32;
+                let pw = (win_w * scale).round() as i32;
+                let ph = (win_h * scale).round() as i32;
+                let fbo = gl.create_framebuffer().unwrap();
+                let rbo = gl.create_renderbuffer().unwrap();
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rbo));
+                gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, pw, ph);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::RENDERBUFFER,
+                    Some(rbo),
+                );
+                assert_eq!(
+                    gl.check_framebuffer_status(glow::FRAMEBUFFER),
+                    glow::FRAMEBUFFER_COMPLETE
+                );
+
+                let ctx = egui::Context::default();
+                configure_egui_dark_fonts(&ctx);
+                for _ in 0..3 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(win_w, win_h))),
+                        ..Default::default()
+                    };
+                    let out = ctx.run(raw, |ctx| {
+                        ctx.set_pixels_per_point(scale);
+                        draw_fn(ctx);
+                    });
+                    let clipped = ctx.tessellate(out.shapes, scale);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                    gl.viewport(0, 0, pw, ph);
+                    gl.clear_color(0.08, 0.08, 0.10, 1.0);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                    painter.paint_and_update_textures(
+                        [pw as u32, ph as u32],
+                        scale,
+                        &clipped,
+                        &out.textures_delta,
+                    );
+                }
+                gl.finish();
+                let mut rgba = vec![0u8; (pw * ph * 4) as usize];
+                gl.read_pixels(
+                    0,
+                    0,
+                    pw,
+                    ph,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut rgba)),
+                );
+                let stride = (pw * 4) as usize;
+                let mut flipped = vec![0u8; rgba.len()];
+                for row in 0..(ph as usize) {
+                    let src = (ph as usize - 1 - row) * stride;
+                    let dst = row * stride;
+                    flipped[dst..dst + stride].copy_from_slice(&rgba[src..src + stride]);
+                }
+                image::save_buffer(
+                    out_path,
+                    &flipped,
+                    pw as u32,
+                    ph as u32,
+                    image::ColorType::Rgba8,
+                )
+                .expect("save preview png");
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.delete_renderbuffer(rbo);
+                gl.delete_framebuffer(fbo);
+            };
+
+            let t = Strings::for_lang(Language::Uk);
+            let theme = ThemeColors::from_seed(true, 0.56);
+            let settings_h = compute_window_h(0.0, false, 0.0);
+
+            let make_state = || SettingsUiState {
+                event_proxy: None,
+                recording: None,
+                hotkey_warning: None,
+                autostart_warning: None,
+                hk_failed: [false; 4],
+                launch_at_startup: false,
+                picking_folder: false,
+                lang_dropdown_open: false,
+                translate_dropdown_open: false,
+                font_dropdown_open: false,
+                angle_editing: false,
+                angle_just_opened: false,
+                angle_buf: String::new(),
+                angle_drag_accum: 0.0,
+                cached_save_dir: None,
+                pending_slider_save: false,
+                is_wayland: false,
+                update_state: UpdateState::Idle,
+                update_error_dialog: None,
+            };
+
+            // 1. Update failed modal inside Settings
+            let mut s1 = make_state();
+            s1.update_state = UpdateState::Failed("HTTP 403 rate limit exceeded (api.github.com)".into());
+            s1.update_error_dialog = Some("HTTP 403 rate limit exceeded (api.github.com)".into());
+            let mut cfg1 = AppSettings {
+                language: Language::Uk,
+                ..AppSettings::default()
+            };
+            render_scene(
+                &mut painter,
+                &format!("{out_dir}/01_update_failed.png"),
+                WIN_W,
+                settings_h,
+                &mut |ctx| {
+                    let _ = s1.draw_ui(ctx, &mut cfg1, 0.0);
+                },
+            );
+
+            // 2. Screen Recording permission alert
+            render_scene(
+                &mut painter,
+                &format!("{out_dir}/02_screen_recording.png"),
+                580.0,
+                300.0,
+                &mut |ctx| {
+                    let _ = draw_m3_alert_modal(
+                        ctx,
+                        "preview_screen_rec",
+                        t.screen_recording_title,
+                        t.screen_recording_body,
+                        Some("Screen capture failed (check Screen Recording permission)"),
+                        None,
+                        t.screen_recording_open_settings,
+                        t.update_close,
+                        &theme,
+                    );
+                },
+            );
+
+            // 3. Hotkey conflict (Settings badges + startup modal)
+            let mut s3 = make_state();
+            s3.hk_failed = [true, true, false, false];
+            let mut cfg3 = AppSettings {
+                language: Language::Uk,
+                ..AppSettings::default()
+            };
+            render_scene(
+                &mut painter,
+                &format!("{out_dir}/03_hotkey_conflict.png"),
+                WIN_W,
+                settings_h,
+                &mut |ctx| {
+                    let _ = s3.draw_ui(ctx, &mut cfg3, 0.0);
+                    let _ = draw_m3_alert_modal(
+                        ctx,
+                        "preview_hk_conflict",
+                        t.hotkey_startup_conflict_title,
+                        t.hotkey_startup_conflict_body,
+                        Some("Весь екран, Область"),
+                        None,
+                        t.hotkey_open_settings,
+                        t.update_close,
+                        &theme,
+                    );
+                },
+            );
+
+            // 4. Save folder failed + Desktop fallback
+            render_scene(
+                &mut painter,
+                &format!("{out_dir}/04_save_failed.png"),
+                580.0,
+                300.0,
+                &mut |ctx| {
+                    let _ = draw_m3_alert_modal(
+                        ctx,
+                        "preview_save_fail",
+                        t.save_failed_title,
+                        t.save_failed_body,
+                        Some("/Volumes/BackupDrive/Screenshots: Permission denied (os error 13)"),
+                        None,
+                        t.save_use_desktop,
+                        t.update_close,
+                        &theme,
+                    );
+                },
+            );
+
+            // 5. Autostart failed inline warning in Behavior card
+            let mut s5 = make_state();
+            s5.autostart_warning = Some((t.autostart_failed.to_string(), Instant::now()));
+            let mut cfg5 = AppSettings {
+                language: Language::Uk,
+                ..AppSettings::default()
+            };
+            render_scene(
+                &mut painter,
+                &format!("{out_dir}/05_autostart_failed.png"),
+                WIN_W,
+                settings_h,
+                &mut |ctx| {
+                    let _ = s5.draw_ui(ctx, &mut cfg5, 0.0);
+                },
+            );
+
+            // 6. OCR & Translation failure hints
+            render_scene(
+                &mut painter,
+                &format!("{out_dir}/06_ocr_translate_error.png"),
+                560.0,
+                290.0,
+                &mut |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(20, 22, 26)))
+                        .show(ctx, |ui| {
+                            // Top OCR error pill
+                            let ocr_msg = format!(
+                                "Tesseract failed (eng/ukr)  •  {}",
+                                t.ocr_error_hint
+                            );
+                            let pill_rect = Rect::from_min_size(
+                                Pos2::new(20.0, 20.0),
+                                Vec2::new(520.0, 34.0),
+                            );
+                            crate::material::draw_m3_panel(
+                                ui.painter(),
+                                pill_rect,
+                                17.0,
+                                &theme,
+                            );
+                            ui.painter().text(
+                                pill_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                ocr_msg,
+                                egui::FontId::proportional(11.5),
+                                theme.error,
+                            );
+
+                            // Translation error card
+                            let card_rect = Rect::from_min_size(
+                                Pos2::new(100.0, 76.0),
+                                Vec2::new(360.0, 186.0),
+                            );
+                            crate::material::draw_m3_panel(
+                                ui.painter(),
+                                card_rect,
+                                16.0,
+                                &theme,
+                            );
+                            let inner = card_rect.shrink(14.0);
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("EN")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(theme.error),
+                                    );
+                                    let (arrow_r, _) = ui.allocate_exact_size(
+                                        Vec2::splat(12.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    icons::draw_arrow_right_small_icon(
+                                        ui.painter(),
+                                        arrow_r,
+                                        theme.error,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("UK")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(theme.error),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                egui::Frame::NONE
+                                    .fill(theme.surface_container_high)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "{}: dns error: failed to lookup address\n\n{}",
+                                                    t.ocr_translate_failed,
+                                                    t.ocr_translate_offline_hint
+                                                ))
+                                                .size(13.0)
+                                                .color(theme.error),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
+                        });
+                },
+            );
+
+            painter.destroy();
+            CGLSetCurrentContext(std::ptr::null_mut());
+            CGLDestroyContext(cgl_ctx);
+        }
     }
 }

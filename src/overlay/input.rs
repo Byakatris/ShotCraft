@@ -51,8 +51,9 @@ pub(super) fn handle_canvas_pointer(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
     shared: &mut OverlayShared,
+    pane_idx: usize,
     local_rect: Rect,
-    virtual_rect: Rect,
+    _virtual_rect: Rect,
     mon_offset: Vec2,
     mon_scale: f32,
     shift_held: bool,
@@ -85,24 +86,19 @@ pub(super) fn handle_canvas_pointer(
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| resp.interact_pointer_pos())
                 .map(to_global);
+            shared.input.selecting_drag = shared.input.drag_start.is_some();
+            shared.input.drag_pane_idx = shared.input.selecting_drag.then_some(pane_idx);
         }
         if resp.dragged()
-            && let (Some(a), Some(b)) = (
-                shared.input.drag_start,
-                resp.interact_pointer_pos().map(to_global),
-            )
+            && let Some(curr) = shared
+                .input
+                .hover_pos
+                .or_else(|| resp.interact_pointer_pos().map(to_global))
         {
-            shared.input.selection = Some(Rect::from_two_pos(a, b).intersect(virtual_rect));
+            shared.update_active_drag(curr, shift_held, cmd_held);
         }
         if resp.drag_stopped() {
-            if let Some(sel) = shared.input.selection {
-                if sel.width() >= 12.0 && sel.height() >= 12.0 {
-                    shared.input.mode = Mode::Annotating;
-                } else {
-                    shared.input.selection = None;
-                }
-            }
-            shared.input.drag_start = None;
+            shared.finish_active_drag();
         }
         return;
     }
@@ -442,17 +438,49 @@ pub(super) fn handle_canvas_pointer(
                 }
                 Tool::Ocr => {}
             }
+            if shared.input.drag_action.is_some() {
+                shared.input.drag_pane_idx = Some(pane_idx);
+            }
         }
     }
 
     if resp.dragged()
-        && let Some(curr) = resp.interact_pointer_pos().map(to_global)
+        && let Some(curr) = shared
+            .input
+            .hover_pos
+            .or_else(|| resp.interact_pointer_pos().map(to_global))
     {
-        shared.input.drag_curr = Some(curr);
-        match shared.input.drag_action {
+        shared.update_active_drag(curr, shift_held, cmd_held);
+    }
+
+    if resp.drag_stopped() {
+        shared.finish_active_drag();
+    }
+}
+
+impl OverlayShared {
+    pub(super) fn update_active_drag(&mut self, curr: Pos2, shift_held: bool, cmd_held: bool) {
+        let virtual_rect = self.virtual_rect();
+        if self.input.mode == Mode::Selecting {
+            if self.input.selecting_drag
+                && let Some(anchor) = self.input.drag_start
+            {
+                let monitors = self.monitor_bounds();
+                self.input.selection = Some(clamp_selection_from_anchor(
+                    anchor,
+                    curr,
+                    &monitors,
+                    virtual_rect,
+                ));
+            }
+            return;
+        }
+
+        self.input.drag_curr = Some(curr);
+        match self.input.drag_action {
             Some(DragAction::EditAnnotationHandle { idx, handle_idx }) => {
-                let snap_deg = shared.snap_angle_deg as f32;
-                if let Some(ann) = shared.annotations.get_mut(idx) {
+                let snap_deg = self.snap_angle_deg as f32;
+                if let Some(ann) = self.annotations.get_mut(idx) {
                     let target_pos = if shift_held {
                         match ann {
                             Annotation::Line { start, end, .. }
@@ -482,95 +510,89 @@ pub(super) fn handle_canvas_pointer(
                     };
                     ann.move_control_point(handle_idx, target_pos);
                 }
-                shared.refresh_ruler_label(idx);
+                self.refresh_ruler_label(idx);
                 if matches!(
-                    shared.annotations.get(idx),
+                    self.annotations.get(idx),
                     Some(
                         Annotation::Blur { .. }
                             | Annotation::Text { .. }
                             | Annotation::Ruler { .. }
                     )
                 ) {
-                    shared.blur.defer_blur_idx = Some(idx);
-                    shared.blur.pending_blur_rebake = Some(idx);
+                    self.blur.defer_blur_idx = Some(idx);
+                    self.blur.pending_blur_rebake = Some(idx);
                 }
             }
             Some(DragAction::ResizeSelection { handle }) => {
-                if let Some(sel) = &mut shared.input.selection {
-                    *sel = apply_resize(*sel, handle, curr, virtual_rect);
+                let monitors = self.monitor_bounds();
+                if let Some(sel) = &mut self.input.selection {
+                    *sel = apply_resize_in_monitors(*sel, handle, curr, &monitors, virtual_rect);
                 }
             }
             Some(DragAction::MoveSelectionAndAll { last_pos }) => {
-                if let Some(sel) = &mut shared.input.selection {
-                    let raw_delta = curr - last_pos;
-                    let dx = raw_delta.x.clamp(
-                        virtual_rect.left() - sel.left(),
-                        virtual_rect.right() - sel.right(),
-                    );
-                    let dy = raw_delta.y.clamp(
-                        virtual_rect.top() - sel.top(),
-                        virtual_rect.bottom() - sel.bottom(),
-                    );
-                    let delta = Vec2::new(dx, dy);
+                let monitors = self.monitor_bounds();
+                if let Some(sel) = &mut self.input.selection {
+                    let delta =
+                        clamp_move_selection_delta(*sel, curr - last_pos, &monitors, virtual_rect);
                     *sel = sel.translate(delta);
-                    for ann in &mut shared.annotations {
+                    for ann in &mut self.annotations {
                         ann.translate(delta);
                     }
                 }
-                shared.input.drag_action =
+                self.input.drag_action =
                     Some(DragAction::MoveSelectionAndAll { last_pos: curr });
             }
             Some(DragAction::MoveAnnotation { idx, last_pos }) => {
                 let delta = curr - last_pos;
-                if let Some(ann) = shared.annotations.get_mut(idx) {
+                if let Some(ann) = self.annotations.get_mut(idx) {
                     ann.translate(delta);
                 }
-                shared.input.drag_action = Some(DragAction::MoveAnnotation { idx, last_pos: curr });
+                self.input.drag_action = Some(DragAction::MoveAnnotation { idx, last_pos: curr });
                 if matches!(
-                    shared.annotations.get(idx),
+                    self.annotations.get(idx),
                     Some(
                         Annotation::Blur { .. }
                             | Annotation::Text { .. }
                             | Annotation::Ruler { .. }
                     )
                 ) {
-                    shared.blur.defer_blur_idx = Some(idx);
-                    shared.blur.pending_blur_rebake = Some(idx);
+                    self.blur.defer_blur_idx = Some(idx);
+                    self.blur.pending_blur_rebake = Some(idx);
                 }
             }
             Some(DragAction::TextCallout) => {
-                if let Some(start) = shared.input.drag_start {
-                    shared.input.drag_curr = Some(if shift_held {
-                        snap_angle(start, curr, shared.snap_angle_deg as f32)
+                if let Some(start) = self.input.drag_start {
+                    self.input.drag_curr = Some(if shift_held {
+                        snap_angle(start, curr, self.snap_angle_deg as f32)
                     } else {
                         curr
                     });
                 }
             }
             Some(DragAction::DrawRulerCalibrate) => {
-                if let Some(start) = shared.input.drag_start {
+                if let Some(start) = self.input.drag_start {
                     let end = if shift_held {
-                        snap_angle(start, curr, shared.snap_angle_deg as f32)
+                        snap_angle(start, curr, self.snap_angle_deg as f32)
                     } else {
                         curr
                     };
-                    let px_len = shared.measure_segment_px(start, end);
-                    shared.input.in_progress = Some(Annotation::Ruler {
+                    let px_len = self.measure_segment_px(start, end);
+                    self.input.in_progress = Some(Annotation::Ruler {
                         start,
                         end,
-                        color: shared.tools.active_color,
-                        font_size: shared.ruler_font_size(),
+                        color: self.tools.active_color,
+                        font_size: self.ruler_font_size(),
                         label: format!("{} px -> ?", px_len.round() as u32),
                         mode: RulerMode::Pixels,
                     });
                 }
             }
             Some(DragAction::DrawAnnotation) => {
-                if let Some(start) = shared.input.drag_start {
-                    let snap_deg = shared.snap_angle_deg as f32;
-                    match shared.tools.active_tool {
+                if let Some(start) = self.input.drag_start {
+                    let snap_deg = self.snap_angle_deg as f32;
+                    match self.tools.active_tool {
                         Tool::Pen | Tool::Marker => {
-                            let freehand = match &mut shared.input.in_progress {
+                            let freehand = match &mut self.input.in_progress {
                                 Some(Annotation::Pen { points, dashed, .. })
                                 | Some(Annotation::Marker { points, dashed, .. }) => {
                                     Some((points, dashed))
@@ -580,7 +602,7 @@ pub(super) fn handle_canvas_pointer(
                             if let Some((points, dashed)) = freehand {
                                 *dashed = cmd_held;
                                 if shift_held {
-                                    let anchor_idx = *shared
+                                    let anchor_idx = *self
                                         .input
                                         .shift_anchor_idx
                                         .get_or_insert(points.len().saturating_sub(1));
@@ -590,7 +612,7 @@ pub(super) fn handle_canvas_pointer(
                                         points.push(snapped);
                                     }
                                 } else {
-                                    shared.input.shift_anchor_idx = None;
+                                    self.input.shift_anchor_idx = None;
                                     if points.last().is_none_or(|p| p.distance(curr) > 3.5) {
                                         points.push(curr);
                                     }
@@ -603,11 +625,11 @@ pub(super) fn handle_canvas_pointer(
                             } else {
                                 curr
                             };
-                            shared.input.in_progress = Some(Annotation::Line {
+                            self.input.in_progress = Some(Annotation::Line {
                                 start,
                                 end,
-                                color: shared.tools.active_color,
-                                thickness: shared.tools.thickness,
+                                color: self.tools.active_color,
+                                thickness: self.tools.thickness,
                                 dashed: cmd_held,
                             });
                         }
@@ -617,11 +639,11 @@ pub(super) fn handle_canvas_pointer(
                             } else {
                                 curr
                             };
-                            shared.input.in_progress = Some(Annotation::Arrow {
+                            self.input.in_progress = Some(Annotation::Arrow {
                                 start,
                                 end,
-                                color: shared.tools.active_color,
-                                thickness: shared.tools.thickness,
+                                color: self.tools.active_color,
+                                thickness: self.tools.thickness,
                                 dashed: cmd_held,
                             });
                         }
@@ -631,10 +653,10 @@ pub(super) fn handle_canvas_pointer(
                             } else {
                                 Rect::from_two_pos(start, curr)
                             };
-                            shared.input.in_progress = Some(Annotation::Ellipse {
+                            self.input.in_progress = Some(Annotation::Ellipse {
                                 rect,
-                                color: shared.tools.active_color,
-                                thickness: shared.tools.thickness,
+                                color: self.tools.active_color,
+                                thickness: self.tools.thickness,
                                 filled: cmd_held,
                             });
                         }
@@ -644,10 +666,10 @@ pub(super) fn handle_canvas_pointer(
                             } else {
                                 curr
                             };
-                            shared.input.in_progress = Some(Annotation::Rect {
+                            self.input.in_progress = Some(Annotation::Rect {
                                 rect: Rect::from_two_pos(start, end),
-                                color: shared.tools.active_color,
-                                thickness: shared.tools.thickness,
+                                color: self.tools.active_color,
+                                thickness: self.tools.thickness,
                                 filled: cmd_held,
                             });
                         }
@@ -657,9 +679,9 @@ pub(super) fn handle_canvas_pointer(
                             } else {
                                 curr
                             };
-                            shared.input.in_progress = Some(Annotation::Blur {
+                            self.input.in_progress = Some(Annotation::Blur {
                                 rect: Rect::from_two_pos(start, end),
-                                radius: shared.blur_radius(),
+                                radius: self.blur_radius(),
                                 pixelate: cmd_held,
                             });
                         }
@@ -669,25 +691,25 @@ pub(super) fn handle_canvas_pointer(
                             } else {
                                 curr
                             };
-                            let mode = if let Some(cal) = &shared.tools.ruler_calibration {
+                            let mode = if let Some(cal) = &self.tools.ruler_calibration {
                                 RulerMode::Calibrated {
                                     units_per_px: cal.units_per_px,
                                     unit: cal.unit.clone(),
                                 }
                             } else {
-                                match shared.ruler_unit {
+                                match self.ruler_unit {
                                     RulerUnit::Px => RulerMode::Pixels,
                                     RulerUnit::Mm => RulerMode::Millimeters,
                                     RulerUnit::Cm => RulerMode::Centimeters,
                                     RulerUnit::Inch => RulerMode::Inches,
                                 }
                             };
-                            let label = shared.format_ruler_for(start, end, &mode);
-                            shared.input.in_progress = Some(Annotation::Ruler {
+                            let label = self.format_ruler_for(start, end, &mode);
+                            self.input.in_progress = Some(Annotation::Ruler {
                                 start,
                                 end,
-                                color: shared.tools.active_color,
-                                font_size: shared.ruler_font_size(),
+                                color: self.tools.active_color,
+                                font_size: self.ruler_font_size(),
                                 label,
                                 mode,
                             });
@@ -700,9 +722,30 @@ pub(super) fn handle_canvas_pointer(
         }
     }
 
-    if resp.drag_stopped() {
-        if matches!(shared.input.drag_action, Some(DragAction::DrawRulerCalibrate)) {
-            let preview = shared.input.in_progress.take();
+    pub(super) fn finish_active_drag(&mut self) {
+        if self.input.mode == Mode::Selecting {
+            if !self.input.selecting_drag {
+                return;
+            }
+            self.input.selecting_drag = false;
+            self.input.drag_pane_idx = None;
+            if let Some(sel) = self.input.selection {
+                if sel.width() >= 12.0 && sel.height() >= 12.0 {
+                    self.input.mode = Mode::Annotating;
+                } else {
+                    self.input.selection = None;
+                }
+            }
+            self.input.drag_start = None;
+            return;
+        }
+
+        if self.input.drag_action.is_none() {
+            return;
+        }
+
+        if matches!(self.input.drag_action, Some(DragAction::DrawRulerCalibrate)) {
+            let preview = self.input.in_progress.take();
             if let Some(Annotation::Ruler {
                 start,
                 end,
@@ -711,9 +754,9 @@ pub(super) fn handle_canvas_pointer(
                 ..
             }) = preview
             {
-                let px_len = shared.measure_segment_px(start, end);
+                let px_len = self.measure_segment_px(start, end);
                 if px_len >= 2.0 {
-                    shared.input.pending_ruler_cal = Some(PendingRulerCalibration {
+                    self.input.pending_ruler_cal = Some(PendingRulerCalibration {
                         start,
                         end,
                         px_len,
@@ -725,15 +768,15 @@ pub(super) fn handle_canvas_pointer(
                     });
                 }
             }
-        } else if matches!(shared.input.drag_action, Some(DragAction::TextCallout))
-            && let (Some(start), Some(curr)) = (shared.input.drag_start, shared.input.drag_curr)
+        } else if matches!(self.input.drag_action, Some(DragAction::TextCallout))
+            && let (Some(start), Some(curr)) = (self.input.drag_start, self.input.drag_curr)
         {
             let (text_pos, arrow_to, placement) = if start.distance(curr) >= 10.0 {
                 (curr, Some(start), TextPlacement::from_drag(start, curr))
             } else {
                 (start, None, TextPlacement::LeftTop)
             };
-            shared.input.pending_text = Some(PendingText {
+            self.input.pending_text = Some(PendingText {
                 pos: text_pos,
                 arrow_to,
                 placement,
@@ -742,7 +785,7 @@ pub(super) fn handle_canvas_pointer(
                 original: None,
             });
         }
-        if let Some(mut ann) = shared.input.in_progress.take() {
+        if let Some(mut ann) = self.input.in_progress.take() {
             match &mut ann {
                 Annotation::Pen { points, .. } | Annotation::Marker { points, .. }
                     if points.len() > 4 =>
@@ -751,66 +794,67 @@ pub(super) fn handle_canvas_pointer(
                 }
                 _ => {}
             }
-            let step = shared.tools.step_counter;
+            let step = self.tools.step_counter;
             let is_blur = matches!(ann, Annotation::Blur { .. });
-            let new_idx = shared.annotations.len();
-            shared.annotations.push(ann);
-            shared.push_undo_cmd(AnnotationCommand::Push {
+            let new_idx = self.annotations.len();
+            self.annotations.push(ann);
+            self.push_undo_cmd(AnnotationCommand::Push {
                 ann: None,
                 prev_step: step,
                 next_step: step,
             });
-            shared.input.last_edited_idx = Some(new_idx);
-            shared.input.selected_annotation = if is_blur { Some(new_idx) } else { None };
-            if is_blur && shared.live_draw && !shared.has_live_background() {
-                shared.blur.need_live_blur_capture = true;
+            self.input.last_edited_idx = Some(new_idx);
+            self.input.selected_annotation = if is_blur { Some(new_idx) } else { None };
+            if is_blur && self.live_draw && !self.has_live_background() {
+                self.blur.need_live_blur_capture = true;
             } else {
-                shared.rebake_blurs_from(new_idx);
+                self.rebake_blurs_from(new_idx);
             }
-        } else if let Some(action) = shared.input.drag_action {
+        } else if let Some(action) = self.input.drag_action {
             match action {
                 DragAction::MoveAnnotation { idx, .. }
                 | DragAction::EditAnnotationHandle { idx, .. } => {
-                    if let Some((orig_idx, old)) = shared.input.drag_orig_ann.take()
+                    if let Some((orig_idx, old)) = self.input.drag_orig_ann.take()
                         && orig_idx == idx
-                        && idx < shared.annotations.len()
-                        && old != shared.annotations[idx]
+                        && idx < self.annotations.len()
+                        && old != self.annotations[idx]
                     {
-                        shared.push_undo_cmd(AnnotationCommand::Replace { idx, swapped: old });
+                        self.push_undo_cmd(AnnotationCommand::Replace { idx, swapped: old });
                     }
-                    shared.blur.clear_deferred();
-                    shared.rebake_blurs_from(idx);
+                    self.blur.clear_deferred();
+                    self.rebake_blurs_from(idx);
                 }
                 DragAction::MoveSelectionAndAll { .. } => {
                     if let (Some(orig_sel), Some(cur_sel)) =
-                        (shared.input.drag_orig_sel.take(), shared.input.selection)
+                        (self.input.drag_orig_sel.take(), self.input.selection)
                     {
                         let delta = cur_sel.min - orig_sel.min;
-                        if delta.length_sq() > 1e-4 && !shared.annotations.is_empty() {
-                            shared.push_undo_cmd(AnnotationCommand::TranslateAll { delta });
+                        if delta.length_sq() > 1e-4 && !self.annotations.is_empty() {
+                            self.push_undo_cmd(AnnotationCommand::TranslateAll { delta });
                         }
                     }
-                    shared.blur.clear_deferred();
-                    shared.rebake_blurs_from(0);
+                    self.blur.clear_deferred();
+                    self.rebake_blurs_from(0);
                 }
                 DragAction::ResizeSelection { .. }
-                    if shared
+                    if self
                         .annotations
                         .iter()
                         .any(|a| matches!(a, Annotation::Ruler { .. })) =>
                 {
-                    shared.blur.clear_deferred();
-                    shared.rebake_ruler_blurs();
+                    self.blur.clear_deferred();
+                    self.rebake_ruler_blurs();
                 }
                 _ => {}
             }
         }
-        shared.input.drag_orig_ann = None;
-        shared.input.drag_orig_sel = None;
-        shared.input.drag_start = None;
-        shared.input.drag_curr = None;
-        shared.input.drag_action = None;
-        shared.input.shift_anchor_idx = None;
+        self.input.drag_orig_ann = None;
+        self.input.drag_orig_sel = None;
+        self.input.drag_start = None;
+        self.input.drag_curr = None;
+        self.input.drag_action = None;
+        self.input.drag_pane_idx = None;
+        self.input.shift_anchor_idx = None;
     }
 }
 
@@ -835,6 +879,297 @@ pub(super) fn hit_resize_handle(sel: Rect, pos: Pos2, tol: f32) -> Option<Resize
         .into_iter()
         .find(|(_, p)| p.distance(pos) <= tol)
         .map(|(h, _)| h)
+}
+
+fn merge_intervals(intervals: &mut Vec<(f32, f32)>) {
+    if intervals.is_empty() {
+        return;
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut write = 0usize;
+    for read in 1..intervals.len() {
+        let next = intervals[read];
+        if next.0 <= intervals[write].1 + 1.0 {
+            intervals[write].1 = intervals[write].1.max(next.1);
+        } else {
+            write += 1;
+            intervals[write] = next;
+        }
+    }
+    intervals.truncate(write + 1);
+}
+
+fn allowed_x_span_for_y_range(
+    y0: f32,
+    y1: f32,
+    anchor_x: f32,
+    monitors: &[Rect],
+) -> Option<(f32, f32)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let (ymin, ymax) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+    let mut cuts = vec![ymin, ymax];
+    if ymax - ymin > 0.5 {
+        for m in monitors {
+            if m.min.y > ymin + 0.5 && m.min.y < ymax - 0.5 {
+                cuts.push(m.min.y);
+            }
+            if m.max.y > ymin + 0.5 && m.max.y < ymax - 0.5 {
+                cuts.push(m.max.y);
+            }
+        }
+    }
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+
+    let mut out: Option<(f32, f32)> = None;
+    let strip_count = if cuts.len() < 2 { 1 } else { cuts.len() - 1 };
+    for i in 0..strip_count {
+        let y_mid = if cuts.len() < 2 {
+            (ymin + ymax) * 0.5
+        } else {
+            (cuts[i] + cuts[i + 1]) * 0.5
+        };
+        let mut xs = Vec::new();
+        for m in monitors {
+            if m.min.y - 1.0 <= y_mid && y_mid <= m.max.y + 1.0 {
+                xs.push((m.min.x, m.max.x));
+            }
+        }
+        merge_intervals(&mut xs);
+        let containing = xs
+            .into_iter()
+            .find(|&(x0, x1)| x0 - 1.0 <= anchor_x && anchor_x <= x1 + 1.0)?;
+        out = Some(match out {
+            Some((a0, a1)) => (a0.max(containing.0), a1.min(containing.1)),
+            None => containing,
+        });
+    }
+    out.filter(|&(a0, a1)| a0 <= a1)
+}
+
+fn allowed_y_span_for_x_range(
+    x0: f32,
+    x1: f32,
+    anchor_y: f32,
+    monitors: &[Rect],
+) -> Option<(f32, f32)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let (xmin, xmax) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+    let mut cuts = vec![xmin, xmax];
+    if xmax - xmin > 0.5 {
+        for m in monitors {
+            if m.min.x > xmin + 0.5 && m.min.x < xmax - 0.5 {
+                cuts.push(m.min.x);
+            }
+            if m.max.x > xmin + 0.5 && m.max.x < xmax - 0.5 {
+                cuts.push(m.max.x);
+            }
+        }
+    }
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+
+    let mut out: Option<(f32, f32)> = None;
+    let strip_count = if cuts.len() < 2 { 1 } else { cuts.len() - 1 };
+    for i in 0..strip_count {
+        let x_mid = if cuts.len() < 2 {
+            (xmin + xmax) * 0.5
+        } else {
+            (cuts[i] + cuts[i + 1]) * 0.5
+        };
+        let mut ys = Vec::new();
+        for m in monitors {
+            if m.min.x - 1.0 <= x_mid && x_mid <= m.max.x + 1.0 {
+                ys.push((m.min.y, m.max.y));
+            }
+        }
+        merge_intervals(&mut ys);
+        let containing = ys
+            .into_iter()
+            .find(|&(y0, y1)| y0 - 1.0 <= anchor_y && anchor_y <= y1 + 1.0)?;
+        out = Some(match out {
+            Some((a0, a1)) => (a0.max(containing.0), a1.min(containing.1)),
+            None => containing,
+        });
+    }
+    out.filter(|&(a0, a1)| a0 <= a1)
+}
+
+pub(super) fn is_rect_covered_by_monitors(rect: Rect, monitors: &[Rect]) -> bool {
+    if monitors.is_empty() {
+        return true;
+    }
+    let Some((x0, x1)) = allowed_x_span_for_y_range(rect.top(), rect.bottom(), rect.center().x, monitors) else {
+        return false;
+    };
+    x0 - 1.0 <= rect.left() && rect.right() <= x1 + 1.0
+}
+
+pub(super) fn clamp_selection_from_anchor(
+    anchor: Pos2,
+    curr: Pos2,
+    monitors: &[Rect],
+    virtual_rect: Rect,
+) -> Rect {
+    if monitors.len() <= 1 {
+        return Rect::from_two_pos(anchor, curr).intersect(virtual_rect);
+    }
+    let anchor = anchor.clamp(virtual_rect.min, virtual_rect.max);
+    let curr = curr.clamp(virtual_rect.min, virtual_rect.max);
+    let raw = Rect::from_two_pos(anchor, curr);
+    if is_rect_covered_by_monitors(raw, monitors) {
+        return raw;
+    }
+
+    let cy_a = allowed_y_span_for_x_range(anchor.x, anchor.x, anchor.y, monitors)
+        .map_or(anchor.y, |(y0, y1)| curr.y.clamp(y0, y1));
+    let cx_a = allowed_x_span_for_y_range(anchor.y.min(cy_a), anchor.y.max(cy_a), anchor.x, monitors)
+        .map_or(anchor.x, |(x0, x1)| curr.x.clamp(x0, x1));
+    let cand_a = Pos2::new(cx_a, cy_a);
+
+    let cx_b = allowed_x_span_for_y_range(anchor.y, anchor.y, anchor.x, monitors)
+        .map_or(anchor.x, |(x0, x1)| curr.x.clamp(x0, x1));
+    let cy_b = allowed_y_span_for_x_range(anchor.x.min(cx_b), anchor.x.max(cx_b), anchor.y, monitors)
+        .map_or(anchor.y, |(y0, y1)| curr.y.clamp(y0, y1));
+    let cand_b = Pos2::new(cx_b, cy_b);
+
+    let dist_a = cand_a.distance_sq(curr);
+    let dist_b = cand_b.distance_sq(curr);
+    let best = if (dist_a - dist_b).abs() <= 1.0 {
+        let area_a = (cand_a.x - anchor.x).abs() * (cand_a.y - anchor.y).abs();
+        let area_b = (cand_b.x - anchor.x).abs() * (cand_b.y - anchor.y).abs();
+        if area_a >= area_b { cand_a } else { cand_b }
+    } else if dist_a < dist_b {
+        cand_a
+    } else {
+        cand_b
+    };
+
+    Rect::from_two_pos(anchor, best)
+}
+
+pub(super) fn apply_resize_in_monitors(
+    sel: Rect,
+    handle: ResizeHandle,
+    pos: Pos2,
+    monitors: &[Rect],
+    virtual_rect: Rect,
+) -> Rect {
+    if monitors.len() <= 1 {
+        return apply_resize(sel, handle, pos, virtual_rect);
+    }
+    let min_size = 24.0;
+    let p = pos.clamp(virtual_rect.min, virtual_rect.max);
+
+    match handle {
+        ResizeHandle::Left => {
+            let (x0, _) = allowed_x_span_for_y_range(sel.top(), sel.bottom(), sel.center().x, monitors)
+                .unwrap_or((virtual_rect.left(), virtual_rect.right()));
+            let left = p.x.max(x0).min(sel.right() - min_size);
+            Rect::from_min_max(Pos2::new(left, sel.top()), sel.right_bottom())
+        }
+        ResizeHandle::Right => {
+            let (_, x1) = allowed_x_span_for_y_range(sel.top(), sel.bottom(), sel.center().x, monitors)
+                .unwrap_or((virtual_rect.left(), virtual_rect.right()));
+            let right = p.x.min(x1).max(sel.left() + min_size);
+            Rect::from_min_max(sel.left_top(), Pos2::new(right, sel.bottom()))
+        }
+        ResizeHandle::Top => {
+            let (y0, _) = allowed_y_span_for_x_range(sel.left(), sel.right(), sel.center().y, monitors)
+                .unwrap_or((virtual_rect.top(), virtual_rect.bottom()));
+            let top = p.y.max(y0).min(sel.bottom() - min_size);
+            Rect::from_min_max(Pos2::new(sel.left(), top), sel.right_bottom())
+        }
+        ResizeHandle::Bottom => {
+            let (_, y1) = allowed_y_span_for_x_range(sel.left(), sel.right(), sel.center().y, monitors)
+                .unwrap_or((virtual_rect.top(), virtual_rect.bottom()));
+            let bottom = p.y.min(y1).max(sel.top() + min_size);
+            Rect::from_min_max(sel.left_top(), Pos2::new(sel.right(), bottom))
+        }
+        ResizeHandle::TopLeft
+        | ResizeHandle::TopRight
+        | ResizeHandle::BottomRight
+        | ResizeHandle::BottomLeft => {
+            let (anchor, constrained) = match handle {
+                ResizeHandle::TopLeft => (
+                    sel.right_bottom(),
+                    Pos2::new(
+                        p.x.min(sel.right() - min_size),
+                        p.y.min(sel.bottom() - min_size),
+                    ),
+                ),
+                ResizeHandle::TopRight => (
+                    sel.left_bottom(),
+                    Pos2::new(
+                        p.x.max(sel.left() + min_size),
+                        p.y.min(sel.bottom() - min_size),
+                    ),
+                ),
+                ResizeHandle::BottomRight => (
+                    sel.left_top(),
+                    Pos2::new(
+                        p.x.max(sel.left() + min_size),
+                        p.y.max(sel.top() + min_size),
+                    ),
+                ),
+                ResizeHandle::BottomLeft => (
+                    sel.right_top(),
+                    Pos2::new(
+                        p.x.min(sel.right() - min_size),
+                        p.y.max(sel.top() + min_size),
+                    ),
+                ),
+                _ => unreachable!(),
+            };
+            let clamped = clamp_selection_from_anchor(anchor, constrained, monitors, virtual_rect);
+            if clamped.width() >= min_size && clamped.height() >= min_size {
+                clamped
+            } else {
+                sel
+            }
+        }
+    }
+}
+
+pub(super) fn clamp_move_selection_delta(
+    sel: Rect,
+    raw_delta: Vec2,
+    monitors: &[Rect],
+    virtual_rect: Rect,
+) -> Vec2 {
+    let clamped_x = raw_delta.x.clamp(
+        virtual_rect.left() - sel.left(),
+        virtual_rect.right() - sel.right(),
+    );
+    let clamped_y = raw_delta.y.clamp(
+        virtual_rect.top() - sel.top(),
+        virtual_rect.bottom() - sel.bottom(),
+    );
+    let clamped = Vec2::new(clamped_x, clamped_y);
+    if monitors.len() <= 1 || is_rect_covered_by_monitors(sel.translate(clamped), monitors) {
+        return clamped;
+    }
+
+    let dx = if let Some((x0, x1)) =
+        allowed_x_span_for_y_range(sel.top(), sel.bottom(), sel.center().x, monitors)
+    {
+        clamped.x.clamp((x0 - sel.left()).min(0.0), (x1 - sel.right()).max(0.0))
+    } else {
+        0.0
+    };
+    let moved_x = sel.translate(Vec2::new(dx, 0.0));
+    let dy = if let Some((y0, y1)) =
+        allowed_y_span_for_x_range(moved_x.left(), moved_x.right(), moved_x.center().y, monitors)
+    {
+        clamped.y.clamp((y0 - moved_x.top()).min(0.0), (y1 - moved_x.bottom()).max(0.0))
+    } else {
+        0.0
+    };
+    Vec2::new(dx, dy)
 }
 
 pub(super) fn apply_resize(sel: Rect, handle: ResizeHandle, pos: Pos2, bounds: Rect) -> Rect {
@@ -975,5 +1310,98 @@ mod tests {
 
         assert!(hit_selection_border(sel, Pos2::new(150.0, 100.0)));
         assert!(!hit_selection_border(sel, Pos2::new(200.0, 150.0)));
+    }
+
+    #[test]
+    fn vertical_mixed_size_monitors_clamp_selection_to_monitor_union() {
+        // Top 1920x1080, Bottom 1512x982 centered below it
+        let top = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1080.0));
+        let bottom = Rect::from_min_max(Pos2::new(204.0, 1080.0), Pos2::new(1716.0, 2062.0));
+        let monitors = [top, bottom];
+        let virtual_rect = top.union(bottom);
+
+        // 1) Dragging from bottom monitor up and past left/right edges clamps horizontally to [204, 1716]
+        let from_bottom = clamp_selection_from_anchor(
+            Pos2::new(800.0, 1500.0),
+            Pos2::new(50.0, 200.0),
+            &monitors,
+            virtual_rect,
+        );
+        assert_eq!(from_bottom.left(), 204.0);
+        assert_eq!(from_bottom.top(), 200.0);
+        assert!(is_rect_covered_by_monitors(from_bottom, &monitors));
+
+        // 2) Dragging from top monitor left overhang (x=50) downward stops at y=1080 (anchor does not shift)
+        let from_overhang = clamp_selection_from_anchor(
+            Pos2::new(50.0, 200.0),
+            Pos2::new(500.0, 1500.0),
+            &monitors,
+            virtual_rect,
+        );
+        assert_eq!(from_overhang.left(), 50.0);
+        assert_eq!(from_overhang.top(), 200.0);
+        assert_eq!(from_overhang.bottom(), 1080.0);
+        assert!(is_rect_covered_by_monitors(from_overhang, &monitors));
+
+        // 3) Selecting purely on top monitor allows full [0, 1920] width
+        let top_only = clamp_selection_from_anchor(
+            Pos2::new(10.0, 100.0),
+            Pos2::new(1900.0, 900.0),
+            &monitors,
+            virtual_rect,
+        );
+        assert_eq!(top_only.left(), 10.0);
+        assert_eq!(top_only.right(), 1900.0);
+
+        // 4) Resize handles and move stay strictly inside monitor union
+        let spanning = Rect::from_min_max(Pos2::new(300.0, 400.0), Pos2::new(1500.0, 1500.0));
+        let resized_left = apply_resize_in_monitors(
+            spanning,
+            ResizeHandle::Left,
+            Pos2::new(50.0, 900.0),
+            &monitors,
+            virtual_rect,
+        );
+        assert_eq!(resized_left.left(), 204.0);
+        assert!(is_rect_covered_by_monitors(resized_left, &monitors));
+
+        let resized_tl = apply_resize_in_monitors(
+            spanning,
+            ResizeHandle::TopLeft,
+            Pos2::new(50.0, 100.0),
+            &monitors,
+            virtual_rect,
+        );
+        assert_eq!(resized_tl.left(), 204.0);
+        assert_eq!(resized_tl.top(), 100.0);
+        assert!(is_rect_covered_by_monitors(resized_tl, &monitors));
+
+        let delta = clamp_move_selection_delta(
+            spanning,
+            Vec2::new(-300.0, 0.0),
+            &monitors,
+            virtual_rect,
+        );
+        assert_eq!(delta.x, -96.0);
+        assert!(is_rect_covered_by_monitors(spanning.translate(delta), &monitors));
+    }
+
+    #[test]
+    fn horizontal_mixed_height_monitors_clamp_selection_vertically() {
+        let left = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(2560.0, 1440.0));
+        let right = Rect::from_min_max(Pos2::new(2560.0, 200.0), Pos2::new(4480.0, 1280.0));
+        let monitors = [left, right];
+        let virtual_rect = left.union(right);
+
+        // Dragging from right monitor across to left monitor above y=200 clamps top to 200
+        let sel = clamp_selection_from_anchor(
+            Pos2::new(3000.0, 800.0),
+            Pos2::new(1000.0, 50.0),
+            &monitors,
+            virtual_rect,
+        );
+        assert_eq!(sel.left(), 1000.0);
+        assert_eq!(sel.top(), 200.0);
+        assert!(is_rect_covered_by_monitors(sel, &monitors));
     }
 }

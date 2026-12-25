@@ -16,14 +16,15 @@ const COLOR_PRESETS: [f32; 10] = [0.00, 0.12, 0.22, 0.34, 0.46, 0.56, 0.70, 0.80
 const SIZE_PRESETS: [f32; 5] = [2.0, 5.0, 10.0, 15.0, 20.0];
 const SIZE_PRESET_LABELS: [&str; 5] = ["2 px", "5 px", "10 px", "15 px", "20 px"];
 
-/// Draw a rounded-rectangle textured mesh with explicit global UV rect mapping onto `local_rect`.
-pub fn draw_rounded_texture_uv(
+/// Draw a rounded-rectangle textured mesh with explicit global UV rect mapping onto `local_rect`
+/// and per-corner radii `[top_left, top_right, bottom_right, bottom_left]`.
+pub fn draw_rounded_texture_uv_corners(
     painter: &egui::Painter,
     tex_id: TextureId,
     virtual_size: Vec2,
     global_rect: Rect,
     local_rect: Rect,
-    radius: f32,
+    radii: [f32; 4],
     tint: Color32,
 ) {
     if local_rect.width() <= 0.5 || local_rect.height() <= 0.5 {
@@ -31,12 +32,10 @@ pub fn draw_rounded_texture_uv(
     }
     let vw = virtual_size.x.max(1.0);
     let vh = virtual_size.y.max(1.0);
-    let r = radius
-        .min(local_rect.width() * 0.5)
-        .min(local_rect.height() * 0.5)
-        .max(0.0);
+    let max_r = (local_rect.width() * 0.5).min(local_rect.height() * 0.5);
+    let [r_tl, r_tr, r_br, r_bl] = radii.map(|r| r.min(max_r).max(0.0));
     let mut perimeter = Vec::with_capacity(32);
-    if r < 0.5 {
+    if r_tl < 0.5 && r_tr < 0.5 && r_br < 0.5 && r_bl < 0.5 {
         perimeter.push(local_rect.left_top());
         perimeter.push(local_rect.right_top());
         perimeter.push(local_rect.right_bottom());
@@ -45,31 +44,43 @@ pub fn draw_rounded_texture_uv(
         let segs = 7;
         let corners = [
             (
-                Pos2::new(local_rect.right() - r, local_rect.top() + r),
+                r_tr,
+                Pos2::new(local_rect.right() - r_tr, local_rect.top() + r_tr),
                 -FRAC_PI_2,
                 0.0,
+                local_rect.right_top(),
             ),
             (
-                Pos2::new(local_rect.right() - r, local_rect.bottom() - r),
+                r_br,
+                Pos2::new(local_rect.right() - r_br, local_rect.bottom() - r_br),
                 0.0,
                 FRAC_PI_2,
+                local_rect.right_bottom(),
             ),
             (
-                Pos2::new(local_rect.left() + r, local_rect.bottom() - r),
+                r_bl,
+                Pos2::new(local_rect.left() + r_bl, local_rect.bottom() - r_bl),
                 FRAC_PI_2,
                 std::f32::consts::PI,
+                local_rect.left_bottom(),
             ),
             (
-                Pos2::new(local_rect.left() + r, local_rect.top() + r),
+                r_tl,
+                Pos2::new(local_rect.left() + r_tl, local_rect.top() + r_tl),
                 std::f32::consts::PI,
                 std::f32::consts::PI + FRAC_PI_2,
+                local_rect.left_top(),
             ),
         ];
-        for (center, a0, a1) in corners {
-            for i in 0..=segs {
-                let t = i as f32 / segs as f32;
-                let a = a0 + (a1 - a0) * t;
-                perimeter.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+        for (r, center, a0, a1, sharp_pt) in corners {
+            if r < 0.5 {
+                perimeter.push(sharp_pt);
+            } else {
+                for i in 0..=segs {
+                    let t = i as f32 / segs as f32;
+                    let a = a0 + (a1 - a0) * t;
+                    perimeter.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+                }
             }
         }
     }
@@ -106,15 +117,25 @@ pub fn draw_rounded_texture_uv(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-fn draw_rounded_texture(
+/// Draw a rounded-rectangle textured mesh with explicit global UV rect mapping onto `local_rect`.
+pub fn draw_rounded_texture_uv(
     painter: &egui::Painter,
     tex_id: TextureId,
-    screen_size: Vec2,
-    rect: Rect,
+    virtual_size: Vec2,
+    global_rect: Rect,
+    local_rect: Rect,
     radius: f32,
     tint: Color32,
 ) {
-    draw_rounded_texture_uv(painter, tex_id, screen_size, rect, rect, radius, tint);
+    draw_rounded_texture_uv_corners(
+        painter,
+        tex_id,
+        virtual_size,
+        global_rect,
+        local_rect,
+        [radius; 4],
+        tint,
+    );
 }
 
 pub fn draw_m3_panel(painter: &egui::Painter, rect: Rect, radius: f32, theme: &ThemeColors) {
@@ -145,17 +166,42 @@ pub fn draw_m3_selection_frame(
     show_handles: bool,
     theme: &ThemeColors,
 ) {
-    let radius = 8.0_f32.min(sel.width() * 0.2).min(sel.height() * 0.2);
-    draw_rounded_texture(painter, sharp_tex, screen_size, sel, radius, Color32::WHITE);
+    let pane_rect = Rect::from_min_size(Pos2::ZERO, screen_size);
+    let vis_sel = sel.intersect(pane_rect);
+    if vis_sel.width() <= 0.5 || vis_sel.height() <= 0.5 {
+        return;
+    }
+
+    let base_r = 8.0_f32.min(sel.width() * 0.2).min(sel.height() * 0.2);
+    let left_in = sel.left() >= pane_rect.left() - 0.5;
+    let right_in = sel.right() <= pane_rect.right() + 0.5;
+    let top_in = sel.top() >= pane_rect.top() - 0.5;
+    let bottom_in = sel.bottom() <= pane_rect.bottom() + 0.5;
+    let corner_radii = [
+        if left_in && top_in { base_r } else { 0.0 },
+        if right_in && top_in { base_r } else { 0.0 },
+        if right_in && bottom_in { base_r } else { 0.0 },
+        if left_in && bottom_in { base_r } else { 0.0 },
+    ];
+    draw_rounded_texture_uv_corners(
+        painter,
+        sharp_tex,
+        screen_size,
+        vis_sel,
+        vis_sel,
+        corner_radii,
+        Color32::WHITE,
+    );
 
     painter.rect_stroke(
         sel,
-        radius,
+        base_r,
         Stroke::new(1.8_f32, theme.accent),
         egui::StrokeKind::Outside,
     );
 
     if show_handles {
+        let handle_bounds = pane_rect.expand(6.0);
         let handle_pts = [
             sel.left_top(),
             Pos2::new(sel.center().x, sel.top()),
@@ -167,8 +213,10 @@ pub fn draw_m3_selection_frame(
             Pos2::new(sel.left(), sel.center().y),
         ];
         for p in handle_pts {
-            painter.circle_filled(p, 5.5, theme.accent);
-            painter.circle_stroke(p, 5.5, Stroke::new(1.3_f32, theme.surface));
+            if handle_bounds.contains(p) {
+                painter.circle_filled(p, 5.5, theme.accent);
+                painter.circle_stroke(p, 5.5, Stroke::new(1.3_f32, theme.surface));
+            }
         }
     }
 }
