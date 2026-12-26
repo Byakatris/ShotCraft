@@ -155,8 +155,11 @@ pub struct Strings {
     pub update_failed_body: &'static str,
     pub update_open_github: &'static str,
     pub update_close: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub screen_recording_title: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub screen_recording_body: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub screen_recording_open_settings: &'static str,
     pub hotkey_startup_conflict_title: &'static str,
     pub hotkey_startup_conflict_body: &'static str,

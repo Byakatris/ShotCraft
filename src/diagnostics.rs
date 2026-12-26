@@ -226,7 +226,7 @@ pub fn show_action_info_dialog(
 
         #[cfg(target_os = "windows")]
         {
-            let _ = close_label;
+            let _ = (action_label, close_label);
             let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let msg_w: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
             // MB_YESNO (0x4) | MB_ICONINFORMATION (0x40)
